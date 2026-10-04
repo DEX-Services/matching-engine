@@ -84,6 +84,7 @@ func (c *Client) Enabled() bool {
 
 type balanceReq struct {
 	UserID string `json:"userId"`
+	Market string `json:"market,omitempty"`
 	Asset  string `json:"asset"`
 	Amount string `json:"amount"`
 }
@@ -111,10 +112,17 @@ type spotSettleReq struct {
 	SellerFee string `json:"sellerFee"`
 }
 
-// Lock calls POST /internal/balance/lock. Returns an error if the backend
-// rejects the lock (e.g. insufficient real funds) or is unreachable.
+// Lock calls POST /internal/balance/lock against the Spot pool. Returns an
+// error if the backend rejects the lock (e.g. insufficient real funds) or is
+// unreachable. See LockMarket for a non-Spot pool.
 func (c *Client) Lock(ctx context.Context, userID, asset, amount string) error {
-	return c.call(ctx, "/internal/balance/lock", userID, asset, amount, "")
+	return c.call(ctx, "/internal/balance/lock", userID, "", asset, amount, "")
+}
+
+// LockMarket is Lock against an explicit market pool (e.g. "FUTURES",
+// "OPTIONS") — see Dex-Backend's LedgerRepo.LockBalanceMarket.
+func (c *Client) LockMarket(ctx context.Context, userID, market, asset, amount string) error {
+	return c.call(ctx, "/internal/balance/lock", userID, market, asset, amount, "")
 }
 
 // LockIdempotent is Lock with an Idempotency-Key header attached. Dex-Backend
@@ -125,13 +133,24 @@ func (c *Client) Lock(ctx context.Context, userID, asset, amount string) error {
 // business ID (e.g. the order ID) rather than a fresh UUID so retries across
 // process restarts still dedupe correctly.
 func (c *Client) LockIdempotent(ctx context.Context, userID, asset, amount, idempotencyKey string) error {
-	return c.call(ctx, "/internal/balance/lock", userID, asset, amount, idempotencyKey)
+	return c.call(ctx, "/internal/balance/lock", userID, "", asset, amount, idempotencyKey)
 }
 
-// Unlock calls POST /internal/balance/unlock. Best-effort: callers should log
-// failures but generally should not fail the in-memory release over it.
+// LockMarketIdempotent is LockIdempotent against an explicit market pool.
+func (c *Client) LockMarketIdempotent(ctx context.Context, userID, market, asset, amount, idempotencyKey string) error {
+	return c.call(ctx, "/internal/balance/lock", userID, market, asset, amount, idempotencyKey)
+}
+
+// Unlock calls POST /internal/balance/unlock against the Spot pool.
+// Best-effort: callers should log failures but generally should not fail the
+// in-memory release over it. See UnlockMarket for a non-Spot pool.
 func (c *Client) Unlock(ctx context.Context, userID, asset, amount string) error {
-	return c.call(ctx, "/internal/balance/unlock", userID, asset, amount, "")
+	return c.call(ctx, "/internal/balance/unlock", userID, "", asset, amount, "")
+}
+
+// UnlockMarket is Unlock against an explicit market pool.
+func (c *Client) UnlockMarket(ctx context.Context, userID, market, asset, amount string) error {
+	return c.call(ctx, "/internal/balance/unlock", userID, market, asset, amount, "")
 }
 
 // UnlockIdempotent is Unlock with an Idempotency-Key header attached; see
@@ -140,7 +159,12 @@ func (c *Client) Unlock(ctx context.Context, userID, asset, amount string) error
 // retries on failure — the same key must be reused across every retry
 // attempt of one logical unlock (generate it once outside the retry loop).
 func (c *Client) UnlockIdempotent(ctx context.Context, userID, asset, amount, idempotencyKey string) error {
-	return c.call(ctx, "/internal/balance/unlock", userID, asset, amount, idempotencyKey)
+	return c.call(ctx, "/internal/balance/unlock", userID, "", asset, amount, idempotencyKey)
+}
+
+// UnlockMarketIdempotent is UnlockIdempotent against an explicit market pool.
+func (c *Client) UnlockMarketIdempotent(ctx context.Context, userID, market, asset, amount, idempotencyKey string) error {
+	return c.call(ctx, "/internal/balance/unlock", userID, market, asset, amount, idempotencyKey)
 }
 
 // ReplaceLocks atomically sets durable reservations for a dedicated
@@ -171,23 +195,41 @@ func (c *Client) ReplaceLocks(ctx context.Context, userID string, locks map[stri
 	return nil
 }
 
-// Settle calls POST /internal/balance/settle, converting a Postgres lock into
-// a real debit when a fill settles.
+// Settle calls POST /internal/balance/settle against the Spot pool,
+// converting a Postgres lock into a real debit when a fill settles. See
+// SettleMarket for a non-Spot pool.
 func (c *Client) Settle(ctx context.Context, userID, asset, amount string) error {
-	return c.call(ctx, "/internal/balance/settle", userID, asset, amount, "")
+	return c.call(ctx, "/internal/balance/settle", userID, "", asset, amount, "")
+}
+
+// SettleMarket is Settle against an explicit market pool (e.g. a futures
+// order fill settling margin, or an options premium settling collateral).
+func (c *Client) SettleMarket(ctx context.Context, userID, market, asset, amount string) error {
+	return c.call(ctx, "/internal/balance/settle", userID, market, asset, amount, "")
 }
 
 // SettleIdempotent is Settle with an Idempotency-Key header attached; see
 // LockIdempotent's doc comment for the dedup guarantee.
 func (c *Client) SettleIdempotent(ctx context.Context, userID, asset, amount, idempotencyKey string) error {
-	return c.call(ctx, "/internal/balance/settle", userID, asset, amount, idempotencyKey)
+	return c.call(ctx, "/internal/balance/settle", userID, "", asset, amount, idempotencyKey)
 }
 
-// Credit calls POST /internal/balance/credit, realizing released margin plus
-// PnL into a user's real Postgres balance when a futures position closes.
-// amount may be negative (net loss); Dex-Backend applies it as a debit.
+// SettleMarketIdempotent is SettleIdempotent against an explicit market pool.
+func (c *Client) SettleMarketIdempotent(ctx context.Context, userID, market, asset, amount, idempotencyKey string) error {
+	return c.call(ctx, "/internal/balance/settle", userID, market, asset, amount, idempotencyKey)
+}
+
+// Credit calls POST /internal/balance/credit against the Spot pool. See
+// CreditMarket for a non-Spot pool — e.g. realizing released margin plus PnL
+// into a user's Futures balance when a position closes. amount may be
+// negative (net loss); Dex-Backend applies it as a debit.
 func (c *Client) Credit(ctx context.Context, userID, asset, amount string) error {
-	return c.call(ctx, "/internal/balance/credit", userID, asset, amount, "")
+	return c.call(ctx, "/internal/balance/credit", userID, "", asset, amount, "")
+}
+
+// CreditMarket is Credit against an explicit market pool.
+func (c *Client) CreditMarket(ctx context.Context, userID, market, asset, amount string) error {
+	return c.call(ctx, "/internal/balance/credit", userID, market, asset, amount, "")
 }
 
 // CreditIdempotent is Credit with an Idempotency-Key header attached; see
@@ -196,7 +238,12 @@ func (c *Client) Credit(ctx context.Context, userID, asset, amount string) error
 // tradeID+":"+accountID+":credit") outside the retry loop, not fresh per
 // attempt.
 func (c *Client) CreditIdempotent(ctx context.Context, userID, asset, amount, idempotencyKey string) error {
-	return c.call(ctx, "/internal/balance/credit", userID, asset, amount, idempotencyKey)
+	return c.call(ctx, "/internal/balance/credit", userID, "", asset, amount, idempotencyKey)
+}
+
+// CreditMarketIdempotent is CreditIdempotent against an explicit market pool.
+func (c *Client) CreditMarketIdempotent(ctx context.Context, userID, market, asset, amount, idempotencyKey string) error {
+	return c.call(ctx, "/internal/balance/credit", userID, market, asset, amount, idempotencyKey)
 }
 
 type feeSettleReq struct {
@@ -319,11 +366,11 @@ func (c *Client) Backfill(ctx context.Context) (synced, failed, total int, err e
 	return result.Synced, result.Failed, result.Total, nil
 }
 
-func (c *Client) call(ctx context.Context, path, userID, asset, amount, idempotencyKey string) error {
+func (c *Client) call(ctx context.Context, path, userID, market, asset, amount, idempotencyKey string) error {
 	if !c.Enabled() {
 		return nil
 	}
-	body, err := json.Marshal(balanceReq{UserID: userID, Asset: asset, Amount: amount})
+	body, err := json.Marshal(balanceReq{UserID: userID, Market: market, Asset: asset, Amount: amount})
 	if err != nil {
 		return err
 	}
@@ -360,6 +407,7 @@ func (c *Client) call(ctx context.Context, path, userID, asset, amount, idempote
 type PendingSync struct {
 	Op             string
 	AccountID      string
+	Market         string
 	Asset          string
 	Amount         string
 	Category       string

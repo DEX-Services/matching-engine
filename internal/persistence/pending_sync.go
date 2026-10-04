@@ -27,8 +27,8 @@ func (w *PendingSyncWriter) Write(ctx context.Context, sync backendclient.Pendin
 	writeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	_, err := w.pool.Exec(writeCtx,
-		`INSERT INTO pending_backend_sync (op, account_id, asset, amount, category, idempotency_key) VALUES ($1, $2, $3, $4, $5, $6)`,
-		sync.Op, sync.AccountID, sync.Asset, sync.Amount, nullIfEmpty(sync.Category), sync.IdempotencyKey,
+		`INSERT INTO pending_backend_sync (op, account_id, market, asset, amount, category, idempotency_key) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		sync.Op, sync.AccountID, sync.Market, sync.Asset, sync.Amount, nullIfEmpty(sync.Category), sync.IdempotencyKey,
 	)
 	if err != nil {
 		// This is already the fallback path for a failure with nowhere
@@ -82,6 +82,7 @@ type pendingSyncRow struct {
 	id             int64
 	op             string
 	accountID      string
+	market         string
 	asset          string
 	amount         string
 	category       *string
@@ -91,7 +92,7 @@ type pendingSyncRow struct {
 func (s *PendingSyncSweeper) sweepOnce(ctx context.Context) {
 	const batchSize = 100
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, op, account_id, asset, amount, category, idempotency_key FROM pending_backend_sync ORDER BY id ASC LIMIT $1`,
+		`SELECT id, op, account_id, market, asset, amount, category, idempotency_key FROM pending_backend_sync ORDER BY id ASC LIMIT $1`,
 		batchSize)
 	if err != nil {
 		s.log.Error("pending backend sync sweep query failed", "err", err)
@@ -100,7 +101,7 @@ func (s *PendingSyncSweeper) sweepOnce(ctx context.Context) {
 	var batch []pendingSyncRow
 	for rows.Next() {
 		var r pendingSyncRow
-		if err := rows.Scan(&r.id, &r.op, &r.accountID, &r.asset, &r.amount, &r.category, &r.idempotencyKey); err != nil {
+		if err := rows.Scan(&r.id, &r.op, &r.accountID, &r.market, &r.asset, &r.amount, &r.category, &r.idempotencyKey); err != nil {
 			rows.Close()
 			s.log.Error("pending backend sync row scan failed", "err", err)
 			return
@@ -142,13 +143,13 @@ func (s *PendingSyncSweeper) replay(ctx context.Context, r pendingSyncRow) error
 	defer cancel()
 	switch r.op {
 	case "lock":
-		return s.backend.LockIdempotent(replayCtx, r.accountID, r.asset, r.amount, r.idempotencyKey)
+		return s.backend.LockMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "unlock":
-		return s.backend.UnlockIdempotent(replayCtx, r.accountID, r.asset, r.amount, r.idempotencyKey)
+		return s.backend.UnlockMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "settle":
-		return s.backend.SettleIdempotent(replayCtx, r.accountID, r.asset, r.amount, r.idempotencyKey)
+		return s.backend.SettleMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "credit":
-		return s.backend.CreditIdempotent(replayCtx, r.accountID, r.asset, r.amount, r.idempotencyKey)
+		return s.backend.CreditMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "settleFee":
 		category := ""
 		if r.category != nil {

@@ -183,4 +183,11 @@ CREATE TABLE IF NOT EXISTS pending_backend_sync (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_pending_backend_sync_created ON pending_backend_sync (created_at);
+
+-- Wallet separation (Spot/Futures/Options partition): a replayed lock/
+-- unlock/settle/credit must target the SAME market pool the original call
+-- did, or a Futures/Options sync that exhausted its retries would replay
+-- into Dex-Backend's SPOT pool instead on the next sweep. Empty defaults to
+-- SPOT so rows written before this column existed replay exactly as before.
+ALTER TABLE pending_backend_sync ADD COLUMN IF NOT EXISTS market TEXT NOT NULL DEFAULT '';
 `

@@ -199,8 +199,8 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 		}
 		marginKey := tradeID + ":" + accountID + ":open-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-			return f.backend.SettleIdempotent(ctx, accountID, quoteAsset, marginAmount, marginKey)
+		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+			return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
 		})
 		f.updatePosition(accountID, symbol, side, qty, price, margin, leverage, marginMode)
 		return nil
@@ -223,8 +223,8 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 		// for the same tradeID+accountID.
 		marginKey := tradeID + ":" + accountID + ":reopen-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-			return f.backend.SettleIdempotent(ctx, accountID, quoteAsset, marginAmount, marginKey)
+		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+			return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
 		})
 		f.updatePosition(accountID, symbol, side, openQty, price, margin, leverage, marginMode)
 	}
@@ -314,8 +314,8 @@ func (f *FuturesSettlement) realizeAndCredit(tradeID, accountID, quoteAsset stri
 	// already landed on Dex-Backend before a lost/timed-out response.
 	creditKey := tradeID + ":" + accountID + ":credit"
 	creditAmount := backendclient.ToRawUnits(settlement)
-	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Asset: quoteAsset, Amount: creditAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
-		return f.backend.CreditIdempotent(ctx, accountID, quoteAsset, creditAmount, creditKey)
+	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: creditAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
+		return f.backend.CreditMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, creditAmount, creditKey)
 	})
 }
 

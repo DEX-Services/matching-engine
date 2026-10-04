@@ -364,7 +364,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 		// in-memory ledger and Postgres must not diverge, so roll back the
 		// local reservation and reject the order.
 		if d.backend.Enabled() {
-			if err := d.backend.LockIdempotent(ctx, o.AccountID, resAsset, backendclient.ToRawUnits(resAmount), o.ID); err != nil {
+			if err := d.backend.LockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, backendclient.ToRawUnits(resAmount), o.ID); err != nil {
 				d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
 				return rejectPipeline(d, o, "balance lock failed: "+err.Error(), http.StatusBadRequest, fmt.Errorf("risk: balance lock failed: %w", err))
 			}
@@ -389,8 +389,8 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 				// logical unlock (see UnlockIdempotent's doc comment).
 				key := o.ID + ":release"
 				amount := backendclient.ToRawUnits(overReserved)
-				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-					return d.backend.UnlockIdempotent(ctx, o.AccountID, resAsset, amount, key)
+				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Market: string(o.Market), Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+					return d.backend.UnlockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, amount, key)
 				})
 			}
 		}
@@ -434,7 +434,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 				if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, shortfall); err == nil {
 					topUpOK := true
 					if d.backend.Enabled() {
-						if err := d.backend.LockIdempotent(ctx, o.AccountID, resAsset, backendclient.ToRawUnits(shortfall), o.ID+":topup"); err != nil {
+						if err := d.backend.LockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, backendclient.ToRawUnits(shortfall), o.ID+":topup"); err != nil {
 							d.ledger.Release(o.AccountID, o.Market, resAsset, shortfall)
 							topUpOK = false
 						}
@@ -465,8 +465,8 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 			if d.backend.Enabled() {
 				key := o.ID + ":reject-unlock"
 				amount := backendclient.ToRawUnits(resAmount)
-				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-					return d.backend.UnlockIdempotent(ctx, o.AccountID, resAsset, amount, key)
+				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Market: string(o.Market), Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+					return d.backend.UnlockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, amount, key)
 				})
 			}
 		}

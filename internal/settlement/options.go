@@ -105,15 +105,15 @@ func (o *OptionsSettlement) Settle(trade *models.Trade) error {
 	}
 	debitKey := trade.ID + ":" + buyerID + ":premium-debit"
 	premiumAmount := backendclient.ToRawUnits(premium)
-	backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: buyerID, Asset: quote, Amount: premiumAmount, IdempotencyKey: debitKey}, func(ctx context.Context) error {
-		return o.backend.SettleIdempotent(ctx, buyerID, quote, premiumAmount, debitKey)
+	backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: buyerID, Market: "OPTIONS", Asset: quote, Amount: premiumAmount, IdempotencyKey: debitKey}, func(ctx context.Context) error {
+		return o.backend.SettleMarketIdempotent(ctx, buyerID, "OPTIONS", quote, premiumAmount, debitKey)
 	})
 
 	// Seller receives premium.
 	o.ledger.Credit(sellerID, models.Options, quote, premium)
 	creditKey := trade.ID + ":" + sellerID + ":premium-credit"
-	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: sellerID, Asset: quote, Amount: premiumAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
-		return o.backend.CreditIdempotent(ctx, sellerID, quote, premiumAmount, creditKey)
+	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: sellerID, Market: "OPTIONS", Asset: quote, Amount: premiumAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
+		return o.backend.CreditMarketIdempotent(ctx, sellerID, "OPTIONS", quote, premiumAmount, creditKey)
 	})
 
 	o.recordPosition(buyerID, trade.Symbol, trade.Quantity, premium, trade.BuyOrder, quote)
@@ -216,15 +216,15 @@ func (o *OptionsSettlement) ForceClosePosition(accountID, symbol string, strike 
 		}
 		key := closeEventID + ":" + accountID + ":settle"
 		amount := backendclient.ToRawUnits(pnl.Neg())
-		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-			return o.backend.SettleIdempotent(ctx, accountID, quote, amount, key)
+		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "OPTIONS", Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+			return o.backend.SettleMarketIdempotent(ctx, accountID, "OPTIONS", quote, amount, key)
 		})
 	} else if pnl.IsPositive() {
 		o.ledger.Credit(accountID, models.Options, quote, pnl)
 		key := closeEventID + ":" + accountID + ":credit"
 		amount := backendclient.ToRawUnits(pnl)
-		backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-			return o.backend.CreditIdempotent(ctx, accountID, quote, amount, key)
+		backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Market: "OPTIONS", Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+			return o.backend.CreditMarketIdempotent(ctx, accountID, "OPTIONS", quote, amount, key)
 		})
 	}
 
@@ -329,8 +329,8 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 			p.ledger.Credit(pos.AccountID, models.Options, quote, payout)
 			key := expiryEventID + ":credit"
 			amount := backendclient.ToRawUnits(payout)
-			backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: pos.AccountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-				return p.backend.CreditIdempotent(ctx, pos.AccountID, quote, amount, key)
+			backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: pos.AccountID, Market: "OPTIONS", Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+				return p.backend.CreditMarketIdempotent(ctx, pos.AccountID, "OPTIONS", quote, amount, key)
 			})
 		} else {
 			// Short ITM: debit the payout from the writer. If the debit
@@ -345,8 +345,8 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 			}
 			key := expiryEventID + ":settle"
 			amount := backendclient.ToRawUnits(payout)
-			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: pos.AccountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-				return p.backend.SettleIdempotent(ctx, pos.AccountID, quote, amount, key)
+			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: pos.AccountID, Market: "OPTIONS", Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+				return p.backend.SettleMarketIdempotent(ctx, pos.AccountID, "OPTIONS", quote, amount, key)
 			})
 		}
 	}
@@ -364,8 +364,8 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 			p.ledger.Release(pos.AccountID, models.Options, quote, residual)
 			key := expiryEventID + ":unlock"
 			amount := backendclient.ToRawUnits(residual)
-			backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: pos.AccountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-				return p.backend.UnlockIdempotent(ctx, pos.AccountID, quote, amount, key)
+			backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: pos.AccountID, Market: "OPTIONS", Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
+				return p.backend.UnlockMarketIdempotent(ctx, pos.AccountID, "OPTIONS", quote, amount, key)
 			})
 		}
 	}
