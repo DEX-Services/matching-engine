@@ -452,14 +452,14 @@ func (c *Checker) Check(order *models.Order) error {
 	// the required asset.
 	if order.Type == models.Market || (order.Type == models.Stop && !order.Price.IsPositive()) {
 		asset := assetFor(order)
-		if c.ledger.Available(order.AccountID, asset).LessThanOrEqual(fixedpoint.Zero) {
+		if c.ledger.Available(order.AccountID, order.Market, asset).LessThanOrEqual(fixedpoint.Zero) {
 			return fmt.Errorf("insufficient %s: available=0", asset)
 		}
 		return nil
 	}
 
 	asset, notional := required(order)
-	available := c.ledger.Available(order.AccountID, asset)
+	available := c.ledger.Available(order.AccountID, order.Market, asset)
 	if available.LessThan(notional) {
 		return fmt.Errorf("insufficient %s: available=%s required=%s",
 			asset, available, notional)
@@ -482,7 +482,7 @@ func (c *Checker) Reserve(order *models.Order) error {
 		return nil
 	}
 	asset, notional := required(order)
-	return c.ledger.Reserve(order.AccountID, asset, notional)
+	return c.ledger.Reserve(order.AccountID, order.Market, asset, notional)
 }
 
 // ReserveMarket reserves funds for a market order using an estimated
@@ -501,7 +501,7 @@ func (c *Checker) ReserveMarket(order *models.Order, estPrice fixedpoint.Fixed) 
 	if amount.IsZero() {
 		return asset, amount, nil
 	}
-	if err := c.ledger.Reserve(order.AccountID, asset, amount); err != nil {
+	if err := c.ledger.Reserve(order.AccountID, order.Market, asset, amount); err != nil {
 		return asset, amount, err
 	}
 	return asset, amount, nil
@@ -546,7 +546,7 @@ func (c *Checker) Release(order *models.Order) {
 	}
 	asset, amount := releaseAmount(order)
 	if amount.IsPositive() {
-		c.ledger.Release(order.AccountID, asset, amount)
+		c.ledger.Release(order.AccountID, order.Market, asset, amount)
 	}
 }
 

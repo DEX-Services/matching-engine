@@ -200,8 +200,8 @@ func TestMarginCallStages_WarnsWhileSolventThenLiquidates(t *testing.T) {
 func openWriterThenMoveSpot(t *testing.T, symbol string, openSpot, nowSpot int64) (*settlement.OptionsSettlement, *Engine, <-chan *models.Event) {
 	t.Helper()
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(50_000_000))
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(50_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(50_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(50_000_000))
 	os := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	risk.SetMarkSource(fakeMarkSource{"BTC-BI2XUSD": fixedpoint.FromInt64(openSpot)})

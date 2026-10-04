@@ -100,7 +100,7 @@ func (o *OptionsSettlement) Settle(trade *models.Trade) error {
 	sellerID := trade.SellOrder.AccountID
 
 	// Buyer pays premium.
-	if err := o.ledger.Debit(buyerID, quote, premium); err != nil {
+	if err := o.ledger.Debit(buyerID, models.Options, quote, premium); err != nil {
 		return fmt.Errorf("options settle debit buyer premium: %w", err)
 	}
 	debitKey := trade.ID + ":" + buyerID + ":premium-debit"
@@ -110,7 +110,7 @@ func (o *OptionsSettlement) Settle(trade *models.Trade) error {
 	})
 
 	// Seller receives premium.
-	o.ledger.Credit(sellerID, quote, premium)
+	o.ledger.Credit(sellerID, models.Options, quote, premium)
 	creditKey := trade.ID + ":" + sellerID + ":premium-credit"
 	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: sellerID, Asset: quote, Amount: premiumAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
 		return o.backend.CreditIdempotent(ctx, sellerID, quote, premiumAmount, creditKey)
@@ -203,7 +203,7 @@ func (o *OptionsSettlement) ForceClosePosition(accountID, symbol string, strike 
 	pnl := pos.PnL(markPrice)
 
 	if reservedCollateral.IsPositive() {
-		o.ledger.Release(accountID, quote, reservedCollateral)
+		o.ledger.Release(accountID, models.Options, quote, reservedCollateral)
 	}
 	// No trade backs a force-close (it happens independent of the option's
 	// own book liquidity), so there's no natural trade ID to key off of —
@@ -211,7 +211,7 @@ func (o *OptionsSettlement) ForceClosePosition(accountID, symbol string, strike 
 	// order ID for its analogous ClosePosition force-close.
 	closeEventID := uuid.NewString()
 	if pnl.IsNegative() {
-		if err := o.ledger.Debit(accountID, quote, pnl.Neg()); err != nil {
+		if err := o.ledger.Debit(accountID, models.Options, quote, pnl.Neg()); err != nil {
 			return fixedpoint.Zero, fmt.Errorf("force-close debit: %w", err)
 		}
 		key := closeEventID + ":" + accountID + ":settle"
@@ -220,7 +220,7 @@ func (o *OptionsSettlement) ForceClosePosition(accountID, symbol string, strike 
 			return o.backend.SettleIdempotent(ctx, accountID, quote, amount, key)
 		})
 	} else if pnl.IsPositive() {
-		o.ledger.Credit(accountID, quote, pnl)
+		o.ledger.Credit(accountID, models.Options, quote, pnl)
 		key := closeEventID + ":" + accountID + ":credit"
 		amount := backendclient.ToRawUnits(pnl)
 		backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
@@ -326,7 +326,7 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 		payout := intrinsic.Mul(pos.Size.Abs())
 		if pos.Size.IsPositive() {
 			// Long ITM: credit the payout.
-			p.ledger.Credit(pos.AccountID, quote, payout)
+			p.ledger.Credit(pos.AccountID, models.Options, quote, payout)
 			key := expiryEventID + ":credit"
 			amount := backendclient.ToRawUnits(payout)
 			backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: pos.AccountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
@@ -337,7 +337,7 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 			// fails (insufficient balance), do NOT remove the position —
 			// leave it for manual reconciliation / retry. Otherwise the
 			// exchange silently eats the loss with no recourse.
-			if err := p.ledger.Debit(pos.AccountID, quote, payout); err != nil {
+			if err := p.ledger.Debit(pos.AccountID, models.Options, quote, payout); err != nil {
 				p.log.Error("expiry exercise debit failed; position retained for reconciliation",
 					"account", pos.AccountID, "symbol", pos.Symbol, "payout", payout, "error", err)
 				p.publishExpiryEvent(pos, markPrice)
@@ -361,7 +361,7 @@ func (p *ExpiryProcessor) settleExpiry(pos *OptionsPosition) {
 		payout := intrinsic.Mul(pos.Size.Abs()) // 0 for OTM
 		residual := collateral.Sub(payout)
 		if residual.IsPositive() {
-			p.ledger.Release(pos.AccountID, quote, residual)
+			p.ledger.Release(pos.AccountID, models.Options, quote, residual)
 			key := expiryEventID + ":unlock"
 			amount := backendclient.ToRawUnits(residual)
 			backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: pos.AccountID, Asset: quote, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {

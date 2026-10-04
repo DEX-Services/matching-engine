@@ -68,8 +68,8 @@ func (f fakeMarkSource) LegSpec(ctx context.Context, legSymbol string) (fixedpoi
 func verticalSetup(t *testing.T) (*OptionsSettlement, *ComboSettlement, string, string, time.Time) {
 	t.Helper()
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("seller", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("seller", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -131,8 +131,8 @@ func TestComboSettle_FansOutIntoTwoLegPositions(t *testing.T) {
 
 func TestComboSettle_NetDebitCashFlowMatchesTradedPrice(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("seller", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("seller", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -161,18 +161,18 @@ func TestComboSettle_NetDebitCashFlowMatchesTradedPrice(t *testing.T) {
 	// traded net price (400), regardless of how the two legs' individual
 	// prices were split internally — this is the one hard invariant the
 	// whole design depends on for correctness.
-	buyerBalance := ledger.Available("buyer", "BI2XUSD")
+	buyerBalance := ledger.Available("buyer", models.Options, "BI2XUSD")
 	wantBuyer := fixedpoint.FromInt64(1_000_000).Sub(netPrice)
 	decimalAlmostEqual(t, buyerBalance, wantBuyer, "buyer balance after combo settle (net debit of", netPrice, ")")
-	sellerBalance := ledger.Available("seller", "BI2XUSD")
+	sellerBalance := ledger.Available("seller", models.Options, "BI2XUSD")
 	wantSeller := fixedpoint.FromInt64(1_000_000).Add(netPrice)
 	decimalAlmostEqual(t, sellerBalance, wantSeller, "seller balance after combo settle (net credit of", netPrice, ")")
 }
 
 func TestComboSettle_NetCreditCashFlowMatchesTradedPrice(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("seller", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("seller", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -196,7 +196,7 @@ func TestComboSettle_NetCreditCashFlowMatchesTradedPrice(t *testing.T) {
 	if err := combo.Settle(trade); err != nil {
 		t.Fatalf("combo settle: %v", err)
 	}
-	buyerBalance := ledger.Available("buyer", "BI2XUSD")
+	buyerBalance := ledger.Available("buyer", models.Options, "BI2XUSD")
 	wantBuyer := fixedpoint.FromInt64(1_000_000).Sub(netPrice) // subtracting a negative = crediting
 	if !buyerBalance.Equal(wantBuyer) {
 		t.Fatalf("buyer balance after net-credit combo settle = %s, want %s", buyerBalance, wantBuyer)
@@ -218,8 +218,8 @@ func TestComboSettle_FailsClosedOnUnresolvableLegs(t *testing.T) {
 
 func TestComboSettle_IronCondorFansOutIntoFourLegPositions(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("seller", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("seller", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -272,7 +272,7 @@ func TestComboSettle_IronCondorFansOutIntoFourLegPositions(t *testing.T) {
 	// comboTrade's doc: BuyOrder is "long the spread" — a negative netPrice
 	// here means the buyer RECEIVES 800, matching the credit-collecting
 	// short iron condor a real trader would open in this direction).
-	buyerBalance := ledger.Available("buyer", "BI2XUSD")
+	buyerBalance := ledger.Available("buyer", models.Options, "BI2XUSD")
 	wantBuyer := fixedpoint.FromInt64(1_000_000).Add(fixedpoint.FromInt64(800))
 	decimalAlmostEqual(t, buyerBalance, wantBuyer, "buyer balance after iron condor settle")
 }

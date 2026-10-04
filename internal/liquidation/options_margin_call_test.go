@@ -81,8 +81,8 @@ func newTestOptionsEngine(os *settlement.OptionsSettlement, md *marketdata.Servi
 
 func TestCheckOptionsMarginCalls_NoForceCloseWhenFarFromReserved(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	os := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 	risk.SetMarkSource(fakeMarkSource{"BTC-BI2XUSD": fixedpoint.FromInt64(50000)})
 	t.Cleanup(func() { risk.SetMarkSource(nil) })
@@ -112,8 +112,8 @@ func TestCheckOptionsMarginCalls_NoForceCloseWhenFarFromReserved(t *testing.T) {
 
 func TestCheckOptionsMarginCalls_ForceClosesWhenDeepITM(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	os := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 	// Deep ITM call: spot far above strike makes the short call a large
 	// unrealized loss for the writer, eroding equity well below maintenance.
@@ -154,8 +154,8 @@ func TestCheckOptionsMarginCalls_ForceClosesWhenDeepITM(t *testing.T) {
 
 func TestCheckOptionsMarginCalls_IgnoresLongPositions(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	os := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 	risk.SetMarkSource(fakeMarkSource{"BTC-BI2XUSD": fixedpoint.FromInt64(200000)})
 	t.Cleanup(func() { risk.SetMarkSource(nil) })

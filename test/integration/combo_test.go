@@ -76,8 +76,8 @@ func almostEqual(t *testing.T, got, want fixedpoint.Fixed, msg string) {
 // atomic matching, not client-coordinated separate orders.
 func TestComboOrderBook_AtomicTwoLegSettlement(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -147,9 +147,9 @@ func TestComboOrderBook_AtomicTwoLegSettlement(t *testing.T) {
 	// Net cash flow must equal exactly the traded net price (200), on both
 	// sides — the buyer paid 200 net, the writer received 200 net, no matter
 	// how the two legs' individual synthetic prices were split.
-	buyerBalance := ledger.Available("buyer", "BI2XUSD")
+	buyerBalance := ledger.Available("buyer", models.Options, "BI2XUSD")
 	almostEqual(t, buyerBalance, fixedpoint.FromInt64(1_000_000-200), "buyer balance")
-	writerBalance := ledger.Available("writer", "BI2XUSD")
+	writerBalance := ledger.Available("writer", models.Options, "BI2XUSD")
 	almostEqual(t, writerBalance, fixedpoint.FromInt64(1_000_000+200), "writer balance")
 }
 
@@ -159,8 +159,8 @@ func TestComboOrderBook_AtomicTwoLegSettlement(t *testing.T) {
 // short legs all settle together from one real matched trade.
 func TestComboOrderBook_IronCondorAtomicSettlement(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	options := settlement.NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)

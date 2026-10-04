@@ -44,13 +44,13 @@ func TestReserve_BackendLockFailure_RollsBackReservation(t *testing.T) {
 
 	ledger := NewLedger()
 	checker := NewChecker(ledger)
-	ledger.Deposit("buyer", "USDT", fixedpoint.FromInt64(1000))
+	ledger.Deposit("buyer", models.Spot, "USDT", fixedpoint.FromInt64(1000))
 
 	order := newBuyOrder("1", "100")
 	if err := checker.Reserve(order); err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
-	if got := ledger.Available("buyer", "USDT"); !got.Equal(fixedpoint.FromInt64(900)) {
+	if got := ledger.Available("buyer", models.Spot, "USDT"); !got.Equal(fixedpoint.FromInt64(900)) {
 		t.Fatalf("available after reserve = %s, want 900", got)
 	}
 
@@ -60,10 +60,10 @@ func TestReserve_BackendLockFailure_RollsBackReservation(t *testing.T) {
 	}
 	checker.Release(order)
 
-	if got := ledger.Available("buyer", "USDT"); !got.Equal(fixedpoint.FromInt64(1000)) {
+	if got := ledger.Available("buyer", models.Spot, "USDT"); !got.Equal(fixedpoint.FromInt64(1000)) {
 		t.Fatalf("available after rollback = %s, want 1000 (fully restored)", got)
 	}
-	if got := ledger.Reserved("buyer", "USDT"); !got.IsZero() {
+	if got := ledger.Reserved("buyer", models.Spot, "USDT"); !got.IsZero() {
 		t.Fatalf("reserved after rollback = %s, want 0", got)
 	}
 }
@@ -79,7 +79,7 @@ func TestReserve_BackendLockSuccess_NoRollback(t *testing.T) {
 
 	ledger := NewLedger()
 	checker := NewChecker(ledger)
-	ledger.Deposit("buyer", "USDT", fixedpoint.FromInt64(1000))
+	ledger.Deposit("buyer", models.Spot, "USDT", fixedpoint.FromInt64(1000))
 
 	order := newBuyOrder("1", "100")
 	if err := checker.Reserve(order); err != nil {
@@ -91,10 +91,10 @@ func TestReserve_BackendLockSuccess_NoRollback(t *testing.T) {
 		t.Fatalf("expected backend Lock to succeed, got %v", err)
 	}
 
-	if got := ledger.Available("buyer", "USDT"); !got.Equal(fixedpoint.FromInt64(900)) {
+	if got := ledger.Available("buyer", models.Spot, "USDT"); !got.Equal(fixedpoint.FromInt64(900)) {
 		t.Fatalf("available after successful lock = %s, want 900 (reservation kept)", got)
 	}
-	if got := ledger.Reserved("buyer", "USDT"); !got.Equal(fixedpoint.FromInt64(100)) {
+	if got := ledger.Reserved("buyer", models.Spot, "USDT"); !got.Equal(fixedpoint.FromInt64(100)) {
 		t.Fatalf("reserved after successful lock = %s, want 100", got)
 	}
 }

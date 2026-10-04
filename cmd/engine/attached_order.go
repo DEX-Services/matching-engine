@@ -38,7 +38,7 @@ func (s *spotPositionSizer) CurrentSize(accountID, symbol string) fixedpoint.Fix
 	if !ok || base == "" {
 		return fixedpoint.Zero
 	}
-	return s.ledger.Balance(accountID, base)
+	return s.ledger.Balance(accountID, models.Spot, base)
 }
 
 // AttachedOrderResponse is the payload for POST /attached-order.
@@ -204,12 +204,12 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			if !resAmount.IsPositive() {
 				return nil
 			}
-			if err := d.ledger.Reserve(g.AccountID, resAsset, resAmount); err != nil {
+			if err := d.ledger.Reserve(g.AccountID, g.Market, resAsset, resAmount); err != nil {
 				return err
 			}
 			if d.backend.Enabled() {
 				if err := d.backend.LockIdempotent(context.Background(), g.AccountID, resAsset, backendclient.ToRawUnits(resAmount), g.ID); err != nil {
-					d.ledger.Release(g.AccountID, resAsset, resAmount)
+					d.ledger.Release(g.AccountID, g.Market, resAsset, resAmount)
 					return err
 				}
 			}
@@ -233,7 +233,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			if !resAmount.IsPositive() {
 				return nil
 			}
-			d.ledger.Release(g.AccountID, resAsset, resAmount)
+			d.ledger.Release(g.AccountID, g.Market, resAsset, resAmount)
 			if d.backend.Enabled() {
 				if err := d.backend.UnlockIdempotent(context.Background(), g.AccountID, resAsset, backendclient.ToRawUnits(resAmount), g.ID+":release"); err != nil {
 					return err

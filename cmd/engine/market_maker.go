@@ -198,7 +198,7 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			http.Error(w, fmt.Sprintf("replacement failed: %v", err), http.StatusBadRequest)
 			return
 		}
-		if err := d.ledger.ReplaceReservations(req.Account, targets); err != nil {
+		if err := d.ledger.ReplaceReservations(req.Account, market, targets); err != nil {
 			// The book has already been swapped to the new orders, so there
 			// is no old book state left to roll back to — put the OLD
 			// reservation totals back rather than leaving the account
@@ -207,13 +207,13 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			// a target that exceeds the account's real balance, which
 			// RequiredFor/the earlier validation above is expected to have
 			// already prevented for a well-formed dedicated MM wallet.
-			_ = d.ledger.ReplaceReservations(req.Account, oldTargets)
+			_ = d.ledger.ReplaceReservations(req.Account, market, oldTargets)
 			http.Error(w, "risk: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		if d.backend.Enabled() {
 			if err := d.backend.ReplaceLocks(r.Context(), req.Account, toRaw(targets)); err != nil {
-				_ = d.ledger.ReplaceReservations(req.Account, oldTargets)
+				_ = d.ledger.ReplaceReservations(req.Account, market, oldTargets)
 				http.Error(w, "balance replacement failed: "+err.Error(), http.StatusConflict)
 				return
 			}

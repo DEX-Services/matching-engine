@@ -166,7 +166,7 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset string, side models.OrderSide,
 	qty, price fixedpoint.Fixed, leverage int, marginMode string, isLiquidation bool, fee fixedpoint.Fixed) error {
 	if fee.IsPositive() {
-		if err := f.ledger.Debit(accountID, quoteAsset, fee); err != nil {
+		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, fee); err != nil {
 			return fmt.Errorf("debit futures fee: %w", err)
 		}
 		// SettleFee (not the plain Settle used for margin below) so
@@ -194,7 +194,7 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 	if existing == nil || existing.Side == side {
 		notional := price.Mul(qty)
 		margin := risk.MarginRequired(notional, leverage)
-		if err := f.ledger.Debit(accountID, quoteAsset, margin); err != nil {
+		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, margin); err != nil {
 			return err
 		}
 		marginKey := tradeID + ":" + accountID + ":open-margin"
@@ -214,7 +214,7 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 	if openQty.IsPositive() {
 		notional := price.Mul(openQty)
 		margin := risk.MarginRequired(notional, leverage)
-		if err := f.ledger.Debit(accountID, quoteAsset, margin); err != nil {
+		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, margin); err != nil {
 			return err
 		}
 		// Distinct key from the open-margin branch above: this is the
@@ -298,9 +298,9 @@ func (f *FuturesSettlement) realizeAndCredit(tradeID, accountID, quoteAsset stri
 		settlement = fixedpoint.Zero
 	}
 	if settlement.IsPositive() {
-		f.ledger.Credit(accountID, quoteAsset, settlement)
+		f.ledger.Credit(accountID, models.Futures, quoteAsset, settlement)
 	} else if settlement.IsNegative() {
-		if err := f.ledger.Debit(accountID, quoteAsset, settlement.Neg()); err != nil {
+		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
 			slog.Error("realizeAndCredit debit failed; ledger balance may go negative",
 				"account", accountID, "asset", quoteAsset, "amount", settlement.Neg(), "err", err)
 		}
@@ -390,11 +390,11 @@ func (f *FuturesSettlement) ApplyFunding(accountID, symbol string, payment fixed
 		return nil
 	}
 	if payment.IsNegative() {
-		if err := f.ledger.Debit(accountID, quoteAsset, payment.Neg()); err != nil {
+		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, payment.Neg()); err != nil {
 			return err
 		}
 	} else if payment.IsPositive() {
-		f.ledger.Credit(accountID, quoteAsset, payment)
+		f.ledger.Credit(accountID, models.Futures, quoteAsset, payment)
 	}
 	pos.Margin = pos.Margin.Add(payment)
 	pos.UpdatedAt = time.Now()

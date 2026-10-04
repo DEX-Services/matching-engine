@@ -93,21 +93,21 @@ func (s *SpotSettlement) Settle(trade *models.Trade) error {
 	}
 
 	// Buyer: pays quote (notional + fee), receives base.
-	if err := s.ledger.Debit(buyerID, quote, notional.Add(buyerFee)); err != nil {
+	if err := s.ledger.Debit(buyerID, models.Spot, quote, notional.Add(buyerFee)); err != nil {
 		return fmt.Errorf("spot settle debit buyer quote: %w", err)
 	}
-	s.ledger.Credit(buyerID, base, trade.Quantity)
+	s.ledger.Credit(buyerID, models.Spot, base, trade.Quantity)
 
 	// Seller: pays base, receives quote net of fee.
-	if err := s.ledger.Debit(sellerID, base, trade.Quantity); err != nil {
+	if err := s.ledger.Debit(sellerID, models.Spot, base, trade.Quantity); err != nil {
 		// Roll back the buyer leg so a failed settle leaves the ledger unchanged.
-		s.ledger.Credit(buyerID, quote, notional.Add(buyerFee))
-		if derr := s.ledger.Debit(buyerID, base, trade.Quantity); derr != nil {
+		s.ledger.Credit(buyerID, models.Spot, quote, notional.Add(buyerFee))
+		if derr := s.ledger.Debit(buyerID, models.Spot, base, trade.Quantity); derr != nil {
 			return fmt.Errorf("spot settle debit seller base: %w (rollback of buyer leg also failed: %v)", err, derr)
 		}
 		return fmt.Errorf("spot settle debit seller base: %w", err)
 	}
-	s.ledger.Credit(sellerID, quote, notional.Sub(sellerFee))
+	s.ledger.Credit(sellerID, models.Spot, quote, notional.Sub(sellerFee))
 
 	if trade.MakerSide == models.Buy {
 		trade.MakerFeePaid, trade.TakerFeePaid = buyerFee, sellerFee

@@ -76,8 +76,8 @@ func openWriterPosition(t *testing.T, ledger *risk.Ledger, os *OptionsSettlement
 
 func TestForceClosePosition_DebitsLossAndRemovesPosition(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Deposit("buyer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
-	ledger.Deposit("writer", "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("buyer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
+	ledger.Deposit("writer", models.Options, "BI2XUSD", fixedpoint.FromInt64(1_000_000))
 	os := NewOptionsSettlement(ledger, &backendclient.Client{})
 
 	expiry := time.Now().Add(24 * time.Hour)
@@ -89,7 +89,7 @@ func TestForceClosePosition_DebitsLossAndRemovesPosition(t *testing.T) {
 	// what the order-time risk check actually reserves) so ForceClosePosition
 	// has something real to release.
 	reserved := fixedpoint.FromInt64(60000)
-	if err := ledger.Reserve("writer", "BI2XUSD", reserved); err != nil {
+	if err := ledger.Reserve("writer", models.Options, "BI2XUSD", reserved); err != nil {
 		t.Fatalf("reserve: %v", err)
 	}
 
@@ -110,7 +110,7 @@ func TestForceClosePosition_DebitsLossAndRemovesPosition(t *testing.T) {
 	// Balance: started 1,000,000, received 500 premium already (via Settle),
 	// reserved 60000 (now released), then lost 200 on close ->
 	// 1,000,000 + 500 - 200 = 1,000,300.
-	got := ledger.Available("writer", "BI2XUSD")
+	got := ledger.Available("writer", models.Options, "BI2XUSD")
 	want := fixedpoint.FromInt64(1_000_000).Add(fixedpoint.FromInt64(500)).Sub(fixedpoint.FromInt64(200))
 	if !got.Equal(want) {
 		t.Fatalf("writer balance after force-close = %s, want %s", got, want)

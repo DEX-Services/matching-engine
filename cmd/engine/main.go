@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -688,7 +689,7 @@ func main() {
 					var amount fixedpoint.Fixed
 					asset, amount = risk.EstimatedRequired(order, estPrice)
 					if amount.IsPositive() {
-						ledger.Release(order.AccountID, asset, amount)
+						ledger.Release(order.AccountID, order.Market, asset, amount)
 						if backend.Enabled() {
 							// A cancellation must durably release its hold before the
 							// caller can place replacement quotes. Async unlocks raced
@@ -1001,12 +1002,21 @@ func main() {
 			http.Error(w, "account and asset are required", http.StatusBadRequest)
 			return
 		}
+		// market defaults to SPOT for back-compat with existing callers/tooling
+		// that query this debug endpoint without a market parameter — SPOT is
+		// the general-purpose pool external balance-movement (deposits,
+		// admin adjustments, withdrawals) targets by default, same rationale
+		// as /internal/ledger/sync below.
+		market := models.MarketType(strings.ToUpper(q.Get("market")))
+		if market == "" {
+			market = models.Spot
+		}
 		writeJSON(w, http.StatusOK, BalanceResponse{
 			Account:   account,
 			Asset:     asset,
-			Balance:   ledger.Balance(account, asset).String(),
-			Reserved:  ledger.Reserved(account, asset).String(),
-			Available: ledger.Available(account, asset).String(),
+			Balance:   ledger.Balance(account, market, asset).String(),
+			Reserved:  ledger.Reserved(account, market, asset).String(),
+			Available: ledger.Available(account, market, asset).String(),
 		})
 	}))
 
@@ -1043,11 +1053,17 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		// External balance movement (deposits, admin adjustments, approved
+		// withdrawals) always targets the SPOT pool: Dex-Backend's
+		// user_balances is the general-purpose wallet a user's funds land in
+		// by default, and moving funds into Futures/Options is an explicit,
+		// in-engine action (TransferBetweenPools) a user takes afterward —
+		// never an implicit side effect of an external deposit/withdrawal.
 		switch req.Direction {
 		case "credit":
-			ledger.Credit(req.AccountID, req.Asset, amount)
+			ledger.Credit(req.AccountID, models.Spot, req.Asset, amount)
 		case "debit":
-			if err := ledger.Debit(req.AccountID, req.Asset, amount); err != nil {
+			if err := ledger.Debit(req.AccountID, models.Spot, req.Asset, amount); err != nil {
 				// Didn't actually apply: release the id so a legitimate
 				// retry (after the underlying issue is fixed) isn't
 				// silently swallowed as "already done".
@@ -1663,8 +1679,8 @@ func splitOptionSymbol(symbol string) []string {
 
 func runDemo(reg *matching.Registry, ledger *risk.Ledger) {
 	const sym, mkt = "BTC-USDT", models.Spot
-	_ = ledger.Deposit("buyer", "USDT", fixedpoint.FromInt64(100_000))
-	_ = ledger.Deposit("seller", "BTC", fixedpoint.FromInt64(100))
+	_ = ledger.Deposit("buyer", mkt, "USDT", fixedpoint.FromInt64(100_000))
+	_ = ledger.Deposit("seller", mkt, "BTC", fixedpoint.FromInt64(100))
 
 	sub := func(acct string, side models.OrderSide, price, qty string) *models.Order {
 		o := &models.Order{
@@ -1709,7 +1725,7 @@ func runDemo(reg *matching.Registry, ledger *risk.Ledger) {
 	}
 	fmt.Printf("  Market sell status=%s filled=%s\n", mktO.Status, mktO.Filled)
 
-	fmt.Printf("\nBuyer  USDT: %s  BTC: %s\n", ledger.Balance("buyer", "USDT"), ledger.Balance("buyer", "BTC"))
-	fmt.Printf("Seller BTC:  %s  USDT: %s\n\n", ledger.Balance("seller", "BTC"), ledger.Balance("seller", "USDT"))
+	fmt.Printf("\nBuyer  USDT: %s  BTC: %s\n", ledger.Balance("buyer", mkt, "USDT"), ledger.Balance("buyer", mkt, "BTC"))
+	fmt.Printf("Seller BTC:  %s  USDT: %s\n\n", ledger.Balance("seller", mkt, "BTC"), ledger.Balance("seller", mkt, "USDT"))
 	fmt.Println("HTTP server :8080 — Ctrl+C to exit")
 }

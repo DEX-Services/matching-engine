@@ -565,7 +565,7 @@ func (e *Engine) checkCross(positions []*settlement.Position, accountID, quoteAs
 		totalMM = totalMM.Add(pos.MaintenanceMargin(mark, cfg.MaintenanceMarginRate))
 	}
 
-	available := e.ledger.Available(accountID, quoteAsset)
+	available := e.ledger.Available(accountID, models.Futures, quoteAsset)
 	equity := totalMargin.Add(totalPnL).Add(available)
 
 	if equity.GreaterThanOrEqual(totalMM) {
@@ -625,7 +625,7 @@ func (e *Engine) crossSafe(positions []*settlement.Position, accountID, quoteAss
 	if totalMM.IsZero() {
 		return true
 	}
-	available := e.ledger.Available(accountID, quoteAsset)
+	available := e.ledger.Available(accountID, models.Futures, quoteAsset)
 	equity := totalMargin.Add(totalPnL).Add(available)
 	return equity.GreaterThanOrEqual(totalMM)
 }

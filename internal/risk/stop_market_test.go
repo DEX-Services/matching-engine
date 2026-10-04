@@ -12,7 +12,7 @@ import (
 // order to a resting LIMIT once triggered — see orderbook.processStopTriggers).
 func newStopMarketOrder(accountID string, side models.OrderSide, qty, stopPrice string) *models.Order {
 	return &models.Order{
-		ID: "stop-1", AccountID: accountID, Symbol: "BTC-USDT",
+		ID: "stop-1", AccountID: accountID, Symbol: "BTC-USDT", Market: models.Spot,
 		Side: side, Type: models.Stop,
 		Quantity:  fixedpoint.MustFromString(qty),
 		StopPrice: fixedpoint.MustFromString(stopPrice),
@@ -40,7 +40,7 @@ func TestCheck_StopMarket_RejectsZeroBalance(t *testing.T) {
 func TestCheck_StopMarket_AllowsPositiveBalance(t *testing.T) {
 	ledger := NewLedger()
 	checker := NewChecker(ledger)
-	ledger.Deposit("trader", "USDT", fixedpoint.FromInt64(1000))
+	ledger.Deposit("trader", models.Spot, "USDT", fixedpoint.FromInt64(1000))
 
 	order := newStopMarketOrder("trader", models.Buy, "1", "50000")
 	if err := checker.Check(order); err != nil {
@@ -74,12 +74,12 @@ func TestReleaseAmountFor_StopMarket_ReturnsZero(t *testing.T) {
 func TestChecker_Release_StopMarket_DoesNotTouchLedger(t *testing.T) {
 	ledger := NewLedger()
 	checker := NewChecker(ledger)
-	ledger.Deposit("trader", "USDT", fixedpoint.FromInt64(1000))
+	ledger.Deposit("trader", models.Spot, "USDT", fixedpoint.FromInt64(1000))
 
 	order := newStopMarketOrder("trader", models.Buy, "1", "50000")
-	before := ledger.Available("trader", "USDT")
+	before := ledger.Available("trader", models.Spot, "USDT")
 	checker.Release(order) // must be a no-op: the estimated reservation lives outside this order's fields
-	after := ledger.Available("trader", "USDT")
+	after := ledger.Available("trader", models.Spot, "USDT")
 	if !before.Equal(after) {
 		t.Fatalf("Checker.Release on a stop-market order changed available balance: before=%s after=%s", before, after)
 	}

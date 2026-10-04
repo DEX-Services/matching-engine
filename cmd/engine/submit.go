@@ -356,7 +356,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	}
 
 	if resAmount.IsPositive() {
-		if err := d.ledger.Reserve(o.AccountID, resAsset, resAmount); err != nil {
+		if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, resAmount); err != nil {
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))
 		}
 		// Mirror the reservation into Postgres synchronously: if the real
@@ -365,7 +365,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 		// local reservation and reject the order.
 		if d.backend.Enabled() {
 			if err := d.backend.LockIdempotent(ctx, o.AccountID, resAsset, backendclient.ToRawUnits(resAmount), o.ID); err != nil {
-				d.ledger.Release(o.AccountID, resAsset, resAmount)
+				d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
 				return rejectPipeline(d, o, "balance lock failed: "+err.Error(), http.StatusBadRequest, fmt.Errorf("risk: balance lock failed: %w", err))
 			}
 		}
@@ -382,7 +382,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 		_, restingReserved := risk.ReleaseAmountFor(o)
 		overReserved := resAmount.Sub(filledDebit).Sub(restingReserved)
 		if overReserved.IsPositive() {
-			d.ledger.Release(o.AccountID, resAsset, overReserved)
+			d.ledger.Release(o.AccountID, o.Market, resAsset, overReserved)
 			if d.backend.Enabled() {
 				// Idempotency key generated once here, outside Async's retry
 				// loop, and reused across every retry attempt of this one
@@ -431,11 +431,11 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 				}
 			}
 			if shortfall := recheckAmount.Sub(resAmount); shortfall.IsPositive() {
-				if err := d.ledger.Reserve(o.AccountID, resAsset, shortfall); err == nil {
+				if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, shortfall); err == nil {
 					topUpOK := true
 					if d.backend.Enabled() {
 						if err := d.backend.LockIdempotent(ctx, o.AccountID, resAsset, backendclient.ToRawUnits(shortfall), o.ID+":topup"); err != nil {
-							d.ledger.Release(o.AccountID, resAsset, shortfall)
+							d.ledger.Release(o.AccountID, o.Market, resAsset, shortfall)
 							topUpOK = false
 						}
 					}
@@ -461,7 +461,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 		// Nothing filled in rejection paths (halt, FOK-not-filled,
 		// post-only-cross, invalid order) — release the full reservation.
 		if resAmount.IsPositive() {
-			d.ledger.Release(o.AccountID, resAsset, resAmount)
+			d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
 			if d.backend.Enabled() {
 				key := o.ID + ":reject-unlock"
 				amount := backendclient.ToRawUnits(resAmount)

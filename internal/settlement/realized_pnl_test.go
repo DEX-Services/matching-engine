@@ -13,8 +13,8 @@ import (
 // buy fill against a counter-seller, funding the buyer's margin first.
 func openLong(t *testing.T, f *FuturesSettlement, ledger *risk.Ledger, accountID, symbol, quote string, qty, price fixedpoint.Fixed) {
 	t.Helper()
-	ledger.Credit(accountID, quote, fixedpoint.FromInt64(1_000_000))
-	ledger.Credit("counterparty", quote, fixedpoint.FromInt64(1_000_000))
+	ledger.Credit(accountID, models.Futures, quote, fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("counterparty", models.Futures, quote, fixedpoint.FromInt64(1_000_000))
 	trade := &models.Trade{
 		ID: "open1", Symbol: symbol, Market: models.Futures,
 		Price: price, Quantity: qty,

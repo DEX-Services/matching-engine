@@ -22,8 +22,8 @@ func discountedFees(makerRate, takerRate fixedpoint.Fixed, discounts map[string]
 
 func TestSpotSettlement_ChargesDiscountedFeePerAccount(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Credit("buyer", "USDT", fixedpoint.FromInt64(1_000_000))
-	ledger.Credit("seller", "BTC", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("buyer", models.Spot, "USDT", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("seller", models.Spot, "BTC", fixedpoint.FromInt64(1_000_000))
 
 	maker := fixedpoint.MustFromString("0.0015") // 0.15%
 	taker := fixedpoint.MustFromString("0.0045") // 0.45%
@@ -59,8 +59,8 @@ func TestSpotSettlement_ChargesDiscountedFeePerAccount(t *testing.T) {
 
 func TestFuturesSettlement_ChargesMakerTakerFee(t *testing.T) {
 	ledger := risk.NewLedger()
-	ledger.Credit("buyer", "USDC", fixedpoint.FromInt64(1_000_000))
-	ledger.Credit("seller", "USDC", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("buyer", models.Futures, "USDC", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("seller", models.Futures, "USDC", fixedpoint.FromInt64(1_000_000))
 
 	maker := fixedpoint.MustFromString("0.00015") // 0.015%
 	taker := fixedpoint.MustFromString("0.00045") // 0.045%
@@ -95,7 +95,7 @@ func TestFuturesSettlement_ChargesMakerTakerFee(t *testing.T) {
 	// paid margin (price*qty/leverage = 5000) plus their maker fee.
 	margin := fixedpoint.FromInt64(50000).Div(fixedpoint.FromInt64(10))
 	wantBuyerBalance := fixedpoint.FromInt64(1_000_000).Sub(margin).Sub(wantMakerFee)
-	gotBuyerBalance := ledger.Available("buyer", "USDC")
+	gotBuyerBalance := ledger.Available("buyer", models.Futures, "USDC")
 	if !gotBuyerBalance.Equal(wantBuyerBalance) {
 		t.Errorf("buyer available balance = %s, want %s (margin + fee both debited)", gotBuyerBalance, wantBuyerBalance)
 	}
@@ -106,8 +106,8 @@ func TestFuturesSettlement_NilFeeLookupChargesNothing(t *testing.T) {
 	// package does) must behave exactly as before this feature existed —
 	// zero fees, not a nil-pointer panic.
 	ledger := risk.NewLedger()
-	ledger.Credit("buyer", "USDC", fixedpoint.FromInt64(1_000_000))
-	ledger.Credit("seller", "USDC", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("buyer", models.Futures, "USDC", fixedpoint.FromInt64(1_000_000))
+	ledger.Credit("seller", models.Futures, "USDC", fixedpoint.FromInt64(1_000_000))
 	f := NewFuturesSettlement(ledger, nil, nil, nil)
 
 	trade := &models.Trade{
@@ -132,7 +132,7 @@ func TestClosePosition_ChargesLiquidationFee(t *testing.T) {
 	qty := fixedpoint.FromInt64(1)
 	openLong(t, f, ledger, "acct1", symbol, quote, qty, fixedpoint.FromInt64(50000))
 
-	balanceBeforeClose := ledger.Available("acct1", quote)
+	balanceBeforeClose := ledger.Available("acct1", models.Futures, quote)
 
 	markPrice := fixedpoint.FromInt64(50000) // flat PnL, isolates the fee's effect
 	notional := markPrice.Mul(qty)
@@ -142,7 +142,7 @@ func TestClosePosition_ChargesLiquidationFee(t *testing.T) {
 
 	margin := fixedpoint.FromInt64(50000).Div(fixedpoint.FromInt64(10)) // leverage 10
 	wantBalance := balanceBeforeClose.Add(margin).Sub(liquidationFee)   // margin released, minus the fee
-	gotBalance := ledger.Available("acct1", quote)
+	gotBalance := ledger.Available("acct1", models.Futures, quote)
 	if !gotBalance.Equal(wantBalance) {
 		t.Errorf("balance after liquidation close = %s, want %s (margin released minus liquidation fee)", gotBalance, wantBalance)
 	}
@@ -157,13 +157,13 @@ func TestClosePosition_ZeroLiquidationFeeChangesNothing(t *testing.T) {
 	symbol, quote := "BTC-USDC", "USDC"
 	qty := fixedpoint.FromInt64(1)
 	openLong(t, f, ledger, "acct1", symbol, quote, qty, fixedpoint.FromInt64(50000))
-	balanceBeforeClose := ledger.Available("acct1", quote)
+	balanceBeforeClose := ledger.Available("acct1", models.Futures, quote)
 
 	f.ClosePosition("close1", "acct1", symbol, quote, fixedpoint.FromInt64(50000), fixedpoint.Zero)
 
 	margin := fixedpoint.FromInt64(50000).Div(fixedpoint.FromInt64(10))
 	wantBalance := balanceBeforeClose.Add(margin)
-	if got := ledger.Available("acct1", quote); !got.Equal(wantBalance) {
+	if got := ledger.Available("acct1", models.Futures, quote); !got.Equal(wantBalance) {
 		t.Errorf("balance = %s, want %s (margin released, no fee)", got, wantBalance)
 	}
 }
