@@ -1079,6 +1079,85 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 	})
 
+	// /internal/transfer moves funds between an account's own market pools
+	// (e.g. Spot -> Futures) inside the engine's in-memory ledger — the only
+	// way balance should ever cross a market boundary (Phase 2 of
+	// ~/.claude/plans/wallet-separation.md). Called by Dex-Backend's
+	// user-facing POST /wallet/transfer after it authenticates the end user;
+	// this endpoint itself trusts the shared engine secret the same way
+	// every other requireEngineServiceAuth route does. The engine is the
+	// live source of truth for both pools, so the move happens here first,
+	// then Postgres's user_balances mirror is updated best-effort via the
+	// existing backendclient Async path — exactly the same pattern every
+	// other ledger mutation in this file already follows.
+	mux.HandleFunc("/internal/transfer", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			AccountID  string `json:"accountId"`
+			FromMarket string `json:"fromMarket"`
+			ToMarket   string `json:"toMarket"`
+			Asset      string `json:"asset"`
+			Amount     string `json:"amount"`
+			RequestID  string `json:"requestId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AccountID == "" {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		fromMarket := models.MarketType(strings.ToUpper(req.FromMarket))
+		toMarket := models.MarketType(strings.ToUpper(req.ToMarket))
+		if fromMarket == "" || toMarket == "" {
+			http.Error(w, "fromMarket and toMarket are required", http.StatusBadRequest)
+			return
+		}
+		if fromMarket == toMarket {
+			http.Error(w, "fromMarket and toMarket must differ", http.StatusBadRequest)
+			return
+		}
+		amount, err := fixedpoint.FromString(req.Amount)
+		if err != nil || !amount.IsPositive() {
+			http.Error(w, "amount must be a positive decimal", http.StatusBadRequest)
+			return
+		}
+		if !ledgerSyncDedup.claim(req.RequestID) {
+			// Same requestId already applied: a retried call, not a new
+			// transfer — report success without moving funds a second time.
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if err := ledger.TransferBetweenPools(req.AccountID, fromMarket, toMarket, req.Asset, amount); err != nil {
+			ledgerSyncDedup.release(req.RequestID)
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		// Mirror into Postgres: debit the source pool's row, credit the
+		// destination pool's row, both via the plain credit endpoint (which
+		// accepts a negative amount as a debit — see InternalCreditBalance)
+		// since this is a direct balance move, not settlement of a prior
+		// lock. Best-effort/async like every other post-mutation sync in
+		// this file — the engine's in-memory ledger is already authoritative
+		// and correct at this point regardless of whether this HTTP
+		// round-trip succeeds.
+		if backend.Enabled() {
+			rawAmount := backendclient.ToRawUnits(amount)
+			debitKey := req.RequestID + ":transfer-debit"
+			backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: req.AccountID, Market: string(fromMarket), Asset: req.Asset, Amount: "-" + rawAmount, IdempotencyKey: debitKey}, func(ctx context.Context) error {
+				return backend.CreditMarketIdempotent(ctx, req.AccountID, string(fromMarket), req.Asset, "-"+rawAmount, debitKey)
+			})
+			creditKey := req.RequestID + ":transfer-credit"
+			backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: req.AccountID, Market: string(toMarket), Asset: req.Asset, Amount: rawAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
+				return backend.CreditMarketIdempotent(ctx, req.AccountID, string(toMarket), req.Asset, rawAmount, creditKey)
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "transferred",
+			"accountId":  req.AccountID,
+			"fromMarket": string(fromMarket),
+			"toMarket":   string(toMarket),
+			"asset":      req.Asset,
+			"amount":     amount.String(),
+		})
+	}))
+
 	mux.HandleFunc("/positions", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		account := q.Get("account")
