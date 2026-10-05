@@ -1032,6 +1032,7 @@ func main() {
 		}
 		var req struct {
 			AccountID string `json:"accountId"`
+			Market    string `json:"market"`
 			Asset     string `json:"asset"`
 			Amount    string `json:"amount"`
 			Direction string `json:"direction"`
@@ -1053,17 +1054,31 @@ func main() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		// External balance movement (deposits, admin adjustments, approved
-		// withdrawals) always targets the SPOT pool: Dex-Backend's
-		// user_balances is the general-purpose wallet a user's funds land in
-		// by default, and moving funds into Futures/Options is an explicit,
-		// in-engine action (TransferBetweenPools) a user takes afterward —
-		// never an implicit side effect of an external deposit/withdrawal.
+		// External balance movement for a REAL user (deposits, admin
+		// adjustments, approved withdrawals) always targets the SPOT pool
+		// by omitting market: Dex-Backend's user_balances is the
+		// general-purpose wallet a user's funds land in by default, and
+		// moving funds into Futures/Options is an explicit, in-engine
+		// action (TransferBetweenPools) a user takes afterward — never an
+		// implicit side effect of an external deposit/withdrawal.
+		//
+		// An explicit market is for internal desk-wallet funding only (see
+		// bots' mm.Service.Deposit/Withdraw/recreditDesk): a Futures/Options
+		// market-maker desk's admin-attested capital must land directly in
+		// that same pool, since its own orders reserve against it — a desk
+		// funded via the SPOT default here had its collateral sit in SPOT
+		// forever while every order it placed rejected "insufficient
+		// balance" against FUTURES, which stayed at 0 permanently (the bug
+		// this parameter closes).
+		market := models.MarketType(strings.ToUpper(req.Market))
+		if market == "" {
+			market = models.Spot
+		}
 		switch req.Direction {
 		case "credit":
-			ledger.Credit(req.AccountID, models.Spot, req.Asset, amount)
+			ledger.Credit(req.AccountID, market, req.Asset, amount)
 		case "debit":
-			if err := ledger.Debit(req.AccountID, models.Spot, req.Asset, amount); err != nil {
+			if err := ledger.Debit(req.AccountID, market, req.Asset, amount); err != nil {
 				// Didn't actually apply: release the id so a legitimate
 				// retry (after the underlying issue is fixed) isn't
 				// silently swallowed as "already done".

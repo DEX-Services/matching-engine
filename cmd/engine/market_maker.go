@@ -212,7 +212,7 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			return
 		}
 		if d.backend.Enabled() {
-			if err := d.backend.ReplaceLocks(r.Context(), req.Account, toRaw(targets)); err != nil {
+			if err := d.backend.ReplaceLocksMarket(r.Context(), req.Account, string(market), toRaw(targets)); err != nil {
 				_ = d.ledger.ReplaceReservations(req.Account, market, oldTargets)
 				http.Error(w, "balance replacement failed: "+err.Error(), http.StatusConflict)
 				return

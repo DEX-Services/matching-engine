@@ -91,6 +91,7 @@ type balanceReq struct {
 
 type replaceLocksReq struct {
 	UserID string            `json:"userId"`
+	Market string            `json:"market,omitempty"`
 	Locks  map[string]string `json:"locks"`
 }
 
@@ -168,12 +169,24 @@ func (c *Client) UnlockMarketIdempotent(ctx context.Context, userID, market, ass
 }
 
 // ReplaceLocks atomically sets durable reservations for a dedicated
-// market-maker account.
+// market-maker account's SPOT pool. See ReplaceLocksMarket for a
+// Futures/Options desk.
 func (c *Client) ReplaceLocks(ctx context.Context, userID string, locks map[string]string) error {
+	return c.ReplaceLocksMarket(ctx, userID, "", locks)
+}
+
+// ReplaceLocksMarket is ReplaceLocks against an explicit market pool —
+// Dex-Backend's ReplaceLocksForMarket must check/set the locked-margin
+// figure against the SAME pool a desk's ladder actually reserves against
+// (SPOT for a spot desk, FUTURES/OPTIONS otherwise), or every requote fails
+// "insufficient balance to lock" against a row the desk's real activity
+// never touches (confirmed bug — see Dex-Backend's ReplaceLocksForMarket
+// doc comment for the full story).
+func (c *Client) ReplaceLocksMarket(ctx context.Context, userID, market string, locks map[string]string) error {
 	if !c.Enabled() {
 		return nil
 	}
-	body, err := json.Marshal(replaceLocksReq{UserID: userID, Locks: locks})
+	body, err := json.Marshal(replaceLocksReq{UserID: userID, Market: market, Locks: locks})
 	if err != nil {
 		return err
 	}
