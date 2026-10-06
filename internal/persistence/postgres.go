@@ -29,7 +29,11 @@ func NewPool(ctx context.Context) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres config: %w", err)
 	}
-	cfg.MaxConns = 20 // matching engine needs few DB connections
+	// Shared Aiven instance's connection limit dropped from 100 to 25
+	// (2026-10-06) — see Dex-Backend's internal/db/db.go for the full
+	// rebalanced split (backend 10, matching-engine 6, bots 4,
+	// prediction-service 4, 1 spare).
+	cfg.MaxConns = 6
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres pool: %w", err)
