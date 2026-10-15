@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,6 +36,8 @@ func NewPool(ctx context.Context) (*pgxpool.Pool, error) {
 	// rebalanced split (backend 10, matching-engine 6, bots 4,
 	// prediction-service 4, 1 spare).
 	cfg.MaxConns = 6
+	// Release idle connections quickly so they don't sit against the limit.
+	cfg.MaxConnIdleTime = 30 * time.Second
 	// Safe behind PgBouncer in transaction mode: cache statement
 	// descriptions client-side instead of server-side prepared statements
 	// (which a transaction-mode pooler can't pin to one backend connection).
