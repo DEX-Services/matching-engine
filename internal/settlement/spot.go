@@ -45,18 +45,24 @@ func NewSpotSettlement(ledger *risk.Ledger, backend *backendclient.Client, fees 
 	return &SpotSettlement{ledger: ledger, backend: backend, fees: fees}
 }
 
-// Settle debits and credits both sides of the trade atomically in the ledger.
-// It is called inside the matching goroutine — no external locking needed.
-func (s *SpotSettlement) Settle(trade *models.Trade) error {
-	if trade.BuyOrder == nil || trade.SellOrder == nil {
-		return fmt.Errorf("spot settle: missing order references on trade %s", trade.ID)
-	}
+// spotLegs is one trade's resolved amounts. It is computed without touching
+// any state, so a batch can be validated before the first balance moves.
+type spotLegs struct {
+	trade               *models.Trade
+	base, quote         string
+	buyerID, sellerID   string
+	notional            fixedpoint.Fixed
+	buyerFee, sellerFee fixedpoint.Fixed
+}
 
+func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
+	if trade.BuyOrder == nil || trade.SellOrder == nil {
+		return spotLegs{}, fmt.Errorf("spot settle: missing order references on trade %s", trade.ID)
+	}
 	base, quote, err := parseSymbol(trade.Symbol)
 	if err != nil {
-		return err
+		return spotLegs{}, err
 	}
-
 	notional := trade.Price.Mul(trade.Quantity)
 	buyerID := trade.BuyOrder.AccountID
 	sellerID := trade.SellOrder.AccountID
@@ -77,45 +83,124 @@ func (s *SpotSettlement) Settle(trade *models.Trade) error {
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
 	}
+	return spotLegs{
+		trade: trade, base: base, quote: quote,
+		buyerID: buyerID, sellerID: sellerID,
+		notional: notional, buyerFee: buyerFee, sellerFee: sellerFee,
+	}, nil
+}
 
-	// Persist both sides as one backend transaction before changing the
-	// in-memory ledger. The durable reservations already exist, so a failure
-	// leaves both ledgers untouched rather than producing a partial credit.
+// applyLegs moves both sides of one trade inside txn. The caller must roll
+// the transaction back on error; no partial state survives that.
+func applyLegs(txn *risk.Txn, l spotLegs) error {
+	qty := l.trade.Quantity
+	// Buyer: pays quote (notional + fee), receives base.
+	if err := txn.Debit(l.buyerID, models.Spot, l.quote, l.notional.Add(l.buyerFee)); err != nil {
+		return fmt.Errorf("debit buyer quote: %w", err)
+	}
+	if err := txn.Credit(l.buyerID, models.Spot, l.base, qty); err != nil {
+		return fmt.Errorf("credit buyer base: %w", err)
+	}
+	// Seller: pays base, receives quote net of fee.
+	if err := txn.Debit(l.sellerID, models.Spot, l.base, qty); err != nil {
+		return fmt.Errorf("debit seller base: %w", err)
+	}
+	if err := txn.Credit(l.sellerID, models.Spot, l.quote, l.notional.Sub(l.sellerFee)); err != nil {
+		return fmt.Errorf("credit seller quote: %w", err)
+	}
+	return nil
+}
+
+// setFees records the fee amounts on the trade once its settlement is final.
+func setFees(l spotLegs) {
+	if l.trade.MakerSide == models.Buy {
+		l.trade.MakerFeePaid, l.trade.TakerFeePaid = l.buyerFee, l.sellerFee
+	} else {
+		l.trade.MakerFeePaid, l.trade.TakerFeePaid = l.sellerFee, l.buyerFee
+	}
+}
+
+// persist writes both legs of a trade to the backend as one transaction.
+func (s *SpotSettlement) persist(l spotLegs) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := s.backend.SettleSpot(ctx, buyerID, sellerID, base, quote,
-		backendclient.ToRawUnits(trade.Quantity),
-		backendclient.ToRawUnits(notional.Add(buyerFee)),
-		backendclient.ToRawUnits(notional.Sub(sellerFee)),
-		backendclient.ToRawUnits(buyerFee),
-		backendclient.ToRawUnits(sellerFee)); err != nil {
+	return s.backend.SettleSpot(ctx, l.buyerID, l.sellerID, l.base, l.quote,
+		backendclient.ToRawUnits(l.trade.Quantity),
+		backendclient.ToRawUnits(l.notional.Add(l.buyerFee)),
+		backendclient.ToRawUnits(l.notional.Sub(l.sellerFee)),
+		backendclient.ToRawUnits(l.buyerFee),
+		backendclient.ToRawUnits(l.sellerFee))
+}
+
+// Settle debits and credits both sides of the trade atomically in the ledger.
+// It is called inside the matching goroutine — no external locking needed.
+//
+// The backend write happens first, so a backend failure leaves the in-memory
+// ledger untouched. The ledger steps run in one Txn, so a failure part-way
+// through is rolled back instead of leaving one side applied.
+func (s *SpotSettlement) Settle(trade *models.Trade) error {
+	l, err := s.prepareLegs(trade)
+	if err != nil {
+		return err
+	}
+	if err := s.persist(l); err != nil {
 		return fmt.Errorf("spot settle backend: %w", err)
 	}
-
-	// Buyer: pays quote (notional + fee), receives base.
-	if err := s.ledger.Debit(buyerID, models.Spot, quote, notional.Add(buyerFee)); err != nil {
-		return fmt.Errorf("spot settle debit buyer quote: %w", err)
+	txn := s.ledger.Begin()
+	if err := applyLegs(txn, l); err != nil {
+		_ = txn.Rollback()
+		return fmt.Errorf("spot settle: %w", err)
 	}
-	s.ledger.Credit(buyerID, models.Spot, base, trade.Quantity)
-
-	// Seller: pays base, receives quote net of fee.
-	if err := s.ledger.Debit(sellerID, models.Spot, base, trade.Quantity); err != nil {
-		// Roll back the buyer leg so a failed settle leaves the ledger unchanged.
-		s.ledger.Credit(buyerID, models.Spot, quote, notional.Add(buyerFee))
-		if derr := s.ledger.Debit(buyerID, models.Spot, base, trade.Quantity); derr != nil {
-			return fmt.Errorf("spot settle debit seller base: %w (rollback of buyer leg also failed: %v)", err, derr)
-		}
-		return fmt.Errorf("spot settle debit seller base: %w", err)
+	if err := txn.Commit(); err != nil {
+		return fmt.Errorf("spot settle commit: %w", err)
 	}
-	s.ledger.Credit(sellerID, models.Spot, quote, notional.Sub(sellerFee))
-
-	if trade.MakerSide == models.Buy {
-		trade.MakerFeePaid, trade.TakerFeePaid = buyerFee, sellerFee
-	} else {
-		trade.MakerFeePaid, trade.TakerFeePaid = sellerFee, buyerFee
-	}
-
+	setFees(l)
 	return nil
+}
+
+// SettleBatch settles several fills of one symbol as a unit, for a multi-fill
+// FOK order. All legs are validated first. Then every trade's ledger steps run
+// in a single Txn, so a failure in any trade leaves no balance changed.
+//
+// Backend writes run after the ledger commit, because a backend call cannot be
+// rolled back. If a backend write fails here, the ledger stays committed and
+// the function returns that trade's index with the error. The caller halts the
+// symbol. This durability gap is documented and is not crash-safe.
+func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
+	if len(trades) == 0 {
+		return 0, nil
+	}
+	legs := make([]spotLegs, len(trades))
+	for i, t := range trades {
+		if t.Symbol != trades[0].Symbol {
+			return i, fmt.Errorf("spot settle: batch mixes symbols %s and %s", trades[0].Symbol, t.Symbol)
+		}
+		l, err := s.prepareLegs(t)
+		if err != nil {
+			return i, err
+		}
+		legs[i] = l
+	}
+
+	txn := s.ledger.Begin()
+	for i, l := range legs {
+		if err := applyLegs(txn, l); err != nil {
+			_ = txn.Rollback()
+			return i, fmt.Errorf("spot settle batch: %w", err)
+		}
+	}
+	if err := txn.Commit(); err != nil {
+		return len(trades) - 1, fmt.Errorf("spot settle commit: %w", err)
+	}
+	for _, l := range legs {
+		setFees(l)
+	}
+	for i, l := range legs {
+		if err := s.persist(l); err != nil {
+			return i, fmt.Errorf("spot settle backend after ledger commit: %w", err)
+		}
+	}
+	return 0, nil
 }
 
 func parseSymbol(symbol string) (base, quote string, err error) {
