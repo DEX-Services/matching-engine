@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -165,6 +166,41 @@ func rejectPipeline(d submitDeps, o *models.Order, reason string, status int, er
 // slippageBps is the raw query-string value ("" if not supplied). Returns
 // the post-submit snapshot, trades, and (on error) the HTTP status the
 // caller should respond with.
+// prepareBudgetOrder validates a budget-based futures market order and sets
+// its fee rate and lot size from server-side configuration. The client only
+// supplies the budget and leverage, so the engine never trusts a
+// client-supplied fee or lot size for risk checks.
+func prepareBudgetOrder(d submitDeps, o *models.Order) error {
+	if o.Market != models.Futures {
+		return errors.New("budget orders are only supported for futures")
+	}
+	if o.Quantity.IsPositive() {
+		return errors.New("budget orders cannot also specify a quantity")
+	}
+	if o.ReduceOnly || o.InternalLiquidation {
+		return errors.New("budget orders cannot be reduce-only")
+	}
+	if o.Leverage < 1 {
+		return errors.New("budget orders require leverage of at least 1")
+	}
+	cfg, err := d.symbolRegistry.Get(o.Symbol, o.Market)
+	if err != nil {
+		return err
+	}
+	if !cfg.LotSize.IsPositive() {
+		return errors.New("symbol has no positive lot size")
+	}
+	// A budget order only opens or adds to a position. Settlement's margin
+	// accounting for an opposite-direction (closing) fill does not match the
+	// up-front budget reservation, so that case must use a quantity order.
+	if pos := d.futuresSettlement.GetPosition(o.AccountID, o.Symbol); pos != nil && pos.Side != o.Side {
+		return errors.New("budget orders cannot reduce or flip an open position; use a quantity order")
+	}
+	o.BudgetFeeRate = d.futuresSettlement.TakerFeeRate(o.Symbol, o.AccountID)
+	o.BudgetLotSize = cfg.LotSize
+	return nil
+}
+
 func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
 	// Market-order slippage protection: an optional slippageBps value caps
 	// how far a market order may walk the book from the best opposite quote
@@ -218,6 +254,11 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	// Checked against the position as it stands at order-entry time; this is
 	// a pre-trade guard, not a per-fill clamp, consistent with how the
 	// reservation sizing below is also computed at entry time.
+	if o.Budget.IsPositive() {
+		if err := prepareBudgetOrder(d, o); err != nil {
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
+		}
+	}
 	if o.ReduceOnly && o.Market == models.Futures && !o.InternalLiquidation {
 		pos := d.futuresSettlement.GetPosition(o.AccountID, o.Symbol)
 		if err := checkReduceOnly(o, pos); err != nil {
@@ -304,7 +345,12 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	//   Buy limits / spot: the limit price (a buyer never pays more).
 	var resAsset string
 	var resAmount fixedpoint.Fixed
-	if o.Type == models.Market || (o.Type == models.Stop && !o.Price.IsPositive()) {
+	if o.Budget.IsPositive() {
+		// A budget order reserves its whole budget, fee included, up front.
+		// Matching spends at most this amount (margin plus taker fee per fill),
+		// and releaseOverReservation returns whatever is left unspent.
+		resAsset, resAmount = risk.BudgetAsset(o), o.Budget
+	} else if o.Type == models.Market || (o.Type == models.Stop && !o.Price.IsPositive()) {
 		eng, gerr := d.reg.Get(o.Symbol, o.Market)
 		if gerr != nil {
 			return rejectPipeline(d, o, gerr.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", gerr))
@@ -417,7 +463,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	// engine's single channel to run" (microseconds). It does not
 	// eliminate the window in principle, but it removes the dominant, real
 	// cause confirmed above.
-	if (o.Type == models.Market || (o.Type == models.Stop && !o.Price.IsPositive())) && resAmount.IsPositive() {
+	if !o.Budget.IsPositive() && (o.Type == models.Market || (o.Type == models.Stop && !o.Price.IsPositive())) && resAmount.IsPositive() {
 		if eng, gerr := d.reg.Get(o.Symbol, o.Market); gerr == nil {
 			recheckPrice := worstCaseFillPrice(eng, o.IsBuy(), o.RemainingQty())
 			_, recheckAmount := risk.EstimatedRequired(o, recheckPrice)

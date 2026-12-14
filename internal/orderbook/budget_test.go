@@ -32,7 +32,7 @@ func TestBudgetMarketOrderStopsAtBudgetAcrossPriceLevels(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	order := mkOrder("buyer", models.Buy, models.Market, "0", "0.01")
+	order := mkOrder("buyer", models.Buy, models.Market, "0", "0")
 	order.Budget = fixedpoint.MustFromString("10")
 	order.BudgetFeeRate = fixedpoint.MustFromString("0.001")
 	order.BudgetLotSize = fixedpoint.MustFromString("0.00001")
@@ -49,5 +49,33 @@ func TestBudgetMarketOrderStopsAtBudgetAcrossPriceLevels(t *testing.T) {
 	}
 	if order.Filled.String() != "0.00197" {
 		t.Fatalf("filled %s", order.Filled)
+	}
+}
+
+// A short budget order walks the bids, so affordability is computed at each
+// bid price and never capped by the best ask.
+func TestBudgetShortMarketOrderUsesBidPrices(t *testing.T) {
+	book := New("BTC-USDT", models.Futures)
+	for _, order := range []*models.Order{
+		mkOrder("bid1", models.Buy, models.Limit, "50000", "0.001"),
+		mkOrder("bid2", models.Buy, models.Limit, "49800", "0.01"),
+	} {
+		if _, _, err := book.Submit(order); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order := mkOrder("seller", models.Sell, models.Market, "0", "0")
+	order.Budget = fixedpoint.MustFromString("10")
+	order.BudgetFeeRate = fixedpoint.MustFromString("0.001")
+	order.BudgetLotSize = fixedpoint.MustFromString("0.00001")
+	order.Leverage = 10
+	if _, _, err := book.Submit(order); err != nil {
+		t.Fatal(err)
+	}
+	if order.BudgetSpent.GreaterThan(order.Budget) {
+		t.Fatalf("spent %s > budget %s", order.BudgetSpent, order.Budget)
+	}
+	if order.Filled.IsZero() {
+		t.Fatal("short budget order filled nothing")
 	}
 }

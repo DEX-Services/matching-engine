@@ -604,6 +604,12 @@ func FilledDebit(order *models.Order, trades []*models.Trade) fixedpoint.Fixed {
 				debit = debit.Add(t.TakerFeePaid)
 			}
 		}
+		// A budget order is always the aggressor, so its futures opening fee
+		// is the taker fee. It is part of the budget reservation and settles
+		// against it, so it must count as consumed when releasing the rest.
+		if order.Budget.IsPositive() && order.Market == models.Futures {
+			debit = debit.Add(t.TakerFeePaid)
+		}
 		total = total.Add(debit)
 	}
 	return total
@@ -654,6 +660,12 @@ func releaseAmount(order *models.Order) (asset string, amount fixedpoint.Fixed) 
 // for market orders whose own Price is zero.
 func releaseAmountAt(order *models.Order, price fixedpoint.Fixed) (asset string, amount fixedpoint.Fixed) {
 	return assetFor(order), notionalFor(order, order.RemainingQty(), price)
+}
+
+// BudgetAsset returns the asset a budget order reserves and spends from: the
+// quote currency of its futures symbol.
+func BudgetAsset(order *models.Order) string {
+	return assetFor(order)
 }
 
 func assetFor(order *models.Order) string {

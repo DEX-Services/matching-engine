@@ -320,7 +320,16 @@ func (b *Book) AllOrders() []*models.Order {
 
 func (b *Book) processMarket(order *models.Order) ([]*models.Trade, []*models.Order, error) {
 	trades, cancelled := b.matchAggressively(order)
-	if order.RemainingQty().IsPositive() {
+	if order.Budget.IsPositive() {
+		// A budget order never rests. Whatever budget was not spent (no more
+		// liquidity, slippage limit, or less than one lot affordable) is
+		// released by the engine as part of the reservation release.
+		order.Status = models.StatusCancelled
+		order.RejectReason = "budget not fully spent: liquidity, slippage or lot size limit reached"
+		if order.Filled.IsZero() {
+			order.RejectReason = "no fill affordable within budget, slippage or available liquidity"
+		}
+	} else if order.RemainingQty().IsPositive() {
 		// Market orders cannot rest; cancel any unfilled remainder.
 		order.Status = models.StatusCancelled
 		order.RejectReason = "insufficient opposing liquidity to fill remainder"
@@ -382,7 +391,7 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 	var trades []*models.Trade
 	var cancelledMakers []*models.Order
 
-	for aggressor.RemainingQty().IsPositive() {
+	for aggressorCapacity(aggressor).IsPositive() {
 		level := b.bestOppositeLevel(aggressor)
 		if level == nil {
 			break
@@ -414,19 +423,20 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		}
 
 		// Determine fill quantity: minimum of remaining on both sides.
-		fillQty := fixedpoint.Min(aggressor.RemainingQty(), maker.RemainingQty())
+		fillQty := fixedpoint.Min(aggressorCapacity(aggressor), maker.RemainingQty())
 		fillPrice := maker.Price // price-time priority: maker sets the price
 		if aggressor.Budget.IsPositive() {
+			// Budget orders are sized at each actual fill price: the quantity
+			// is limited to what the unspent budget buys at this level, on a
+			// whole lot, including the opening fee at this account's taker rate.
+			fillQty = fillQty - fillQty%aggressor.BudgetLotSize
 			remainingBudget := aggressor.Budget.Sub(aggressor.BudgetSpent)
 			affordable := affordableBudgetQuantity(remainingBudget, fillPrice, aggressor.BudgetFeeRate, aggressor.BudgetLotSize, aggressor.Leverage)
 			fillQty = fixedpoint.Min(fillQty, affordable)
 			if !fillQty.IsPositive() {
 				break
 			}
-			notional := fillPrice.Mul(fillQty)
-			margin := notional.Div(fixedpoint.FromInt64(int64(aggressor.Leverage)))
-			fee := notional.Mul(aggressor.BudgetFeeRate)
-			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(margin).Add(fee)
+			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(budgetCost(fillQty, fillPrice, aggressor.BudgetFeeRate, aggressor.Leverage))
 		}
 
 		// Apply fill to both orders.
@@ -905,7 +915,16 @@ func validateOrder(order *models.Order) error {
 	if order.Side != models.Buy && order.Side != models.Sell {
 		return fmt.Errorf("invalid side: %s", order.Side)
 	}
-	if order.Quantity.IsNegative() || order.Quantity.IsZero() {
+	if order.Budget.IsPositive() {
+		// Budget orders size themselves while matching: they must be futures
+		// market orders that carry no quantity of their own.
+		if (order.Type != models.Market && order.Type != models.IOC) || order.Quantity.IsPositive() {
+			return errors.New("budget orders must be market (or market with slippage cap) orders without a quantity")
+		}
+		if !order.BudgetLotSize.IsPositive() || order.BudgetFeeRate.IsNegative() || order.Leverage < 1 {
+			return errors.New("budget order requires lot size, fee rate and leverage")
+		}
+	} else if order.Quantity.IsNegative() || order.Quantity.IsZero() {
 		return errors.New("quantity must be positive")
 	}
 	if order.Type == models.Limit || order.Type == models.PostOnly ||

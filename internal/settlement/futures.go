@@ -137,12 +137,20 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 		buyerFee, sellerFee = makerFee, takerFee
 	}
 
-	if err := f.applyFill(trade.ID, buyerID, trade.Symbol, quote, models.Buy, trade.Quantity, trade.Price, buyerLeverage, buyerMarginMode, trade.BuyOrder.InternalLiquidation, buyerFee); err != nil {
+	// Both sides apply inside one settlement transaction. If either side fails,
+	// the ledger and positions of both accounts are restored and no backend
+	// write or event is emitted, so a half-settled trade can never persist.
+	snapshot := f.snapshotAccounts(trade.Symbol, buyerID, sellerID)
+	tx := &settleTx{}
+	if err := f.applyFill(tx, trade.ID, buyerID, trade.Symbol, quote, models.Buy, trade.Quantity, trade.Price, buyerLeverage, buyerMarginMode, trade.BuyOrder.InternalLiquidation, buyerFee); err != nil {
+		snapshot.restore()
 		return fmt.Errorf("futures: apply buyer fill: %w", err)
 	}
-	if err := f.applyFill(trade.ID, sellerID, trade.Symbol, quote, models.Sell, trade.Quantity, trade.Price, sellerLeverage, sellerMarginMode, trade.SellOrder.InternalLiquidation, sellerFee); err != nil {
+	if err := f.applyFill(tx, trade.ID, sellerID, trade.Symbol, quote, models.Sell, trade.Quantity, trade.Price, sellerLeverage, sellerMarginMode, trade.SellOrder.InternalLiquidation, sellerFee); err != nil {
+		snapshot.restore()
 		return fmt.Errorf("futures: apply seller fill: %w", err)
 	}
+	tx.commit()
 
 	if trade.MakerSide == models.Buy {
 		trade.MakerFeePaid, trade.TakerFeePaid = buyerFee, sellerFee
@@ -151,6 +159,82 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 	}
 
 	return nil
+}
+
+// settleTx collects backend writes and events produced while settling a trade.
+// They are only run by commit, so a settlement that fails part-way emits
+// nothing. A nil *settleTx runs each effect immediately, which is what
+// single-step callers like ClosePosition need.
+type settleTx struct {
+	effects []func()
+}
+
+func (t *settleTx) add(effect func()) {
+	if t == nil {
+		effect()
+		return
+	}
+	t.effects = append(t.effects, effect)
+}
+
+func (t *settleTx) commit() {
+	for _, effect := range t.effects {
+		effect()
+	}
+	t.effects = nil
+}
+
+// settlementSnapshot captures the ledger and position state a trade can
+// change, so a failed Settle can restore it.
+type settlementSnapshot struct {
+	f         *FuturesSettlement
+	ledger    *risk.LedgerSnapshot
+	positions map[string]*Position // nil value means the position did not exist
+}
+
+// TakerFeeRate returns the taker fee rate charged on futures trades for
+// accountID on symbol. Zero is returned when no fee lookup is configured,
+// matching Settle, which then charges no fee.
+func (f *FuturesSettlement) TakerFeeRate(symbol string, accountID string) fixedpoint.Fixed {
+	if f.fees == nil {
+		return fixedpoint.Zero
+	}
+	_, taker := f.fees(symbol, models.Futures, accountID)
+	return taker
+}
+
+func (f *FuturesSettlement) snapshotAccounts(symbol string, accountIDs ...string) *settlementSnapshot {
+	s := &settlementSnapshot{
+		f:         f,
+		ledger:    f.ledger.Snapshot(accountIDs...),
+		positions: make(map[string]*Position),
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for _, id := range accountIDs {
+		key := id + ":" + symbol
+		if pos, ok := f.positions[key]; ok {
+			cp := *pos
+			s.positions[key] = &cp
+		} else {
+			s.positions[key] = nil
+		}
+	}
+	return s
+}
+
+func (s *settlementSnapshot) restore() {
+	s.ledger.Restore()
+	s.f.mu.Lock()
+	defer s.f.mu.Unlock()
+	for key, pos := range s.positions {
+		if pos == nil {
+			delete(s.f.positions, key)
+			continue
+		}
+		cp := *pos
+		s.f.positions[key] = &cp
+	}
 }
 
 // applyFill applies one side of a trade fill to accountID's position. If the
@@ -163,7 +247,7 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 // fee is this side's maker/taker fee (already discount-adjusted), charged
 // against the account's quote-asset balance in addition to the margin debit
 // — it is not held as position margin and is never returned to the account.
-func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset string, side models.OrderSide,
+func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, side models.OrderSide,
 	qty, price fixedpoint.Fixed, leverage int, marginMode string, isLiquidation bool, fee fixedpoint.Fixed) error {
 	if fee.IsPositive() {
 		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, fee); err != nil {
@@ -184,8 +268,10 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 		// this exact fee settlement dedupes correctly even across restarts.
 		feeKey := tradeID + ":" + accountID + ":fee"
 		feeAmount := backendclient.ToRawUnits(fee)
-		backendclient.Async(backendclient.PendingSync{Op: "settleFee", AccountID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, IdempotencyKey: feeKey}, func(ctx context.Context) error {
-			return f.backend.SettleFeeIdempotent(ctx, accountID, quoteAsset, feeAmount, category, feeKey)
+		tx.add(func() {
+			backendclient.Async(backendclient.PendingSync{Op: "settleFee", AccountID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, IdempotencyKey: feeKey}, func(ctx context.Context) error {
+				return f.backend.SettleFeeIdempotent(ctx, accountID, quoteAsset, feeAmount, category, feeKey)
+			})
 		})
 	}
 
@@ -199,8 +285,10 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 		}
 		marginKey := tradeID + ":" + accountID + ":open-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-			return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+		tx.add(func() {
+			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+				return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+			})
 		})
 		f.updatePosition(accountID, symbol, side, qty, price, margin, leverage, marginMode)
 		return nil
@@ -209,7 +297,7 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 	closeQty := fixedpoint.Min(qty, existing.Size)
 	openQty := qty.Sub(closeQty)
 
-	f.closePortion(tradeID, accountID, symbol, quoteAsset, price, closeQty, isLiquidation)
+	f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, isLiquidation)
 
 	if openQty.IsPositive() {
 		notional := price.Mul(openQty)
@@ -223,8 +311,10 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 		// for the same tradeID+accountID.
 		marginKey := tradeID + ":" + accountID + ":reopen-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-			return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+		tx.add(func() {
+			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+				return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+			})
 		})
 		f.updatePosition(accountID, symbol, side, openQty, price, margin, leverage, marginMode)
 	}
@@ -235,7 +325,7 @@ func (f *FuturesSettlement) applyFill(tradeID, accountID, symbol, quoteAsset str
 // closeQty of accountID's existing position at symbol, crediting the result
 // to the ledger and (asynchronously) to Postgres. Deletes the position if it
 // is fully closed.
-func (f *FuturesSettlement) closePortion(tradeID, accountID, symbol, quoteAsset string, price, closeQty fixedpoint.Fixed, isLiquidation bool) {
+func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, price, closeQty fixedpoint.Fixed, isLiquidation bool) {
 	key := accountID + ":" + symbol
 	f.mu.Lock()
 	pos, ok := f.positions[key]
@@ -258,19 +348,21 @@ func (f *FuturesSettlement) closePortion(tradeID, accountID, symbol, quoteAsset 
 	}
 	f.mu.Unlock()
 
-	f.realizeAndCredit(tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin)
+	f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin)
 
 	if f.bus != nil {
-		f.bus.Publish(&models.Event{
-			Type:           models.EventRealizedPnl,
-			Symbol:         symbol,
-			Market:         string(models.Futures),
-			SequenceNumber: f.bus.NextOutOfBandSequence(),
-			RealizedPnl: &models.RealizedPnl{
-				AccountID: accountID, Symbol: symbol,
-				ClosedQty: closeQty, Pnl: pnl, MarginReturned: releaseMargin,
-				IsLiquidation: isLiquidation,
-			},
+		tx.add(func() {
+			f.bus.Publish(&models.Event{
+				Type:           models.EventRealizedPnl,
+				Symbol:         symbol,
+				Market:         string(models.Futures),
+				SequenceNumber: f.bus.NextOutOfBandSequence(),
+				RealizedPnl: &models.RealizedPnl{
+					AccountID: accountID, Symbol: symbol,
+					ClosedQty: closeQty, Pnl: pnl, MarginReturned: releaseMargin,
+					IsLiquidation: isLiquidation,
+				},
+			})
 		})
 	}
 }
@@ -287,7 +379,7 @@ func (f *FuturesSettlement) closePortion(tradeID, accountID, symbol, quoteAsset 
 // loss beyond the released margin is applied as a real debit. A failed debit
 // is logged as a critical error so the ledger divergence is visible for
 // reconciliation instead of being silently ignored.
-func (f *FuturesSettlement) realizeAndCredit(tradeID, accountID, quoteAsset string, margin, pnl fixedpoint.Fixed, isolated bool) {
+func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, quoteAsset string, margin, pnl fixedpoint.Fixed, isolated bool) {
 	settlement := margin.Add(pnl)
 	if isolated && settlement.IsNegative() {
 		// Isolated margin: loss is capped at the position's margin.
@@ -314,8 +406,10 @@ func (f *FuturesSettlement) realizeAndCredit(tradeID, accountID, quoteAsset stri
 	// already landed on Dex-Backend before a lost/timed-out response.
 	creditKey := tradeID + ":" + accountID + ":credit"
 	creditAmount := backendclient.ToRawUnits(settlement)
-	backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: creditAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
-		return f.backend.CreditMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, creditAmount, creditKey)
+	tx.add(func() {
+		backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: creditAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
+			return f.backend.CreditMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, creditAmount, creditKey)
+		})
 	})
 }
 
@@ -431,7 +525,7 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 	if liquidationFee.IsPositive() {
 		pnl = pnl.Sub(liquidationFee)
 	}
-	f.realizeAndCredit(closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin)
+	f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin)
 }
 
 // GetPosition returns a copy of the current position for an account/symbol,

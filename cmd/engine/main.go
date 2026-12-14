@@ -548,6 +548,18 @@ func main() {
 		strike, _ := fixedpoint.FromString(q.Get("strike"))
 		stopPrice, _ := fixedpoint.FromString(q.Get("stopPrice"))
 		reduceOnly := q.Get("reduceOnly") == "true"
+		// budget is the maximum BI2XUSD to spend, including the opening fee.
+		// Only the amount is client-supplied; fee rate and lot size are set by
+		// the engine from server-side configuration.
+		var budget fixedpoint.Fixed
+		if bs := q.Get("budget"); bs != "" {
+			b, berr := fixedpoint.FromString(bs)
+			if berr != nil || b.IsNegative() {
+				http.Error(w, "invalid budget", http.StatusBadRequest)
+				return
+			}
+			budget = b
+		}
 		var expiry time.Time
 		if exp := q.Get("expiry"); exp != "" {
 			expiry, _ = time.Parse(time.RFC3339, exp)
@@ -561,6 +573,7 @@ func main() {
 			StopPrice:  stopPrice,
 			OptionType: q.Get("optionType"), StrikePrice: strike, Expiry: expiry,
 			IsMarketMaker: models.IsMarketMakerAccount(q.Get("account")),
+			Budget:        budget,
 		}
 
 		snap, trades, status, err := submitOrderPipeline(r.Context(), submitDeps{

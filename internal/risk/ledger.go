@@ -155,6 +155,66 @@ func (l *Ledger) Debit(accountID string, market models.MarketType, asset string,
 	return nil
 }
 
+// LedgerSnapshot is a point-in-time copy of the balances and reservations of
+// a set of accounts. Multi-step settlement takes one before it starts so a
+// failure part-way through can be rolled back in full.
+type LedgerSnapshot struct {
+	l        *Ledger
+	balances map[string]map[models.MarketType]map[string]fixedpoint.Fixed
+	reserved map[string]map[models.MarketType]map[string]fixedpoint.Fixed
+}
+
+// Snapshot captures the current balances and reservations of accountIDs.
+func (l *Ledger) Snapshot(accountIDs ...string) *LedgerSnapshot {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s := &LedgerSnapshot{
+		l:        l,
+		balances: make(map[string]map[models.MarketType]map[string]fixedpoint.Fixed),
+		reserved: make(map[string]map[models.MarketType]map[string]fixedpoint.Fixed),
+	}
+	for _, id := range accountIDs {
+		s.balances[id] = copyPools(l.balances[id])
+		s.reserved[id] = copyPools(l.reserved[id])
+	}
+	return s
+}
+
+// Restore puts back the balances and reservations captured by Snapshot for
+// every account it covers. Accounts absent at snapshot time are cleared.
+func (s *LedgerSnapshot) Restore() {
+	s.l.mu.Lock()
+	defer s.l.mu.Unlock()
+	for id, pools := range s.balances {
+		setOrDelete(s.l.balances, id, pools)
+	}
+	for id, pools := range s.reserved {
+		setOrDelete(s.l.reserved, id, pools)
+	}
+}
+
+func setOrDelete(m map[string]map[models.MarketType]map[string]fixedpoint.Fixed, id string, pools map[models.MarketType]map[string]fixedpoint.Fixed) {
+	if pools == nil {
+		delete(m, id)
+		return
+	}
+	m[id] = pools
+}
+
+func copyPools(src map[models.MarketType]map[string]fixedpoint.Fixed) map[models.MarketType]map[string]fixedpoint.Fixed {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[models.MarketType]map[string]fixedpoint.Fixed, len(src))
+	for market, assets := range src {
+		dst[market] = make(map[string]fixedpoint.Fixed, len(assets))
+		for asset, amount := range assets {
+			dst[market][asset] = amount
+		}
+	}
+	return dst
+}
+
 // Credit adds amount to accountID's balance in the given market's pool.
 // Called synchronously by settlement handlers after a fill.
 func (l *Ledger) Credit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
