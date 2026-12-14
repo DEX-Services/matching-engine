@@ -2,6 +2,7 @@ package settlement
 
 import (
 	"testing"
+	"time"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
@@ -58,19 +59,26 @@ func TestFuturesSettle_RollbackPreservesConcurrentLedgerUpdates(t *testing.T) {
 
 	balBefore := ledger.Balance("buyer", models.Futures, "USDC")
 	concurrentCredit := fixedpoint.FromInt64(7)
+	creditDone := make(chan struct{})
 	settleAfterBuyerHook = func() {
-		done := make(chan struct{})
 		go func() {
 			ledger.Credit("buyer", models.Futures, "USDC", concurrentCredit)
-			close(done)
+			close(creditDone)
 		}()
-		<-done
+		// The ledger lock is held by the settlement transaction, so the
+		// concurrent credit must not complete while settlement is in progress.
+		select {
+		case <-creditDone:
+			t.Error("concurrent credit ran while settlement held the ledger")
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	defer func() { settleAfterBuyerHook = nil }()
 
 	if err := f.Settle(trade); err == nil {
 		t.Fatal("expected seller settlement to fail")
 	}
+	<-creditDone
 	want := balBefore.Add(concurrentCredit)
 	if got := ledger.Balance("buyer", models.Futures, "USDC"); !got.Equal(want) {
 		t.Errorf("concurrent credit lost by rollback: got %s, want %s", got, want)

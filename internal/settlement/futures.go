@@ -158,6 +158,9 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 		snapshot.rollback(tx.txn)
 		return fmt.Errorf("futures: apply seller fill: %w", err)
 	}
+	// Release the ledger lock before running backend effects, so an effect
+	// that reads the ledger cannot deadlock.
+	tx.txn.Commit()
 	tx.commit()
 
 	if trade.MakerSide == models.Buy {
@@ -311,7 +314,7 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 		})
 	}
 
-	existing := f.GetPosition(accountID, symbol)
+	existing := f.position(accountID, symbol)
 
 	if existing == nil || existing.Side == side {
 		notional := price.Mul(qty)
@@ -491,8 +494,11 @@ func (f *FuturesSettlement) updatePosition(accountID, symbol string, side models
 }
 
 // AllPositions returns a snapshot of every open futures position, for the
-// liquidation engine and funding scheduler to iterate over.
+// liquidation engine and funding scheduler to iterate over. It takes settleMu,
+// so it never observes a settlement's intermediate position state.
 func (f *FuturesSettlement) AllPositions() []*Position {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	out := make([]*Position, 0, len(f.positions))
@@ -571,8 +577,18 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 // GetPosition returns a copy of the current position for an account/symbol,
 // or nil. A copy is returned (not the live pointer) so callers outside the
 // settlement package's own lock (e.g. the HTTP order handler's reduce-only
-// check) cannot race a concurrent position update.
+// check) cannot race a concurrent position update. It takes settleMu so it
+// never observes a settlement's intermediate state. Code that runs while
+// settleMu is held must use position instead.
 func (f *FuturesSettlement) GetPosition(accountID, symbol string) *Position {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
+	return f.position(accountID, symbol)
+}
+
+// position is GetPosition without settleMu. The caller must hold settleMu or
+// otherwise ensure no settlement is in progress.
+func (f *FuturesSettlement) position(accountID, symbol string) *Position {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	pos, ok := f.positions[accountID+":"+symbol]

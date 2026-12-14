@@ -156,14 +156,14 @@ func (l *Ledger) Debit(accountID string, market models.MarketType, asset string,
 }
 
 // Txn groups balance-changing ledger operations so a multi-step settlement can
-// be undone. It does not hold the ledger lock between steps. Instead it records
-// the delta each step actually applied and, on Rollback, applies the inverse
-// deltas. Concurrent credits, debits and transfers made by other goroutines
-// between the steps are therefore preserved, unlike an absolute snapshot
-// restore, which would overwrite them.
+// be undone. It holds the ledger's write lock from Begin until Commit or
+// Rollback, so other ledger operations cannot interleave with the steps. Each
+// step's applied delta is recorded, and Rollback applies the inverse deltas.
+// Because nothing else ran in between, the inverse is exact.
 type Txn struct {
 	l    *Ledger
 	undo []ledgerDelta
+	done bool
 }
 
 type ledgerDelta struct {
@@ -174,16 +174,25 @@ type ledgerDelta struct {
 	reserved  fixedpoint.Fixed // change actually applied to the reservation (after clamping)
 }
 
-// Begin starts a transaction over the ledger.
+// Begin starts a transaction and takes the ledger's write lock. Every other
+// ledger method blocks until the transaction calls Commit or Rollback, so no
+// reader or writer can observe the intermediate state. Callers must end the
+// transaction on every path.
 func (l *Ledger) Begin() *Txn {
+	l.mu.Lock()
 	return &Txn{l: l}
 }
 
-// Debit is Ledger.Debit, recorded so Rollback can reverse it.
+// Commit ends the transaction, keeping its changes, and releases the lock.
+func (t *Txn) Commit() {
+	t.undo = nil
+	t.l.mu.Unlock()
+}
+
+// Debit is Ledger.Debit, recorded so Rollback can reverse it. It runs under
+// the lock taken by Begin.
 func (t *Txn) Debit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
 	l := t.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	bal := l.balances[accountID][market][asset]
 	if bal.LessThan(amount) {
 		return fmt.Errorf("debit exceeds balance: account=%s market=%s asset=%s balance=%s amount=%s",
@@ -201,8 +210,6 @@ func (t *Txn) Debit(accountID string, market models.MarketType, asset string, am
 // Credit is Ledger.Credit, recorded so Rollback can reverse it.
 func (t *Txn) Credit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
 	l := t.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.ensure(accountID, market)
 	l.balances[accountID][market][asset] = l.balances[accountID][market][asset].Add(amount)
 	t.undo = append(t.undo, ledgerDelta{accountID, market, asset, amount, fixedpoint.Zero})
@@ -216,8 +223,6 @@ func (t *Txn) Credit(accountID string, market models.MarketType, asset string, a
 // signals an accounting inconsistency for operators rather than a silent loss.
 func (t *Txn) Rollback() error {
 	l := t.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	var firstErr error
 	for i := len(t.undo) - 1; i >= 0; i-- {
 		d := t.undo[i]
@@ -232,6 +237,7 @@ func (t *Txn) Rollback() error {
 			l.reserved[d.accountID][d.market][d.asset].Sub(d.reserved))
 	}
 	t.undo = nil
+	l.mu.Unlock()
 	return firstErr
 }
 
