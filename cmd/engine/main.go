@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -1327,9 +1328,11 @@ func main() {
 	// a goroutine indefinitely. WriteTimeout is intentionally NOT set: /ws
 	// is a long-lived streaming connection that must not be cut off by a
 	// fixed write deadline.
+	recovery := &recoveryGate{next: mux}
+	recovery.ready.Store(!backend.Enabled())
 	srv := &http.Server{
 		Addr:              ":8080",
-		Handler:           withRateLimit(withCORS(withMaxBody(mux))),
+		Handler:           withRateLimit(withCORS(withMaxBody(recovery))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -1353,11 +1356,24 @@ func main() {
 	// unreachable Dex-Backend at boot shouldn't block the engine from serving
 	// traffic.
 	if backend.Enabled() {
-		synced, failed, total, err := backend.Backfill(ctx)
-		if err != nil {
-			slog.Error("startup ledger backfill failed", "error", err)
-		} else {
-			slog.Info("startup ledger backfill complete", "synced", synced, "failed", failed, "total", total)
+		for {
+			synced, failed, total, err := backend.Backfill(ctx)
+			if err == nil && failed == 0 {
+				recovery.ready.Store(true)
+				slog.Info("startup ledger backfill complete", "synced", synced, "failed", failed, "total", total)
+				break
+			}
+			slog.Error("startup ledger backfill incomplete; trading unavailable", "error", err, "synced", synced, "failed", failed, "total", total)
+			// A refused connection means the request never reached the backend.
+			// Other failures may have applied credits and cannot safely be retried.
+			if !errors.Is(err, syscall.ECONNREFUSED) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
 		}
 	}
 
