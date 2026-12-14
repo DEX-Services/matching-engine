@@ -104,23 +104,33 @@ func NewFuturesSettlement(ledger *risk.Ledger, backend *backendclient.Client, bu
 // charging each side's maker/taker fee (discount-adjusted) out of the
 // account's quote-asset balance on top of the margin debit.
 func (f *FuturesSettlement) Settle(trade *models.Trade) error {
-	if trade.BuyOrder == nil || trade.SellOrder == nil {
-		return fmt.Errorf("futures settle: missing order references on trade %s", trade.ID)
-	}
+	_, err := f.SettleBatch([]*models.Trade{trade})
+	return err
+}
 
+// futuresLegs is the validated, fee-resolved form of one trade, computed
+// before any state is touched.
+type futuresLegs struct {
+	trade            *models.Trade
+	quote            string
+	buyerLeverage    int
+	sellerLeverage   int
+	buyerMarginMode  string
+	sellerMarginMode string
+	buyerFee         fixedpoint.Fixed
+	sellerFee        fixedpoint.Fixed
+}
+
+func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error) {
+	if trade.BuyOrder == nil || trade.SellOrder == nil {
+		return futuresLegs{}, fmt.Errorf("futures settle: missing order references on trade %s", trade.ID)
+	}
 	_, quote, err := parseSymbol(trade.Symbol)
 	if err != nil {
-		return err
+		return futuresLegs{}, err
 	}
-
-	buyerLeverage := effectiveLeverage(trade.BuyOrder.Leverage)
-	sellerLeverage := effectiveLeverage(trade.SellOrder.Leverage)
-	buyerMarginMode := effectiveMarginMode(trade.BuyOrder.MarginMode)
-	sellerMarginMode := effectiveMarginMode(trade.SellOrder.MarginMode)
-
 	buyerID := trade.BuyOrder.AccountID
 	sellerID := trade.SellOrder.AccountID
-
 	notional := trade.Price.Mul(trade.Quantity)
 	makerAccountID, takerAccountID := sellerID, buyerID
 	if trade.MakerSide == models.Buy {
@@ -137,26 +147,66 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
 	}
+	return futuresLegs{
+		trade:            trade,
+		quote:            quote,
+		buyerLeverage:    effectiveLeverage(trade.BuyOrder.Leverage),
+		sellerLeverage:   effectiveLeverage(trade.SellOrder.Leverage),
+		buyerMarginMode:  effectiveMarginMode(trade.BuyOrder.MarginMode),
+		sellerMarginMode: effectiveMarginMode(trade.SellOrder.MarginMode),
+		buyerFee:         buyerFee,
+		sellerFee:        sellerFee,
+	}, nil
+}
 
-	// Both sides apply inside one settlement. Ledger changes are recorded in a
-	// delta transaction and positions are captured before the first step. If
-	// either side fails, the ledger deltas are reversed and positions restored,
-	// and no backend write or event is emitted. Settlement holds settleMu, so
-	// no other position writer can interleave with the position restore.
+// SettleBatch settles several trades of one symbol as a single all-or-nothing
+// unit. It returns the index of the trade that failed (or the last index if
+// the final commit failed). On error no ledger change, position change,
+// backend write or fee field from the batch is kept. Settlement holds settleMu
+// for the whole batch, so no other position reader or writer can observe an
+// intermediate state.
+func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
+	if len(trades) == 0 {
+		return 0, nil
+	}
+	legs := make([]futuresLegs, len(trades))
+	accounts := make([]string, 0, 2*len(trades))
+	for i, t := range trades {
+		l, err := f.prepareLegs(t)
+		if err != nil {
+			return i, err
+		}
+		if t.Symbol != trades[0].Symbol {
+			return i, fmt.Errorf("futures settle: batch mixes symbols %s and %s", trades[0].Symbol, t.Symbol)
+		}
+		legs[i] = l
+		accounts = append(accounts, t.BuyOrder.AccountID, t.SellOrder.AccountID)
+	}
+	symbol := trades[0].Symbol
+
+	// Both sides of every trade apply inside one settlement. Ledger changes
+	// are recorded in a delta transaction and positions are captured before
+	// the first step. If any step fails, the ledger deltas are reversed and
+	// positions restored, and no backend write or event is emitted.
 	f.settleMu.Lock()
 	defer f.settleMu.Unlock()
-	snapshot := f.snapshotPositions(trade.Symbol, buyerID, sellerID)
+	snapshot := f.snapshotPositions(symbol, accounts...)
 	tx := &settleTx{txn: f.ledger.Begin()}
-	if err := f.applyFill(tx, trade.ID, buyerID, trade.Symbol, quote, models.Buy, trade.Quantity, trade.Price, buyerLeverage, buyerMarginMode, trade.BuyOrder.InternalLiquidation, buyerFee); err != nil {
-		snapshot.rollback(tx.txn)
-		return fmt.Errorf("futures: apply buyer fill: %w", err)
-	}
-	if settleAfterBuyerHook != nil {
-		settleAfterBuyerHook()
-	}
-	if err := f.applyFill(tx, trade.ID, sellerID, trade.Symbol, quote, models.Sell, trade.Quantity, trade.Price, sellerLeverage, sellerMarginMode, trade.SellOrder.InternalLiquidation, sellerFee); err != nil {
-		snapshot.rollback(tx.txn)
-		return fmt.Errorf("futures: apply seller fill: %w", err)
+	for i, l := range legs {
+		t := l.trade
+		buyerID := t.BuyOrder.AccountID
+		sellerID := t.SellOrder.AccountID
+		if err := f.applyFill(tx, t.ID, buyerID, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, t.BuyOrder.InternalLiquidation, l.buyerFee); err != nil {
+			snapshot.rollback(tx.txn)
+			return i, fmt.Errorf("futures: apply buyer fill: %w", err)
+		}
+		if settleAfterBuyerHook != nil {
+			settleAfterBuyerHook()
+		}
+		if err := f.applyFill(tx, t.ID, sellerID, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, t.SellOrder.InternalLiquidation, l.sellerFee); err != nil {
+			snapshot.rollback(tx.txn)
+			return i, fmt.Errorf("futures: apply seller fill: %w", err)
+		}
 	}
 	// Release the ledger lock before running backend effects, so an effect
 	// that reads the ledger cannot deadlock. A Commit error means the txn was
@@ -164,17 +214,19 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 	// it was and positions are restored so nothing half-applies.
 	if err := tx.txn.Commit(); err != nil {
 		snapshot.rollback(nil)
-		return fmt.Errorf("futures: commit settlement: %w", err)
+		return len(trades) - 1, fmt.Errorf("futures: commit settlement: %w", err)
 	}
 	tx.commit()
 
-	if trade.MakerSide == models.Buy {
-		trade.MakerFeePaid, trade.TakerFeePaid = buyerFee, sellerFee
-	} else {
-		trade.MakerFeePaid, trade.TakerFeePaid = sellerFee, buyerFee
+	for _, l := range legs {
+		t := l.trade
+		if t.MakerSide == models.Buy {
+			t.MakerFeePaid, t.TakerFeePaid = l.buyerFee, l.sellerFee
+		} else {
+			t.MakerFeePaid, t.TakerFeePaid = l.sellerFee, l.buyerFee
+		}
 	}
-
-	return nil
+	return 0, nil
 }
 
 // settleTx collects backend writes and events produced while settling a trade.

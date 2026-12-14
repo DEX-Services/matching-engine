@@ -109,6 +109,13 @@ type NoopSettlement struct{}
 
 func (NoopSettlement) Settle(_ *models.Trade) error { return nil }
 
+// BatchSettlementHandler is implemented by handlers that can settle several
+// trades as one all-or-nothing unit. FOK orders that need several fills
+// require it; SettleBatch returns the index of the failing trade.
+type BatchSettlementHandler interface {
+	SettleBatch(trades []*models.Trade) (int, error)
+}
+
 // ── Engine ────────────────────────────────────────────────────────────────────
 
 const inputBufSize = 4096
@@ -186,6 +193,9 @@ func NewEngine(symbol string, market models.MarketType, pub EventPublisher, sh S
 	}
 	e.seq.Store(startSeq)
 	e.book.SetFillGate(sh.Settle)
+	if bs, ok := sh.(BatchSettlementHandler); ok {
+		e.book.SetBatchGate(bs.SettleBatch)
+	}
 	go e.run()
 	return e
 }

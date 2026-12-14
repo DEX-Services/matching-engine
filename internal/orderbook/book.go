@@ -20,6 +20,7 @@ var (
 	ErrInvalidOrder     = errors.New("invalid order")
 	ErrBookHalted       = errors.New("order book is halted")
 	ErrFOKNotFilled     = errors.New("FOK order could not be fully filled")
+	ErrFOKNotAtomic     = errors.New("FOK order needs several fills but the settlement handler cannot settle them atomically")
 	ErrPostOnlyCrossing = errors.New("post-only order would cross the book")
 )
 
@@ -92,7 +93,9 @@ type Book struct {
 	// fillGate settles a fill before it is applied (see SetFillGate). fillErr
 	// records the refusal for the Submit call in progress.
 	fillGate func(*models.Trade) error
-	fillErr  *SettlementFailedError
+	// batchGate settles several fills as one unit (see SetBatchGate).
+	batchGate func([]*models.Trade) (int, error)
+	fillErr   *SettlementFailedError
 
 	// version increments on every mutation that could change what Depth()
 	// returns for either side: adding/removing a resting order (addToBook/
@@ -168,6 +171,14 @@ func (b *Book) Submit(order *models.Order) ([]*models.Trade, []*models.Order, er
 // each fill before the book reflects it.
 func (b *Book) SetFillGate(gate func(*models.Trade) error) {
 	b.fillGate = gate
+}
+
+// SetBatchGate installs the all-or-nothing settlement used by FOK orders that
+// need more than one fill. It receives the planned trades in matching order
+// and returns the index of the failing trade with the error. If nothing is
+// installed, a FOK that needs several fills is rejected before any change.
+func (b *Book) SetBatchGate(gate func([]*models.Trade) (int, error)) {
+	b.batchGate = gate
 }
 
 // ErrSettlementFailed is matched (via errors.Is) by any error returned when
@@ -419,7 +430,93 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 		order.RejectReason = ErrFOKNotFilled.Error()
 		return nil, nil, ErrFOKNotFilled
 	}
-	return b.matchAggressively(order)
+
+	// Plan every fill without mutating the book. If the plan needs more than
+	// one settlement, all fills must settle as one unit: a partial FOK fill
+	// is never allowed. Reject before any change when that cannot be done.
+	steps := b.planFOK(order)
+	var trades []*models.Trade
+	for _, s := range steps {
+		if s.trade != nil {
+			trades = append(trades, s.trade)
+		}
+	}
+	if b.fillGate != nil && len(trades) > 1 {
+		if b.batchGate == nil {
+			order.Status = models.StatusCancelled
+			order.RejectReason = ErrFOKNotAtomic.Error()
+			return nil, nil, ErrFOKNotAtomic
+		}
+		if idx, err := b.batchGate(trades); err != nil {
+			if idx < 0 || idx >= len(trades) {
+				idx = 0
+			}
+			b.failAggressor(order, err)
+			b.fillErr = &SettlementFailedError{Trade: trades[idx], Err: err}
+			return nil, nil, b.fillErr
+		}
+	} else if b.fillGate != nil && len(trades) == 1 {
+		if err := b.fillGate(trades[0]); err != nil {
+			b.failAggressor(order, err)
+			b.fillErr = &SettlementFailedError{Trade: trades[0], Err: err}
+			return nil, nil, b.fillErr
+		}
+	}
+
+	// Settlement succeeded (or none is required): apply the planned fills.
+	// Nothing here can fail, so the book, order and trade events agree.
+	var cancelled []*models.Order
+	var applied []*models.Trade
+	for _, s := range steps {
+		if s.selfCancel {
+			cancelled = append(cancelled, b.cancelSelfMaker(s.maker))
+			continue
+		}
+		b.applyFill(order, s.maker, s.trade, s.qty, 0)
+		applied = append(applied, s.trade)
+	}
+	if order.RemainingQty().IsZero() {
+		order.Status = models.StatusFilled
+	}
+	return applied, cancelled, nil
+}
+
+// fokStep is one planned action of a FOK order: either a self-trade
+// cancellation of a same-account maker, or a fill with its trade.
+type fokStep struct {
+	maker      *models.Order
+	selfCancel bool
+	trade      *models.Trade
+	qty        fixedpoint.Fixed
+}
+
+// planFOK lists, in matching order, the fills and self-trade cancellations the
+// order would produce against the current book. It reads the book only.
+func (b *Book) planFOK(aggressor *models.Order) []fokStep {
+	var steps []fokStep
+	remaining := aggressor.RemainingQty()
+	for _, level := range b.oppositeLevels(aggressor) {
+		if !remaining.IsPositive() || !b.priceAcceptable(aggressor, level.Price) {
+			break
+		}
+		for _, maker := range level.Orders() {
+			if !remaining.IsPositive() {
+				break
+			}
+			if aggressor.AccountID != "" && maker.AccountID == aggressor.AccountID {
+				steps = append(steps, fokStep{maker: maker, selfCancel: true})
+				continue
+			}
+			qty := fixedpoint.Min(remaining, maker.RemainingQty())
+			steps = append(steps, fokStep{
+				maker: maker,
+				trade: b.buildTrade(aggressor, maker, qty, maker.Price),
+				qty:   qty,
+			})
+			remaining = remaining.Sub(qty)
+		}
+	}
+	return steps
 }
 
 func (b *Book) processPostOnly(order *models.Order) ([]*models.Trade, error) {
@@ -465,11 +562,7 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// non-crossing quotes from the same market maker, leaving one-sided
 		// books even when bids and asks were safely separated.
 		if aggressor.AccountID != "" && maker.AccountID == aggressor.AccountID {
-			maker.Status = models.StatusCancelled
-			maker.RejectReason = "cancelled: self-trade prevention"
-			maker.UpdatedAt = time.Now()
-			b.removeFromBook(maker)
-			cancelledMakers = append(cancelledMakers, maker)
+			cancelledMakers = append(cancelledMakers, b.cancelSelfMaker(maker))
 			continue
 		}
 
@@ -494,26 +587,7 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// Build the trade from the pre-fill state. Settlement reads only
 		// account, leverage, margin and fee fields from the trade's orders, not
 		// their fill counters, so it can run before the book is changed.
-		now := time.Now()
-		var buyOrder, sellOrder *models.Order
-		if aggressor.IsBuy() {
-			buyOrder, sellOrder = aggressor, maker
-		} else {
-			buyOrder, sellOrder = maker, aggressor
-		}
-		trade := &models.Trade{
-			ID:           b.tradeIDFunc(),
-			Symbol:       b.symbol,
-			Market:       b.market,
-			MakerOrderID: maker.ID,
-			TakerOrderID: aggressor.ID,
-			MakerSide:    maker.Side,
-			Price:        fillPrice,
-			Quantity:     fillQty,
-			ExecutedAt:   now,
-			BuyOrder:     buyOrder,
-			SellOrder:    sellOrder,
-		}
+		trade := b.buildTrade(aggressor, maker, fillQty, fillPrice)
 
 		// Settle the fill first. If it is refused, nothing has changed for this
 		// fill: the maker, the aggressor's counters and the book are untouched,
@@ -526,33 +600,8 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 			}
 		}
 
-		// Apply fill to both orders.
-		if aggressor.Budget.IsPositive() {
-			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(cost)
-		}
-		aggressor.Filled = aggressor.Filled.Add(fillQty)
-		maker.Filled = maker.Filled.Add(fillQty)
-		aggressor.UpdatedAt = now
-		maker.UpdatedAt = now
-
-		// Update statuses.
-		b.updateStatus(aggressor)
-		b.updateStatus(maker)
-
+		b.applyFill(aggressor, maker, trade, fillQty, cost)
 		trades = append(trades, trade)
-		b.lastTradePrice = fillPrice
-
-		// Remove fully-filled maker from the book. A partial fill leaves the
-		// maker resting (not added/removed), but still changes what Depth()
-		// would report for this level's TotalQuantity — bump version so the
-		// depth cache invalidates either way (removeFromBook also bumps it,
-		// so this is only reached in the partial-fill branch in practice,
-		// but bumping unconditionally here is simpler and correct either way).
-		if maker.RemainingQty().IsZero() {
-			b.removeFromBook(maker)
-		} else {
-			b.version++
-		}
 	}
 
 	if aggressor.RemainingQty().IsZero() {
@@ -560,6 +609,68 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 	}
 
 	return trades, cancelledMakers, nil
+}
+
+// buildTrade creates a trade from the pre-fill state of both orders. Settlement
+// reads only account, leverage, margin and fee fields from the trade's orders,
+// not their fill counters, so it can run before the book is changed.
+func (b *Book) buildTrade(aggressor, maker *models.Order, fillQty, fillPrice fixedpoint.Fixed) *models.Trade {
+	var buyOrder, sellOrder *models.Order
+	if aggressor.IsBuy() {
+		buyOrder, sellOrder = aggressor, maker
+	} else {
+		buyOrder, sellOrder = maker, aggressor
+	}
+	return &models.Trade{
+		ID:           b.tradeIDFunc(),
+		Symbol:       b.symbol,
+		Market:       b.market,
+		MakerOrderID: maker.ID,
+		TakerOrderID: aggressor.ID,
+		MakerSide:    maker.Side,
+		Price:        fillPrice,
+		Quantity:     fillQty,
+		ExecutedAt:   time.Now(),
+		BuyOrder:     buyOrder,
+		SellOrder:    sellOrder,
+	}
+}
+
+// applyFill updates both orders and the book for a fill that has already been
+// settled (or needs no settlement). It cannot fail.
+func (b *Book) applyFill(aggressor, maker *models.Order, trade *models.Trade, fillQty, cost fixedpoint.Fixed) {
+	if aggressor.Budget.IsPositive() {
+		aggressor.BudgetSpent = aggressor.BudgetSpent.Add(cost)
+	}
+	now := time.Now()
+	aggressor.Filled = aggressor.Filled.Add(fillQty)
+	maker.Filled = maker.Filled.Add(fillQty)
+	aggressor.UpdatedAt = now
+	maker.UpdatedAt = now
+
+	b.updateStatus(aggressor)
+	b.updateStatus(maker)
+
+	b.lastTradePrice = trade.Price
+
+	// Remove fully-filled maker from the book. A partial fill leaves the maker
+	// resting, but still changes what Depth() reports for this level, so bump
+	// the version to invalidate the depth cache.
+	if maker.RemainingQty().IsZero() {
+		b.removeFromBook(maker)
+	} else {
+		b.version++
+	}
+}
+
+// cancelSelfMaker removes a resting maker from the same account as the
+// aggressor (self-trade prevention) and returns it.
+func (b *Book) cancelSelfMaker(maker *models.Order) *models.Order {
+	maker.Status = models.StatusCancelled
+	maker.RejectReason = "cancelled: self-trade prevention"
+	maker.UpdatedAt = time.Now()
+	b.removeFromBook(maker)
+	return maker
 }
 
 // failAggressor cancels an incoming order whose next fill was refused. The
