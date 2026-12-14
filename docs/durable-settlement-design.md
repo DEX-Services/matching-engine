@@ -145,6 +145,42 @@ not be described as protected.
 - Dedupe is in-memory; a retry after restart or after 24h re-executes.
 - No caller sends an ID; protection is inactive for all real traffic.
 - Ledger commit precedes the durable write; lost fill possible on crash.
-- `spot-settle` has no idempotency key; a retry can double-apply.
-- Fee routing failure is logged, not returned.
 - Crash boundaries B1–B6 are untested.
+
+## 11. Status update (2026-12-15)
+
+Resolved since the first draft:
+
+- `spot-settle` now carries `Idempotency-Key: spot-trade:<tradeID>`
+  (engine commit `362ca56`). The backend side (`SettleSpotTradeIdempotent`,
+  `9743970`) checks and records the key in the same transaction as the
+  balance change, and fee routing is keyed and fail-closed. The backend
+  tests were **not run**: they need a Postgres instance (`POSTGRES_SERVICE_URI`),
+  and no isolated instance was available.
+
+New finding: trade IDs are per-process UUIDs (`orderbook/book.go` `buildTrade`,
+`tradeIDFunc`). The key therefore protects retries within one engine run. After
+a restart, the same fill is re-matched with a new ID, so it is not protected.
+Closing that gap requires the durable fill journal below, not the key alone.
+
+Still open, in order:
+
+1. Durable order record keyed by `(account_id, client_order_id)`, with the
+   fingerprint stored. It must be written before matching starts. Until then,
+   outcome lookup after restart is not possible.
+2. Durable fill journal: each fill is recorded as intent before the ledger
+   change, and marked applied after the backend acknowledges. Replay after a
+   crash re-applies only entries that are not marked applied, using the stored
+   trade ID as the backend key.
+3. Multi-fill FOK across recovery: the journal stores the whole plan as one
+   record. Replay either completes every fill in the plan or rolls back all
+   of them. Partial replay of a FOK plan is not permitted.
+4. Rebuild order: ledger and positions from the backend source of truth on
+   startup, then book from open orders, then events re-emitted from the
+   journal. Events are derived state and are never the source of truth.
+5. Crash tests at B1–B6 need the durable store above, so they cannot run
+   until a test database is available.
+
+Limitations as of this update: no caller sends a client order ID; the
+engine's journal and order store do not yet exist; crash safety is not
+claimed.
