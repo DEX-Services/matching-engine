@@ -98,6 +98,28 @@ func TestClient_Lock_NonOKStatusReturnsError(t *testing.T) {
 	}
 }
 
+func TestClient_SettleSpot_SendsTradeIdempotencyKey(t *testing.T) {
+	var gotKey []string
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		gotKey = append(gotKey, r.Header.Get("Idempotency-Key"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := &Client{baseURL: srv.URL, secret: "s", http: srv.Client()}
+	// Retrying the same trade must send the same key both times.
+	for i := 0; i < 2; i++ {
+		if err := c.SettleSpot(context.Background(), "spot-trade:t-1", "b", "s", "BTC", "USD", "1", "10", "9", "0", "0"); err != nil {
+			t.Fatalf("SettleSpot attempt %d: %v", i, err)
+		}
+	}
+	if calls != 2 || gotKey[0] != "spot-trade:t-1" || gotKey[1] != "spot-trade:t-1" {
+		t.Fatalf("keys = %v over %d calls, want the same trade key twice", gotKey, calls)
+	}
+}
+
 func TestClient_UnlockAndSettle_HitCorrectPaths(t *testing.T) {
 	var gotPaths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

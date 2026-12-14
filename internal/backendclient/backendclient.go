@@ -320,7 +320,9 @@ func (c *Client) settleFee(ctx context.Context, userID, asset, amount, category,
 // buyerFee/sellerFee are each side's own fee (raw units, zero if none),
 // used by Dex-Backend to route fee revenue to a referral/affiliate
 // beneficiary or the platform treasury — see REFERRAL-AFFILIATE-PLAN.md.
-func (c *Client) SettleSpot(ctx context.Context, buyerID, sellerID, base, quote, baseQuantity, buyerQuoteDebit, sellerQuoteCredit, buyerFee, sellerFee string) error {
+// idempotencyKey must be stable for one trade (e.g. "spot-trade:<tradeID>")
+// so that retries of the same trade are applied at most once.
+func (c *Client) SettleSpot(ctx context.Context, idempotencyKey, buyerID, sellerID, base, quote, baseQuantity, buyerQuoteDebit, sellerQuoteCredit, buyerFee, sellerFee string) error {
 	if !c.Enabled() {
 		return nil
 	}
@@ -334,6 +336,9 @@ func (c *Client) SettleSpot(ctx context.Context, buyerID, sellerID, base, quote,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Engine-Secret", c.secret)
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("backendclient /internal/balance/spot-settle: %w", err)

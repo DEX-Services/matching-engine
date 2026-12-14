@@ -124,7 +124,10 @@ func setFees(l spotLegs) {
 func (s *SpotSettlement) persist(l spotLegs) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return s.backend.SettleSpot(ctx, l.buyerID, l.sellerID, l.base, l.quote,
+	// The trade ID is the idempotency unit: a retry of this trade reuses it,
+	// so the backend applies the legs at most once. IDs are per-process UUIDs,
+	// so this does not protect against re-matching after an engine restart.
+	return s.backend.SettleSpot(ctx, "spot-trade:"+l.trade.ID, l.buyerID, l.sellerID, l.base, l.quote,
 		backendclient.ToRawUnits(l.trade.Quantity),
 		backendclient.ToRawUnits(l.notional.Add(l.buyerFee)),
 		backendclient.ToRawUnits(l.notional.Sub(l.sellerFee)),
