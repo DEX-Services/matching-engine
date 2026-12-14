@@ -40,3 +40,39 @@ func TestFuturesSettle_SellerFailureRollsBackBuyer(t *testing.T) {
 		t.Errorf("seller position created by failed settlement: %+v", p)
 	}
 }
+
+// TestFuturesSettle_RollbackPreservesConcurrentLedgerUpdates verifies that a
+// credit to the buyer made by another goroutine while settlement is in
+// progress survives the rollback. An absolute snapshot restore would erase it.
+func TestFuturesSettle_RollbackPreservesConcurrentLedgerUpdates(t *testing.T) {
+	ledger := risk.NewLedger()
+	ledger.Credit("buyer", models.Futures, "USDC", fixedpoint.FromInt64(1_000_000))
+	f := NewFuturesSettlement(ledger, nil, nil, discountedFees(fixedpoint.Fixed(0), fixedpoint.MustFromString("0.00045"), nil))
+
+	trade := &models.Trade{
+		ID: "t-concurrent", Symbol: "BTC-USDC", Market: models.Futures,
+		Price: fixedpoint.FromInt64(50000), Quantity: fixedpoint.FromInt64(1), MakerSide: models.Sell,
+		BuyOrder:  &models.Order{AccountID: "buyer", Leverage: 10, MarginMode: models.MarginIsolated},
+		SellOrder: &models.Order{AccountID: "seller", Leverage: 10, MarginMode: models.MarginIsolated},
+	}
+
+	balBefore := ledger.Balance("buyer", models.Futures, "USDC")
+	concurrentCredit := fixedpoint.FromInt64(7)
+	settleAfterBuyerHook = func() {
+		done := make(chan struct{})
+		go func() {
+			ledger.Credit("buyer", models.Futures, "USDC", concurrentCredit)
+			close(done)
+		}()
+		<-done
+	}
+	defer func() { settleAfterBuyerHook = nil }()
+
+	if err := f.Settle(trade); err == nil {
+		t.Fatal("expected seller settlement to fail")
+	}
+	want := balBefore.Add(concurrentCredit)
+	if got := ledger.Balance("buyer", models.Futures, "USDC"); !got.Equal(want) {
+		t.Errorf("concurrent credit lost by rollback: got %s, want %s", got, want)
+	}
+}

@@ -77,6 +77,7 @@ type FuturesSettlement struct {
 	bus       *events.Bus
 	fees      FeeLookup // maker/taker fee rates, discount-adjusted per account; may be nil (no fees charged)
 	mu        sync.RWMutex
+	settleMu  sync.Mutex           // serializes Settle, ApplyFunding and ClosePosition so position rollback is safe
 	positions map[string]*Position // key: accountID+":"+symbol
 }
 
@@ -137,17 +138,24 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 		buyerFee, sellerFee = makerFee, takerFee
 	}
 
-	// Both sides apply inside one settlement transaction. If either side fails,
-	// the ledger and positions of both accounts are restored and no backend
-	// write or event is emitted, so a half-settled trade can never persist.
-	snapshot := f.snapshotAccounts(trade.Symbol, buyerID, sellerID)
-	tx := &settleTx{}
+	// Both sides apply inside one settlement. Ledger changes are recorded in a
+	// delta transaction and positions are captured before the first step. If
+	// either side fails, the ledger deltas are reversed and positions restored,
+	// and no backend write or event is emitted. Settlement holds settleMu, so
+	// no other position writer can interleave with the position restore.
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
+	snapshot := f.snapshotPositions(trade.Symbol, buyerID, sellerID)
+	tx := &settleTx{txn: f.ledger.Begin()}
 	if err := f.applyFill(tx, trade.ID, buyerID, trade.Symbol, quote, models.Buy, trade.Quantity, trade.Price, buyerLeverage, buyerMarginMode, trade.BuyOrder.InternalLiquidation, buyerFee); err != nil {
-		snapshot.restore()
+		snapshot.rollback(tx.txn)
 		return fmt.Errorf("futures: apply buyer fill: %w", err)
 	}
+	if settleAfterBuyerHook != nil {
+		settleAfterBuyerHook()
+	}
 	if err := f.applyFill(tx, trade.ID, sellerID, trade.Symbol, quote, models.Sell, trade.Quantity, trade.Price, sellerLeverage, sellerMarginMode, trade.SellOrder.InternalLiquidation, sellerFee); err != nil {
-		snapshot.restore()
+		snapshot.rollback(tx.txn)
 		return fmt.Errorf("futures: apply seller fill: %w", err)
 	}
 	tx.commit()
@@ -163,11 +171,17 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 
 // settleTx collects backend writes and events produced while settling a trade.
 // They are only run by commit, so a settlement that fails part-way emits
-// nothing. A nil *settleTx runs each effect immediately, which is what
-// single-step callers like ClosePosition need.
+// nothing. Ledger steps go through txn so they can be reversed. A nil
+// *settleTx applies each step directly to the ledger, which is what single-step
+// callers like ClosePosition and ApplyFunding need.
 type settleTx struct {
 	effects []func()
+	txn     *risk.Txn
 }
+
+// settleAfterBuyerHook is a test seam that runs between the buyer and seller
+// steps of Settle, so tests can inject concurrent ledger updates.
+var settleAfterBuyerHook func()
 
 func (t *settleTx) add(effect func()) {
 	if t == nil {
@@ -184,11 +198,25 @@ func (t *settleTx) commit() {
 	t.effects = nil
 }
 
-// settlementSnapshot captures the ledger and position state a trade can
-// change, so a failed Settle can restore it.
+func (t *settleTx) debit(l *risk.Ledger, accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
+	if t == nil || t.txn == nil {
+		return l.Debit(accountID, market, asset, amount)
+	}
+	return t.txn.Debit(accountID, market, asset, amount)
+}
+
+func (t *settleTx) credit(l *risk.Ledger, accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
+	if t == nil || t.txn == nil {
+		l.Credit(accountID, market, asset, amount)
+		return
+	}
+	t.txn.Credit(accountID, market, asset, amount)
+}
+
+// settlementSnapshot captures the position state a trade can change, so a
+// failed Settle can restore it. Ledger changes are reversed through risk.Txn.
 type settlementSnapshot struct {
 	f         *FuturesSettlement
-	ledger    *risk.LedgerSnapshot
 	positions map[string]*Position // nil value means the position did not exist
 }
 
@@ -203,10 +231,11 @@ func (f *FuturesSettlement) TakerFeeRate(symbol string, accountID string) fixedp
 	return taker
 }
 
-func (f *FuturesSettlement) snapshotAccounts(symbol string, accountIDs ...string) *settlementSnapshot {
+// snapshotPositions copies the positions of accountIDs on symbol.
+// The caller must hold settleMu.
+func (f *FuturesSettlement) snapshotPositions(symbol string, accountIDs ...string) *settlementSnapshot {
 	s := &settlementSnapshot{
 		f:         f,
-		ledger:    f.ledger.Snapshot(accountIDs...),
 		positions: make(map[string]*Position),
 	}
 	f.mu.RLock()
@@ -223,8 +252,15 @@ func (f *FuturesSettlement) snapshotAccounts(symbol string, accountIDs ...string
 	return s
 }
 
-func (s *settlementSnapshot) restore() {
-	s.ledger.Restore()
+// rollback reverses the ledger steps recorded in txn and restores the
+// captured positions. A ledger rollback error is logged; the positions are
+// restored regardless.
+func (s *settlementSnapshot) rollback(txn *risk.Txn) {
+	if txn != nil {
+		if err := txn.Rollback(); err != nil {
+			slog.Error("settlement rollback: ledger inconsistency", "err", err)
+		}
+	}
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
 	for key, pos := range s.positions {
@@ -250,7 +286,7 @@ func (s *settlementSnapshot) restore() {
 func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, side models.OrderSide,
 	qty, price fixedpoint.Fixed, leverage int, marginMode string, isLiquidation bool, fee fixedpoint.Fixed) error {
 	if fee.IsPositive() {
-		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, fee); err != nil {
+		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, fee); err != nil {
 			return fmt.Errorf("debit futures fee: %w", err)
 		}
 		// SettleFee (not the plain Settle used for margin below) so
@@ -280,7 +316,7 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 	if existing == nil || existing.Side == side {
 		notional := price.Mul(qty)
 		margin := risk.MarginRequired(notional, leverage)
-		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, margin); err != nil {
+		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
 			return err
 		}
 		marginKey := tradeID + ":" + accountID + ":open-margin"
@@ -302,7 +338,7 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 	if openQty.IsPositive() {
 		notional := price.Mul(openQty)
 		margin := risk.MarginRequired(notional, leverage)
-		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, margin); err != nil {
+		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
 			return err
 		}
 		// Distinct key from the open-margin branch above: this is the
@@ -390,9 +426,9 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 		settlement = fixedpoint.Zero
 	}
 	if settlement.IsPositive() {
-		f.ledger.Credit(accountID, models.Futures, quoteAsset, settlement)
+		tx.credit(f.ledger, accountID, models.Futures, quoteAsset, settlement)
 	} else if settlement.IsNegative() {
-		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
+		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
 			slog.Error("realizeAndCredit debit failed; ledger balance may go negative",
 				"account", accountID, "asset", quoteAsset, "amount", settlement.Neg(), "err", err)
 		}
@@ -476,6 +512,8 @@ func (f *FuturesSettlement) AllPositions() []*Position {
 // payment to a detached struct. The ledger has its own mutex; the lock order
 // is always FuturesSettlement.mu → Ledger.mu, which is deadlock-free.
 func (f *FuturesSettlement) ApplyFunding(accountID, symbol string, payment fixedpoint.Fixed, quoteAsset string) error {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
 	key := accountID + ":" + symbol
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -509,6 +547,8 @@ func (f *FuturesSettlement) ApplyFunding(accountID, symbol string, payment fixed
 // file, so this method itself stays fee-shape-agnostic and just deducts
 // whatever amount it's given.
 func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quoteAsset string, markPrice, liquidationFee fixedpoint.Fixed) {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
 	key := accountID + ":" + symbol
 	f.mu.Lock()
 	pos, ok := f.positions[key]

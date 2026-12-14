@@ -155,64 +155,84 @@ func (l *Ledger) Debit(accountID string, market models.MarketType, asset string,
 	return nil
 }
 
-// LedgerSnapshot is a point-in-time copy of the balances and reservations of
-// a set of accounts. Multi-step settlement takes one before it starts so a
-// failure part-way through can be rolled back in full.
-type LedgerSnapshot struct {
-	l        *Ledger
-	balances map[string]map[models.MarketType]map[string]fixedpoint.Fixed
-	reserved map[string]map[models.MarketType]map[string]fixedpoint.Fixed
+// Txn groups balance-changing ledger operations so a multi-step settlement can
+// be undone. It does not hold the ledger lock between steps. Instead it records
+// the delta each step actually applied and, on Rollback, applies the inverse
+// deltas. Concurrent credits, debits and transfers made by other goroutines
+// between the steps are therefore preserved, unlike an absolute snapshot
+// restore, which would overwrite them.
+type Txn struct {
+	l    *Ledger
+	undo []ledgerDelta
 }
 
-// Snapshot captures the current balances and reservations of accountIDs.
-func (l *Ledger) Snapshot(accountIDs ...string) *LedgerSnapshot {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	s := &LedgerSnapshot{
-		l:        l,
-		balances: make(map[string]map[models.MarketType]map[string]fixedpoint.Fixed),
-		reserved: make(map[string]map[models.MarketType]map[string]fixedpoint.Fixed),
-	}
-	for _, id := range accountIDs {
-		s.balances[id] = copyPools(l.balances[id])
-		s.reserved[id] = copyPools(l.reserved[id])
-	}
-	return s
+type ledgerDelta struct {
+	accountID string
+	market    models.MarketType
+	asset     string
+	balance   fixedpoint.Fixed // change applied to the balance
+	reserved  fixedpoint.Fixed // change actually applied to the reservation (after clamping)
 }
 
-// Restore puts back the balances and reservations captured by Snapshot for
-// every account it covers. Accounts absent at snapshot time are cleared.
-func (s *LedgerSnapshot) Restore() {
-	s.l.mu.Lock()
-	defer s.l.mu.Unlock()
-	for id, pools := range s.balances {
-		setOrDelete(s.l.balances, id, pools)
-	}
-	for id, pools := range s.reserved {
-		setOrDelete(s.l.reserved, id, pools)
-	}
+// Begin starts a transaction over the ledger.
+func (l *Ledger) Begin() *Txn {
+	return &Txn{l: l}
 }
 
-func setOrDelete(m map[string]map[models.MarketType]map[string]fixedpoint.Fixed, id string, pools map[models.MarketType]map[string]fixedpoint.Fixed) {
-	if pools == nil {
-		delete(m, id)
-		return
+// Debit is Ledger.Debit, recorded so Rollback can reverse it.
+func (t *Txn) Debit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
+	l := t.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bal := l.balances[accountID][market][asset]
+	if bal.LessThan(amount) {
+		return fmt.Errorf("debit exceeds balance: account=%s market=%s asset=%s balance=%s amount=%s",
+			accountID, market, asset, bal, amount)
 	}
-	m[id] = pools
+	l.ensure(accountID, market)
+	res := l.reserved[accountID][market][asset]
+	newRes := fixedpoint.Max(fixedpoint.Zero, res.Sub(amount))
+	l.balances[accountID][market][asset] = bal.Sub(amount)
+	l.reserved[accountID][market][asset] = newRes
+	t.undo = append(t.undo, ledgerDelta{accountID, market, asset, amount.Neg(), newRes.Sub(res)})
+	return nil
 }
 
-func copyPools(src map[models.MarketType]map[string]fixedpoint.Fixed) map[models.MarketType]map[string]fixedpoint.Fixed {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[models.MarketType]map[string]fixedpoint.Fixed, len(src))
-	for market, assets := range src {
-		dst[market] = make(map[string]fixedpoint.Fixed, len(assets))
-		for asset, amount := range assets {
-			dst[market][asset] = amount
+// Credit is Ledger.Credit, recorded so Rollback can reverse it.
+func (t *Txn) Credit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
+	l := t.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensure(accountID, market)
+	l.balances[accountID][market][asset] = l.balances[accountID][market][asset].Add(amount)
+	t.undo = append(t.undo, ledgerDelta{accountID, market, asset, amount, fixedpoint.Zero})
+}
+
+// Rollback reverses every recorded step in reverse order by applying the
+// inverse of each recorded delta. It is safe to call after concurrent updates.
+// It returns an error if reversing a credit would leave a balance negative,
+// which can only happen when a concurrent operation spent the credited funds
+// in the meantime. The balance is still reversed in that case, so the error
+// signals an accounting inconsistency for operators rather than a silent loss.
+func (t *Txn) Rollback() error {
+	l := t.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var firstErr error
+	for i := len(t.undo) - 1; i >= 0; i-- {
+		d := t.undo[i]
+		l.ensure(d.accountID, d.market)
+		newBal := l.balances[d.accountID][d.market][d.asset].Sub(d.balance)
+		if newBal.IsNegative() && firstErr == nil {
+			firstErr = fmt.Errorf("rollback would make balance negative: account=%s market=%s asset=%s balance=%s",
+				d.accountID, d.market, d.asset, newBal)
 		}
+		l.balances[d.accountID][d.market][d.asset] = newBal
+		l.reserved[d.accountID][d.market][d.asset] = fixedpoint.Max(fixedpoint.Zero,
+			l.reserved[d.accountID][d.market][d.asset].Sub(d.reserved))
 	}
-	return dst
+	t.undo = nil
+	return firstErr
 }
 
 // Credit adds amount to accountID's balance in the given market's pool.
