@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 
@@ -225,9 +226,14 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	if d.dedupe == nil || o.ClientOrderID == "" {
 		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
 	}
+	if err := validateClientOrderID(o.ClientOrderID); err != nil {
+		return nil, nil, http.StatusBadRequest, err
+	}
 	key := idempotency.Key(o.AccountID, o.ClientOrderID)
-	state, prior := d.dedupe.Begin(key)
+	state, prior := d.dedupe.Begin(key, orderFingerprint(o, slippageBps))
 	switch state {
+	case idempotency.Conflict:
+		return nil, nil, http.StatusConflict, fmt.Errorf("clientOrderId %q was already used for a different order", o.ClientOrderID)
 	case idempotency.Pending:
 		return nil, nil, http.StatusConflict, fmt.Errorf("order with clientOrderId %q is already being submitted", o.ClientOrderID)
 	case idempotency.Done:
@@ -241,6 +247,27 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	snap, trades, status, err := submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
 	d.dedupe.Finish(key, submitOutcome{snap: snap, trades: trades, status: status, err: err})
 	return snap, trades, status, err
+}
+
+// clientOrderIDPattern limits client order IDs to 1-64 characters of letters,
+// digits, '.', '_', ':' and '-'.
+var clientOrderIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
+
+// validateClientOrderID accepts an empty ID (no dedupe) or a well-formed ID.
+func validateClientOrderID(id string) error {
+	if id == "" || clientOrderIDPattern.MatchString(id) {
+		return nil
+	}
+	return fmt.Errorf("invalid clientOrderId: must be 1-64 characters of [A-Za-z0-9._:-]")
+}
+
+// orderFingerprint captures the order details that define a request. A retry
+// with the same clientOrderId must match it exactly, or it is a conflict.
+func orderFingerprint(o *models.Order, slippageBps string) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%d|%t|%d|%s",
+		o.Symbol, o.Market, o.Side, o.Type,
+		int64(o.Price), int64(o.Quantity), int64(o.Budget), int64(o.StopPrice),
+		o.ReduceOnly, int64(o.Leverage), slippageBps)
 }
 
 func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {

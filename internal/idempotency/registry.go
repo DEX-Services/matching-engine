@@ -29,6 +29,9 @@ const (
 	Pending
 	// Done means an earlier attempt finished and its outcome is returned.
 	Done
+	// Conflict means the key was already used for a request with a different
+	// fingerprint. The caller must reject it and must not execute it.
+	Conflict
 )
 
 // Outcome is an opaque result recorded for a finished attempt. The caller
@@ -36,9 +39,10 @@ const (
 type Outcome any
 
 type entry struct {
-	done       bool
-	outcome    Outcome
-	finishedAt time.Time
+	fingerprint string
+	done        bool
+	outcome     Outcome
+	finishedAt  time.Time
 }
 
 // Registry is safe for concurrent use.
@@ -61,9 +65,11 @@ func Key(accountID, clientOrderID string) string {
 	return accountID + "\x00" + clientOrderID
 }
 
-// Begin atomically claims key. It returns Started for the first caller, and
-// Pending or Done with the stored outcome for every other caller.
-func (r *Registry) Begin(key string) (State, Outcome) {
+// Begin atomically claims key for a request with the given fingerprint. It
+// returns Started for the first caller. For later callers it returns Conflict
+// if the fingerprint differs, and otherwise Pending or Done with the stored
+// outcome.
+func (r *Registry) Begin(key, fingerprint string) (State, Outcome) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.begins++
@@ -71,12 +77,15 @@ func (r *Registry) Begin(key string) (State, Outcome) {
 		r.pruneLocked()
 	}
 	if e, ok := r.entries[key]; ok {
+		if e.fingerprint != fingerprint {
+			return Conflict, nil
+		}
 		if e.done {
 			return Done, e.outcome
 		}
 		return Pending, nil
 	}
-	r.entries[key] = &entry{}
+	r.entries[key] = &entry{fingerprint: fingerprint}
 	return Started, nil
 }
 

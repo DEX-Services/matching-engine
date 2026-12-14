@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -70,7 +71,7 @@ func TestSubmitDedupe_PendingDuplicateIsRefused(t *testing.T) {
 	d.dedupe = idempotency.NewRegistry(0)
 
 	// Simulate an in-flight attempt that has claimed the key but not finished.
-	if st, _ := d.dedupe.Begin(idempotency.Key("acct-dup", "cli-2")); st != idempotency.Started {
+	if st, _ := d.dedupe.Begin(idempotency.Key("acct-dup", "cli-2"), "fp"); st != idempotency.Started {
 		t.Fatalf("setup: want Started, got %v", st)
 	}
 
@@ -125,5 +126,52 @@ func TestSubmitDedupe_NoClientIDBypassesRegistry(t *testing.T) {
 	}
 	if d.dedupe.Len() != 0 {
 		t.Fatalf("no key should be recorded without a client ID, have %d", d.dedupe.Len())
+	}
+}
+
+func TestValidateClientOrderID(t *testing.T) {
+	for _, ok := range []string{"", "a", "order-1.2_x:3", strings.Repeat("a", 64)} {
+		if err := validateClientOrderID(ok); err != nil {
+			t.Errorf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"has space", "semi;colon", "slash/x", strings.Repeat("a", 65), "é"} {
+		if err := validateClientOrderID(bad); err == nil {
+			t.Errorf("%q accepted, want rejection", bad)
+		}
+	}
+}
+
+// Reusing a clientOrderId for a different order must be refused with 409 and
+// must not run the pipeline or publish events for the second order.
+func TestSubmitDedupe_SameIDDifferentDetailsConflicts(t *testing.T) {
+	bus := events.NewBus()
+	ch := bus.Subscribe(64)
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+
+	_, _, _, _ = submitOrderPipeline(context.Background(), d, dupOrder("cli-c"), "")
+	other := dupOrder("cli-c")
+	other.Quantity = fixedpoint.FromInt64(2)
+	_, _, st, err := submitOrderPipeline(context.Background(), d, other, "")
+	if err == nil || st != http.StatusConflict {
+		t.Fatalf("different details under same ID = %d %v, want 409", st, err)
+	}
+	if got := countRejectedEvents(ch); got != 1 {
+		t.Fatalf("published %d rejection events, want 1 (second must not execute)", got)
+	}
+}
+
+// A malformed clientOrderId is rejected before any state is claimed.
+func TestSubmitDedupe_InvalidIDRejectedBeforeClaim(t *testing.T) {
+	bus := events.NewBus()
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+	_, _, st, err := submitOrderPipeline(context.Background(), d, dupOrder("bad id!"), "")
+	if err == nil || st != http.StatusBadRequest {
+		t.Fatalf("invalid ID = %d %v, want 400", st, err)
+	}
+	if d.dedupe.Len() != 0 {
+		t.Fatalf("invalid ID claimed %d registry keys, want 0", d.dedupe.Len())
 	}
 }
