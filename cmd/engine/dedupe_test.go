@@ -1,0 +1,129 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dex/matching-engine/internal/events"
+	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/idempotency"
+	"github.com/dex/matching-engine/internal/models"
+	"github.com/google/uuid"
+)
+
+// dupOrder is a reduce-only order with no position. It is rejected before the
+// book is reached, which keeps the duplicate tests independent of matching.
+func dupOrder(clientID string) *models.Order {
+	return &models.Order{
+		ID: uuid.NewString(), ClientOrderID: clientID,
+		AccountID: "acct-dup", Symbol: "BTC-USDC", Market: models.Futures,
+		Side: models.Sell, Type: models.Market, Quantity: fixedpoint.FromInt64(1),
+		ReduceOnly: true, TimeInForce: models.GTC, Status: models.StatusPending, CreatedAt: time.Now(),
+	}
+}
+
+func countRejectedEvents(ch <-chan *models.Event) int {
+	n := 0
+	for {
+		select {
+		case e := <-ch:
+			if e.Type == models.EventOrderRejected {
+				n++
+			}
+		default:
+			return n
+		}
+	}
+}
+
+// A retry after the first attempt finished must return the stored result and
+// must not run the pipeline again, so no second rejection event is published.
+func TestSubmitDedupe_RetryAfterFinishReturnsStoredOutcome(t *testing.T) {
+	bus := events.NewBus()
+	ch := bus.Subscribe(64)
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+
+	_, _, st1, err1 := submitOrderPipeline(context.Background(), d, dupOrder("cli-1"), "")
+	_, _, st2, err2 := submitOrderPipeline(context.Background(), d, dupOrder("cli-1"), "")
+
+	if err1 == nil || err2 == nil {
+		t.Fatalf("both attempts must return the stored rejection, got %v / %v", err1, err2)
+	}
+	if st1 != http.StatusBadRequest || st2 != st1 {
+		t.Fatalf("retry status = %d, want the stored %d", st2, st1)
+	}
+	if got := countRejectedEvents(ch); got != 1 {
+		t.Fatalf("published %d rejection events for one order, want 1", got)
+	}
+}
+
+// While the first attempt is still running, a duplicate is refused with 409
+// and nothing is executed for it.
+func TestSubmitDedupe_PendingDuplicateIsRefused(t *testing.T) {
+	bus := events.NewBus()
+	ch := bus.Subscribe(64)
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+
+	// Simulate an in-flight attempt that has claimed the key but not finished.
+	if st, _ := d.dedupe.Begin(idempotency.Key("acct-dup", "cli-2")); st != idempotency.Started {
+		t.Fatalf("setup: want Started, got %v", st)
+	}
+
+	_, _, status, err := submitOrderPipeline(context.Background(), d, dupOrder("cli-2"), "")
+	if err == nil || status != http.StatusConflict {
+		t.Fatalf("pending duplicate: status=%d err=%v, want 409", status, err)
+	}
+	if got := countRejectedEvents(ch); got != 0 {
+		t.Fatalf("a refused duplicate must not run the pipeline, got %d events", got)
+	}
+}
+
+// Many concurrent submissions with one client ID must run the pipeline once.
+// This is the race the simple lookup-then-submit approach could not prevent.
+func TestSubmitDedupe_ConcurrentDuplicatesExecuteOnce(t *testing.T) {
+	bus := events.NewBus()
+	ch := bus.Subscribe(256)
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+
+	const workers = 32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, _, _ = submitOrderPipeline(context.Background(), d, dupOrder("cli-race"), "")
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := countRejectedEvents(ch); got != 1 {
+		t.Fatalf("published %d rejection events across %d concurrent duplicates, want exactly 1", got, workers)
+	}
+}
+
+// Orders without a client ID bypass the registry, so existing callers are unchanged.
+func TestSubmitDedupe_NoClientIDBypassesRegistry(t *testing.T) {
+	bus := events.NewBus()
+	ch := bus.Subscribe(64)
+	d := newTestSubmitDeps(bus)
+	d.dedupe = idempotency.NewRegistry(0)
+
+	for i := 0; i < 2; i++ {
+		_, _, _, _ = submitOrderPipeline(context.Background(), d, dupOrder(""), "")
+	}
+	if got := countRejectedEvents(ch); got != 2 {
+		t.Fatalf("orders without a client ID must each run, got %d events", got)
+	}
+	if d.dedupe.Len() != 0 {
+		t.Fatalf("no key should be recorded without a client ID, have %d", d.dedupe.Len())
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/dex/matching-engine/internal/events"
 	"github.com/dex/matching-engine/internal/feeconfig"
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/idempotency"
 	"github.com/dex/matching-engine/internal/liquidation"
 	"github.com/dex/matching-engine/internal/marketdata"
 	"github.com/dex/matching-engine/internal/matching"
@@ -220,6 +221,9 @@ func main() {
 
 	// Phase 7: Market Data
 	mdSvc := marketdata.NewService()
+	// dedupe enforces exactly-once submission per (account, clientOrderId).
+	// It is in-memory: outcomes are lost on restart. See internal/idempotency.
+	dedupe := idempotency.NewRegistry(24 * time.Hour)
 	for _, p := range currentMarkets {
 		eng, _ := reg.Get(p.symbol, p.market)
 		mdSvc.Register(p.symbol, p.market, eng)
@@ -566,7 +570,8 @@ func main() {
 		}
 		o := &models.Order{
 			ID: uuid.NewString(), AccountID: q.Get("account"),
-			Symbol: q.Get("symbol"), Market: models.MarketType(q.Get("market")),
+			ClientOrderID: q.Get("clientOrderId"),
+			Symbol:        q.Get("symbol"), Market: models.MarketType(q.Get("market")),
 			Side: side, Type: orderType, Price: price, Quantity: qty,
 			TimeInForce: models.GTC, Status: models.StatusPending, CreatedAt: time.Now(),
 			Leverage: leverage, MarginMode: q.Get("marginMode"), ReduceOnly: reduceOnly,
@@ -579,7 +584,7 @@ func main() {
 		snap, trades, status, err := submitOrderPipeline(r.Context(), submitDeps{
 			reg: reg, ledger: ledger, backend: backend, checker: checker,
 			symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-			pgPool: pgPool, mdSvc: mdSvc, bus: bus,
+			pgPool: pgPool, mdSvc: mdSvc, bus: bus, dedupe: dedupe,
 		}, o, q.Get("slippageBps"))
 		if err != nil {
 			http.Error(w, err.Error(), status)
@@ -599,7 +604,7 @@ func main() {
 	mux.HandleFunc("/attached-order", attachedOrderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-		pgPool: pgPool, mdSvc: mdSvc, bus: bus,
+		pgPool: pgPool, mdSvc: mdSvc, bus: bus, dedupe: dedupe,
 	}, attachedReg))
 
 	// Options/combo trading is DISABLED (product decision: crypto spot/futures

@@ -12,6 +12,7 @@ import (
 	"github.com/dex/matching-engine/internal/config"
 	"github.com/dex/matching-engine/internal/events"
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/idempotency"
 	"github.com/dex/matching-engine/internal/marketdata"
 	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
@@ -43,6 +44,10 @@ type submitDeps struct {
 	// rejected order at this stage was invisible to order history entirely.
 	// bus may be nil (e.g. in tests); rejectPipeline simply skips publishing.
 	bus *events.Bus
+
+	// dedupe makes submissions exactly-once per (account, clientOrderID).
+	// nil disables duplicate protection (tests and internal callers).
+	dedupe *idempotency.Registry
 
 	// mmAcctLocks serializes marketMakerReplaceHandler per account. See
 	// mmAccountLocks' doc comment for why. submitDeps is passed BY VALUE
@@ -202,7 +207,43 @@ func prepareBudgetOrder(d submitDeps, o *models.Order) error {
 	return nil
 }
 
+// submitOutcome is the recorded result of one submission attempt, returned
+// verbatim to a retry with the same client order ID.
+type submitOutcome struct {
+	snap   *models.Order
+	trades []*models.Trade
+	status int
+	err    error
+}
+
+// submitOrderPipeline enforces exactly-once submission for orders that carry
+// a client order ID. The first attempt claims the key atomically and runs the
+// pipeline. A retry while that attempt is still running gets 409 Conflict and
+// is not executed. A retry after it finished gets the stored outcome, so an
+// order that may already have matched is never submitted a second time.
 func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
+	if d.dedupe == nil || o.ClientOrderID == "" {
+		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
+	}
+	key := idempotency.Key(o.AccountID, o.ClientOrderID)
+	state, prior := d.dedupe.Begin(key)
+	switch state {
+	case idempotency.Pending:
+		return nil, nil, http.StatusConflict, fmt.Errorf("order with clientOrderId %q is already being submitted", o.ClientOrderID)
+	case idempotency.Done:
+		out := prior.(submitOutcome)
+		return out.snap, out.trades, out.status, out.err
+	}
+	// Started: this attempt owns the key. The outcome is recorded even when
+	// the pipeline returns an error after the engine was reached, so a retry
+	// reports what happened rather than re-executing. A panic leaves the key
+	// Pending, which refuses retries instead of executing them again.
+	snap, trades, status, err := submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
+	d.dedupe.Finish(key, submitOutcome{snap: snap, trades: trades, status: status, err: err})
+	return snap, trades, status, err
+}
+
+func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
 	// Market-order slippage protection: an optional slippageBps value caps
 	// how far a market order may walk the book from the best opposite quote
 	// at submission time. Without this, a market order against a thin book
