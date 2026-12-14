@@ -208,12 +208,12 @@ func (t *settleTx) debit(l *risk.Ledger, accountID string, market models.MarketT
 	return t.txn.Debit(accountID, market, asset, amount)
 }
 
-func (t *settleTx) credit(l *risk.Ledger, accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
+func (t *settleTx) credit(l *risk.Ledger, accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
 	if t == nil || t.txn == nil {
 		l.Credit(accountID, market, asset, amount)
-		return
+		return nil
 	}
-	t.txn.Credit(accountID, market, asset, amount)
+	return t.txn.Credit(accountID, market, asset, amount)
 }
 
 // settlementSnapshot captures the position state a trade can change, so a
@@ -429,7 +429,11 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 		settlement = fixedpoint.Zero
 	}
 	if settlement.IsPositive() {
-		tx.credit(f.ledger, accountID, models.Futures, quoteAsset, settlement)
+		if err := tx.credit(f.ledger, accountID, models.Futures, quoteAsset, settlement); err != nil {
+			// Only possible if the settlement transaction already ended, which
+			// is a programming error. Logged loudly rather than silently ignored.
+			slog.Error("realizeAndCredit credit failed", "account", accountID, "asset", quoteAsset, "amount", settlement, "err", err)
+		}
 	} else if settlement.IsNegative() {
 		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
 			slog.Error("realizeAndCredit debit failed; ledger balance may go negative",

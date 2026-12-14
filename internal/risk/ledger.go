@@ -4,6 +4,7 @@
 package risk
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -184,14 +185,29 @@ func (l *Ledger) Begin() *Txn {
 }
 
 // Commit ends the transaction, keeping its changes, and releases the lock.
-func (t *Txn) Commit() {
+//
+// Commit and Rollback end the transaction exactly once. A second call, or a
+// Commit after Rollback (or the reverse), does nothing and returns
+// ErrTxnFinished, so the lock is never released twice.
+func (t *Txn) Commit() error {
+	if t.done {
+		return ErrTxnFinished
+	}
+	t.done = true
 	t.undo = nil
 	t.l.mu.Unlock()
+	return nil
 }
+
+// ErrTxnFinished is returned when a finished transaction is used again.
+var ErrTxnFinished = errors.New("ledger transaction already finished")
 
 // Debit is Ledger.Debit, recorded so Rollback can reverse it. It runs under
 // the lock taken by Begin.
 func (t *Txn) Debit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
+	if t.done {
+		return ErrTxnFinished
+	}
 	l := t.l
 	bal := l.balances[accountID][market][asset]
 	if bal.LessThan(amount) {
@@ -208,20 +224,28 @@ func (t *Txn) Debit(accountID string, market models.MarketType, asset string, am
 }
 
 // Credit is Ledger.Credit, recorded so Rollback can reverse it.
-func (t *Txn) Credit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) {
+func (t *Txn) Credit(accountID string, market models.MarketType, asset string, amount fixedpoint.Fixed) error {
+	if t.done {
+		return ErrTxnFinished
+	}
 	l := t.l
 	l.ensure(accountID, market)
 	l.balances[accountID][market][asset] = l.balances[accountID][market][asset].Add(amount)
 	t.undo = append(t.undo, ledgerDelta{accountID, market, asset, amount, fixedpoint.Zero})
+	return nil
 }
 
 // Rollback reverses every recorded step in reverse order by applying the
-// inverse of each recorded delta. It is safe to call after concurrent updates.
-// It returns an error if reversing a credit would leave a balance negative,
-// which can only happen when a concurrent operation spent the credited funds
-// in the meantime. The balance is still reversed in that case, so the error
-// signals an accounting inconsistency for operators rather than a silent loss.
+// inverse of each recorded delta, then releases the lock. Because the lock was
+// held since Begin, the inverse is exact. It returns an error if reversing a
+// credit would leave a balance negative, which signals a bug rather than a
+// silent loss. A call after Commit or Rollback returns ErrTxnFinished and
+// changes nothing.
 func (t *Txn) Rollback() error {
+	if t.done {
+		return ErrTxnFinished
+	}
+	t.done = true
 	l := t.l
 	var firstErr error
 	for i := len(t.undo) - 1; i >= 0; i-- {
