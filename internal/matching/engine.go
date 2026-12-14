@@ -185,6 +185,7 @@ func NewEngine(symbol string, market models.MarketType, pub EventPublisher, sh S
 		done:       make(chan struct{}),
 	}
 	e.seq.Store(startSeq)
+	e.book.SetFillGate(sh.Settle)
 	go e.run()
 	return e
 }
@@ -393,8 +394,13 @@ func (e *Engine) handle(req request) {
 			if req.snapshot {
 				res.orderSnapshot = req.order.Copy()
 			}
+			var sf *orderbook.SettlementFailedError
 			if err == nil {
-				e.postProcessAndCancel(req.order, trades, cancelled)
+				e.postProcessAndCancel(req.order, trades, cancelled, nil)
+			} else if errors.As(err, &sf) {
+				// Earlier fills settled and are published. The refused fill and
+				// any later fills were never applied.
+				e.postProcessAndCancel(req.order, trades, cancelled, sf)
 			} else if errors.Is(err, orderbook.ErrFOKNotFilled) {
 				e.publishEvent(models.EventOrderCancelled, req.order, nil)
 			} else {
@@ -435,7 +441,12 @@ func (e *Engine) handle(req request) {
 		res.trades = trades
 		res.err = err
 		if err == nil {
-			e.postProcessAndCancel(order, trades, cancelled)
+			e.postProcessAndCancel(order, trades, cancelled, nil)
+		} else {
+			var sf *orderbook.SettlementFailedError
+			if errors.As(err, &sf) {
+				e.postProcessAndCancel(order, trades, cancelled, sf)
+			}
 		}
 
 	case reqCheckMarkPriceTriggers:
@@ -522,6 +533,10 @@ func (e *Engine) handle(req request) {
 		for _, o := range req.orders {
 			trades, cancelled, err := e.book.Submit(o)
 			if err != nil {
+				var sf *orderbook.SettlementFailedError
+				if errors.As(err, &sf) {
+					e.postProcessAndCancel(o, trades, cancelled, sf)
+				}
 				res.err = err
 				break
 			}
@@ -559,8 +574,8 @@ func (e *Engine) handle(req request) {
 // postProcessAndCancel runs the taker/trade event pipeline and releases +
 // publishes cancellation events for any self-trade-cancelled maker orders,
 // interleaving all events in chronological (UpdatedAt/ExecutedAt) order.
-func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trade, cancelled []*models.Order) {
-	e.postProcess(order, trades, cancelled)
+func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trade, cancelled []*models.Order, failed *orderbook.SettlementFailedError) {
+	e.postProcess(order, trades, cancelled, failed)
 	// Stop orders triggered by these trades became live market/limit orders;
 	// publish their resulting state so clients see the activation.
 	for _, activated := range e.book.DrainActivated() {
@@ -582,8 +597,13 @@ func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trad
 	}
 }
 
-func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancelled []*models.Order) {
-	// Publish order state event for the incoming (taker) order.
+// postProcess publishes the results of a matching run. Every trade in trades
+// was settled by the book's fill gate before it was applied, so it is
+// published as a successful trade. If failed is set, the fill it names was
+// refused and never applied. That failure is published and the symbol halts.
+func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancelled []*models.Order, failed *orderbook.SettlementFailedError) {
+	// Publish order state event for the incoming (taker) order. Its status
+	// reflects only applied fills: a refused fill cancels the remainder.
 	switch order.Status {
 	case models.StatusOpen:
 		e.publishEvent(models.EventOrderOpen, order, nil)
@@ -627,24 +647,6 @@ func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancel
 			continue
 		}
 		trade := it.trade
-		// Settlement is synchronous and runs inside the matching goroutine so
-		// that the ledger is always consistent before the trade event is
-		// published. Settle FIRST and only publish EventTrade if it succeeds.
-		// If settlement fails (e.g. insufficient balance for a debit), we must
-		// NOT publish a successful trade: doing so would permanently desync
-		// balances, order state, trade history, and downstream consumers.
-		// Instead we publish EventTradeSettlementFailed and halt the symbol so
-		// no further matching occurs until an operator reconciles the ledger.
-		if err := e.settlement.Settle(trade); err != nil {
-			slog.Error("settlement failed; halting symbol, trade NOT published as successful",
-				"tradeId", trade.ID, "symbol", trade.Symbol, "price", trade.Price, "qty", trade.Quantity, "err", err)
-			e.publishEvent(models.EventTradeSettlementFailed, nil, trade)
-			e.halted.Store(true)
-			if e.onAutoHalt != nil {
-				e.onAutoHalt("CIRCUIT_BREAK", fmt.Sprintf("settlement failed for trade %s: %v", trade.ID, err))
-			}
-			return
-		}
 		e.publishEvent(models.EventTrade, nil, trade)
 
 		maker := trade.BuyOrder
@@ -656,6 +658,16 @@ func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancel
 			e.publishEvent(models.EventOrderPartial, maker, nil)
 		case models.StatusFilled:
 			e.publishEvent(models.EventOrderFilled, maker, nil)
+		}
+	}
+
+	if failed != nil {
+		slog.Error("settlement failed; halting symbol, fill NOT applied or published",
+			"tradeId", failed.Trade.ID, "symbol", failed.Trade.Symbol, "price", failed.Trade.Price, "qty", failed.Trade.Quantity, "err", failed.Err)
+		e.publishEvent(models.EventTradeSettlementFailed, nil, failed.Trade)
+		e.halted.Store(true)
+		if e.onAutoHalt != nil {
+			e.onAutoHalt("CIRCUIT_BREAK", fmt.Sprintf("settlement failed for trade %s: %v", failed.Trade.ID, failed.Err))
 		}
 	}
 }

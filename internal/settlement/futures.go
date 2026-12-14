@@ -159,8 +159,13 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 		return fmt.Errorf("futures: apply seller fill: %w", err)
 	}
 	// Release the ledger lock before running backend effects, so an effect
-	// that reads the ledger cannot deadlock.
-	tx.txn.Commit()
+	// that reads the ledger cannot deadlock. A Commit error means the txn was
+	// already finished, which is a programming error; the ledger is left as
+	// it was and positions are restored so nothing half-applies.
+	if err := tx.txn.Commit(); err != nil {
+		snapshot.rollback(nil)
+		return fmt.Errorf("futures: commit settlement: %w", err)
+	}
 	tx.commit()
 
 	if trade.MakerSide == models.Buy {
@@ -336,7 +341,9 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 	closeQty := fixedpoint.Min(qty, existing.Size)
 	openQty := qty.Sub(closeQty)
 
-	f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, isLiquidation)
+	if err := f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, isLiquidation); err != nil {
+		return err
+	}
 
 	if openQty.IsPositive() {
 		notional := price.Mul(openQty)
@@ -364,7 +371,7 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 // closeQty of accountID's existing position at symbol, crediting the result
 // to the ledger and (asynchronously) to Postgres. Deletes the position if it
 // is fully closed.
-func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, price, closeQty fixedpoint.Fixed, isLiquidation bool) {
+func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, price, closeQty fixedpoint.Fixed, isLiquidation bool) error {
 	key := accountID + ":" + symbol
 	f.mu.Lock()
 	pos, ok := f.positions[key]
@@ -372,7 +379,7 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 		// No position to close, nothing to close, or a defensive zero-size
 		// position record that would otherwise divide-by-zero below.
 		f.mu.Unlock()
-		return
+		return nil
 	}
 
 	pnl := pos.PnL(price).Mul(closeQty).Div(pos.Size)
@@ -387,7 +394,9 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 	}
 	f.mu.Unlock()
 
-	f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin)
+	if err := f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin); err != nil {
+		return err
+	}
 
 	if f.bus != nil {
 		tx.add(func() {
@@ -404,6 +413,7 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 			})
 		})
 	}
+	return nil
 }
 
 // realizeAndCredit settles a released margin amount plus realized PnL back
@@ -418,7 +428,7 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 // loss beyond the released margin is applied as a real debit. A failed debit
 // is logged as a critical error so the ledger divergence is visible for
 // reconciliation instead of being silently ignored.
-func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, quoteAsset string, margin, pnl fixedpoint.Fixed, isolated bool) {
+func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, quoteAsset string, margin, pnl fixedpoint.Fixed, isolated bool) error {
 	settlement := margin.Add(pnl)
 	if isolated && settlement.IsNegative() {
 		// Isolated margin: loss is capped at the position's margin.
@@ -430,18 +440,15 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 	}
 	if settlement.IsPositive() {
 		if err := tx.credit(f.ledger, accountID, models.Futures, quoteAsset, settlement); err != nil {
-			// Only possible if the settlement transaction already ended, which
-			// is a programming error. Logged loudly rather than silently ignored.
-			slog.Error("realizeAndCredit credit failed", "account", accountID, "asset", quoteAsset, "amount", settlement, "err", err)
+			return fmt.Errorf("realize pnl credit: %w", err)
 		}
 	} else if settlement.IsNegative() {
 		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
-			slog.Error("realizeAndCredit debit failed; ledger balance may go negative",
-				"account", accountID, "asset", quoteAsset, "amount", settlement.Neg(), "err", err)
+			return fmt.Errorf("realize pnl debit: %w", err)
 		}
 	}
 	if settlement.IsZero() {
-		return
+		return nil
 	}
 	// Idempotency key generated once here, outside Async's retry loop —
 	// tradeID+accountID+"credit" is unique per (trade, side), so a retry of
@@ -454,6 +461,7 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 			return f.backend.CreditMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, creditAmount, creditKey)
 		})
 	})
+	return nil
 }
 
 // effectiveLeverage returns the order's leverage, or the default if unset.
@@ -575,7 +583,11 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 	if liquidationFee.IsPositive() {
 		pnl = pnl.Sub(liquidationFee)
 	}
-	f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin)
+	// ClosePosition is a single-step operation with no transaction to roll
+	// back, so a failed ledger step is logged for reconciliation.
+	if err := f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin); err != nil {
+		slog.Error("ClosePosition: ledger settlement failed", "account", accountID, "symbol", symbol, "err", err)
+	}
 }
 
 // GetPosition returns a copy of the current position for an account/symbol,

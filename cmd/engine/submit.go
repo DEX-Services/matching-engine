@@ -15,6 +15,7 @@ import (
 	"github.com/dex/matching-engine/internal/marketdata"
 	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 	"github.com/dex/matching-engine/internal/risk"
 	"github.com/dex/matching-engine/internal/settlement"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -425,7 +426,13 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 	// orders and generalises the market-order release to all types.
 	releaseOverReservation := func(trades []*models.Trade) {
 		filledDebit := risk.FilledDebit(o, trades)
-		_, restingReserved := risk.ReleaseAmountFor(o)
+		// Only an order that is still open can rest. A cancelled or rejected
+		// order (for example an IOC remainder, or a refused fill) holds no
+		// resting reservation, so its whole unused reservation is released.
+		restingReserved := fixedpoint.Zero
+		if o.Status == models.StatusOpen || o.Status == models.StatusPartiallyFilled {
+			_, restingReserved = risk.ReleaseAmountFor(o)
+		}
 		overReserved := resAmount.Sub(filledDebit).Sub(restingReserved)
 		if overReserved.IsPositive() {
 			d.ledger.Release(o.AccountID, o.Market, resAsset, overReserved)
@@ -504,6 +511,14 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 
 	trades, snap, err := d.reg.SubmitSnapshot(o)
 	if err != nil {
+		if errors.Is(err, orderbook.ErrSettlementFailed) {
+			// Earlier fills in this order may have settled. Release only the
+			// reservation those fills did not use. The order is cancelled and
+			// does not rest, so no resting reservation is kept. The caller
+			// gets an error, never a success response.
+			releaseOverReservation(trades)
+			return nil, trades, http.StatusInternalServerError, err
+		}
 		// Nothing filled in rejection paths (halt, FOK-not-filled,
 		// post-only-cross, invalid order) — release the full reservation.
 		if resAmount.IsPositive() {

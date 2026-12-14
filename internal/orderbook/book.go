@@ -89,6 +89,11 @@ type Book struct {
 	// tradeIDFunc generates unique trade IDs.
 	tradeIDFunc func() string
 
+	// fillGate settles a fill before it is applied (see SetFillGate). fillErr
+	// records the refusal for the Submit call in progress.
+	fillGate func(*models.Trade) error
+	fillErr  *SettlementFailedError
+
 	// version increments on every mutation that could change what Depth()
 	// returns for either side: adding/removing a resting order (addToBook/
 	// removeFromBook) AND partial fills, which mutate a resting maker's
@@ -137,14 +142,52 @@ func New(symbol string, market models.MarketType) *Book {
 // Trades executed by the incoming order may trigger resting stop orders;
 // their executions are appended to the returned slices, and the activated
 // stop orders themselves are retrievable via DrainActivated.
+//
+// If a fill is refused by the fill gate (see SetFillGate), matching stops at
+// that fill. Trades that were already accepted are still returned, and the
+// error wraps ErrSettlementFailed. The refused fill and any later fills are
+// never applied to the book.
 func (b *Book) Submit(order *models.Order) ([]*models.Trade, []*models.Order, error) {
+	b.fillErr = nil
 	trades, cancelled, err := b.submitCore(order)
 	if err != nil {
 		return trades, cancelled, err
 	}
 	stopTrades, stopCancelled := b.processStopTriggers()
-	return append(trades, stopTrades...), append(cancelled, stopCancelled...), nil
+	trades = append(trades, stopTrades...)
+	cancelled = append(cancelled, stopCancelled...)
+	if b.fillErr != nil {
+		return trades, cancelled, b.fillErr
+	}
+	return trades, cancelled, nil
 }
+
+// SetFillGate installs a function that is called for every fill, before the
+// fill is applied to the book. Returning an error refuses the fill: nothing
+// changes for that fill and matching stops. The engine uses this to settle
+// each fill before the book reflects it.
+func (b *Book) SetFillGate(gate func(*models.Trade) error) {
+	b.fillGate = gate
+}
+
+// ErrSettlementFailed is matched (via errors.Is) by any error returned when
+// a fill was refused by the fill gate.
+var ErrSettlementFailed = errors.New("settlement failed")
+
+// SettlementFailedError reports a refused fill. Trade is the fill that was not
+// applied.
+type SettlementFailedError struct {
+	Trade *models.Trade
+	Err   error
+}
+
+func (e *SettlementFailedError) Error() string {
+	return fmt.Sprintf("%v: trade %s: %v", ErrSettlementFailed, e.Trade.ID, e.Err)
+}
+
+func (e *SettlementFailedError) Unwrap() error { return e.Err }
+
+func (e *SettlementFailedError) Is(target error) bool { return target == ErrSettlementFailed }
 
 func (b *Book) submitCore(order *models.Order) ([]*models.Trade, []*models.Order, error) {
 	if err := validateOrder(order); err != nil {
@@ -319,7 +362,10 @@ func (b *Book) AllOrders() []*models.Order {
 // ─── Order processing ────────────────────────────────────────────────────────
 
 func (b *Book) processMarket(order *models.Order) ([]*models.Trade, []*models.Order, error) {
-	trades, cancelled := b.matchAggressively(order)
+	trades, cancelled, err := b.matchAggressively(order)
+	if err != nil {
+		return trades, cancelled, err
+	}
 	if order.Budget.IsPositive() {
 		// A budget order never rests. Whatever budget was not spent (no more
 		// liquidity, slippage limit, or less than one lot affordable) is
@@ -339,7 +385,10 @@ func (b *Book) processMarket(order *models.Order) ([]*models.Trade, []*models.Or
 }
 
 func (b *Book) processLimit(order *models.Order) ([]*models.Trade, []*models.Order, error) {
-	trades, cancelled := b.matchAggressively(order)
+	trades, cancelled, err := b.matchAggressively(order)
+	if err != nil {
+		return trades, cancelled, err
+	}
 	if order.RemainingQty().IsPositive() {
 		// Rest the unfilled remainder.
 		if _, err := b.restOrder(order); err != nil {
@@ -350,7 +399,10 @@ func (b *Book) processLimit(order *models.Order) ([]*models.Trade, []*models.Ord
 }
 
 func (b *Book) processIOC(order *models.Order) ([]*models.Trade, []*models.Order, error) {
-	trades, cancelled := b.matchAggressively(order)
+	trades, cancelled, err := b.matchAggressively(order)
+	if err != nil {
+		return trades, cancelled, err
+	}
 	if order.RemainingQty().IsPositive() {
 		// IOC: cancel remainder immediately; never rests.
 		order.Status = models.StatusCancelled
@@ -367,8 +419,7 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 		order.RejectReason = ErrFOKNotFilled.Error()
 		return nil, nil, ErrFOKNotFilled
 	}
-	trades, cancelled := b.matchAggressively(order)
-	return trades, cancelled, nil
+	return b.matchAggressively(order)
 }
 
 func (b *Book) processPostOnly(order *models.Order) ([]*models.Trade, error) {
@@ -387,7 +438,7 @@ func (b *Book) processPostOnly(order *models.Order) ([]*models.Trade, error) {
 // until the incoming order is fully filled or no more matching levels exist.
 // The second return value lists resting maker orders that were cancelled by
 // self-trade prevention (see selfTradeCancelled) rather than matched.
-func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*models.Order) {
+func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*models.Order, error) {
 	var trades []*models.Trade
 	var cancelledMakers []*models.Order
 
@@ -425,6 +476,7 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// Determine fill quantity: minimum of remaining on both sides.
 		fillQty := fixedpoint.Min(aggressorCapacity(aggressor), maker.RemainingQty())
 		fillPrice := maker.Price // price-time priority: maker sets the price
+		var cost fixedpoint.Fixed
 		if aggressor.Budget.IsPositive() {
 			// Budget orders are sized at each actual fill price: the quantity
 			// is limited to what the unspent budget buys at this level, on a
@@ -436,21 +488,13 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 			if !fillQty.IsPositive() {
 				break
 			}
-			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(budgetCost(fillQty, fillPrice, aggressor.BudgetFeeRate, aggressor.Leverage))
+			cost = budgetCost(fillQty, fillPrice, aggressor.BudgetFeeRate, aggressor.Leverage)
 		}
 
-		// Apply fill to both orders.
-		aggressor.Filled = aggressor.Filled.Add(fillQty)
-		maker.Filled = maker.Filled.Add(fillQty)
+		// Build the trade from the pre-fill state. Settlement reads only
+		// account, leverage, margin and fee fields from the trade's orders, not
+		// their fill counters, so it can run before the book is changed.
 		now := time.Now()
-		aggressor.UpdatedAt = now
-		maker.UpdatedAt = now
-
-		// Update statuses.
-		b.updateStatus(aggressor)
-		b.updateStatus(maker)
-
-		// Build trade record. Attach transient order refs for settlement (Phase 6).
 		var buyOrder, sellOrder *models.Order
 		if aggressor.IsBuy() {
 			buyOrder, sellOrder = aggressor, maker
@@ -470,6 +514,31 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 			BuyOrder:     buyOrder,
 			SellOrder:    sellOrder,
 		}
+
+		// Settle the fill first. If it is refused, nothing has changed for this
+		// fill: the maker, the aggressor's counters and the book are untouched,
+		// and matching stops here. Fills already applied stay applied.
+		if b.fillGate != nil {
+			if err := b.fillGate(trade); err != nil {
+				b.failAggressor(aggressor, err)
+				b.fillErr = &SettlementFailedError{Trade: trade, Err: err}
+				return trades, cancelledMakers, b.fillErr
+			}
+		}
+
+		// Apply fill to both orders.
+		if aggressor.Budget.IsPositive() {
+			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(cost)
+		}
+		aggressor.Filled = aggressor.Filled.Add(fillQty)
+		maker.Filled = maker.Filled.Add(fillQty)
+		aggressor.UpdatedAt = now
+		maker.UpdatedAt = now
+
+		// Update statuses.
+		b.updateStatus(aggressor)
+		b.updateStatus(maker)
+
 		trades = append(trades, trade)
 		b.lastTradePrice = fillPrice
 
@@ -490,7 +559,15 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		aggressor.Status = models.StatusFilled
 	}
 
-	return trades, cancelledMakers
+	return trades, cancelledMakers, nil
+}
+
+// failAggressor cancels an incoming order whose next fill was refused. The
+// order is never rested. Fills that were already applied stay applied.
+func (b *Book) failAggressor(o *models.Order, err error) {
+	o.Status = models.StatusCancelled
+	o.RejectReason = "cancelled: settlement failed for a fill: " + err.Error()
+	o.UpdatedAt = time.Now()
 }
 
 // ─── FOK pre-check ───────────────────────────────────────────────────────────
@@ -683,6 +760,13 @@ func (b *Book) processStopTriggersAt(refPrice fixedpoint.Fixed) (trades []*model
 		fired.UpdatedAt = time.Now()
 		b.activated = append(b.activated, fired)
 		t, c, err := b.submitCore(fired)
+		trades = append(trades, t...)
+		cancelled = append(cancelled, c...)
+		if b.fillErr != nil {
+			// A refused fill stops all further stop activations. Settled fills
+			// remain committed; the caller reports the failure.
+			return
+		}
 		if err != nil {
 			fired.Status = models.StatusRejected
 			if fired.RejectReason == "" {
@@ -690,8 +774,6 @@ func (b *Book) processStopTriggersAt(refPrice fixedpoint.Fixed) (trades []*model
 			}
 			continue
 		}
-		trades = append(trades, t...)
-		cancelled = append(cancelled, c...)
 		// A fill here moves b.lastTradePrice (via submitCore), which is
 		// exactly the cascading behavior processStopTriggers already
 		// documents — but for the mark-price-driven path, subsequent
