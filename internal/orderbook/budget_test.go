@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/models"
 )
 
 func TestAffordableBudgetQuantity(t *testing.T) {
@@ -18,5 +19,35 @@ func TestAffordableBudgetQuantity(t *testing.T) {
 				t.Fatalf("got %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBudgetMarketOrderStopsAtBudgetAcrossPriceLevels(t *testing.T) {
+	book := New("BTC-USDT", models.Futures)
+	for _, order := range []*models.Order{
+		mkOrder("ask1", models.Sell, models.Limit, "50000", "0.001"),
+		mkOrder("ask2", models.Sell, models.Limit, "50200", "0.01"),
+	} {
+		if _, _, err := book.Submit(order); err != nil {
+			t.Fatal(err)
+		}
+	}
+	order := mkOrder("buyer", models.Buy, models.Market, "0", "0.01")
+	order.Budget = fixedpoint.MustFromString("10")
+	order.BudgetFeeRate = fixedpoint.MustFromString("0.001")
+	order.BudgetLotSize = fixedpoint.MustFromString("0.00001")
+	order.Leverage = 10
+	trades, _, err := book.Submit(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(trades) != 2 {
+		t.Fatalf("got %d trades", len(trades))
+	}
+	if order.BudgetSpent.GreaterThan(order.Budget) {
+		t.Fatalf("spent %s > budget %s", order.BudgetSpent, order.Budget)
+	}
+	if order.Filled.String() != "0.00197" {
+		t.Fatalf("filled %s", order.Filled)
 	}
 }

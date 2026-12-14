@@ -416,6 +416,18 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// Determine fill quantity: minimum of remaining on both sides.
 		fillQty := fixedpoint.Min(aggressor.RemainingQty(), maker.RemainingQty())
 		fillPrice := maker.Price // price-time priority: maker sets the price
+		if aggressor.Budget.IsPositive() {
+			remainingBudget := aggressor.Budget.Sub(aggressor.BudgetSpent)
+			affordable := affordableBudgetQuantity(remainingBudget, fillPrice, aggressor.BudgetFeeRate, aggressor.BudgetLotSize, aggressor.Leverage)
+			fillQty = fixedpoint.Min(fillQty, affordable)
+			if !fillQty.IsPositive() {
+				break
+			}
+			notional := fillPrice.Mul(fillQty)
+			margin := notional.Div(fixedpoint.FromInt64(int64(aggressor.Leverage)))
+			fee := notional.Mul(aggressor.BudgetFeeRate)
+			aggressor.BudgetSpent = aggressor.BudgetSpent.Add(margin).Add(fee)
+		}
 
 		// Apply fill to both orders.
 		aggressor.Filled = aggressor.Filled.Add(fillQty)

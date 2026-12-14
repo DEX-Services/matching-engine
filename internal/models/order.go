@@ -99,6 +99,13 @@ type Order struct {
 	Quantity fixedpoint.Fixed `json:"quantity"`
 	Filled   fixedpoint.Fixed `json:"filled"`
 
+	// Budget is the maximum margin plus opening fees for a budget market order.
+	// Zero leaves the existing quantity-based matching path unchanged.
+	Budget        fixedpoint.Fixed `json:"budget,omitempty"`
+	BudgetFeeRate fixedpoint.Fixed `json:"-"`
+	BudgetLotSize fixedpoint.Fixed `json:"-"`
+	BudgetSpent   fixedpoint.Fixed `json:"-"`
+
 	Status    OrderStatus `json:"status"`
 	CreatedAt time.Time   `json:"createdAt"`
 	UpdatedAt time.Time   `json:"updatedAt"`
