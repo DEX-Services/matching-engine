@@ -114,6 +114,9 @@ func FromString(s string) (Fixed, error) {
 	} else if s[0] == '+' {
 		s = s[1:]
 	}
+	if s == "" || s == "." {
+		return 0, fmt.Errorf("fixedpoint: invalid number")
+	}
 	intPart := s
 	fracPart := ""
 	if i := strings.IndexByte(s, '.'); i >= 0 {
@@ -136,6 +139,13 @@ func FromString(s string) (Fixed, error) {
 		}
 		return FromDecimal(d)
 	}
+	for _, part := range []string{intPart, fracPart} {
+		for _, c := range part {
+			if c < '0' || c > '9' {
+				return 0, fmt.Errorf("fixedpoint: invalid number")
+			}
+		}
+	}
 	for len(fracPart) < 8 {
 		fracPart += "0"
 	}
@@ -147,14 +157,21 @@ func FromString(s string) (Fixed, error) {
 	if err != nil {
 		return 0, fmt.Errorf("fixedpoint: invalid fractional part %q: %w", fracPart, err)
 	}
-	if intVal > maxSafeValue {
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit++
+	}
+	if uint64(intVal) > limit/Scale || (uint64(intVal) == limit/Scale && uint64(fracVal) > limit%Scale) {
 		return 0, ErrOverflow
 	}
-	result := intVal*Scale + fracVal
+	magnitude := uint64(intVal)*Scale + uint64(fracVal)
 	if neg {
-		result = -result
+		if magnitude == uint64(math.MaxInt64)+1 {
+			return Fixed(math.MinInt64), nil
+		}
+		return Fixed(-int64(magnitude)), nil
 	}
-	return Fixed(result), nil
+	return Fixed(magnitude), nil
 }
 
 // MustFromString is FromString for constants/tests. Panics on invalid input.
@@ -186,6 +203,9 @@ func (f Fixed) ToDecimal() decimal.Decimal {
 // from decimal.Decimal.String(), so swapping the underlying type at a
 // boundary that still calls .String() requires no format changes downstream.
 func (f Fixed) String() string {
+	if f == Fixed(math.MinInt64) {
+		return "-92233720368.54775808"
+	}
 	neg := f < 0
 	v := int64(f)
 	if neg {
