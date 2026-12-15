@@ -230,8 +230,22 @@ Startup audit (verified 2026-12-15):
   executes `CREATE TABLE/INDEX IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN IF
   NOT EXISTS` on `orders`, `trades`, `pending_backend_sync`, and
   `CREATE UNIQUE INDEX IF NOT EXISTS events_symbol_seq`. Its error is discarded.
-  This is an uncontrolled schema change on every restart and must be replaced
-  by the reviewed migration plan (see below). It is not changed in this stage.
+  This was an uncontrolled schema change on every restart.
+
+Schema startup behavior (current):
+- `ENGINE_APPLY_SCHEMA=1` is the only way `persistence.Migrate` runs. Without
+  it, startup never executes DDL. This is an explicit, reviewed action.
+- Without that flag, `persistence.VerifySchema` (`internal/persistence/verify.go`)
+  runs read-only. It checks the required tables and columns
+  (`orders`, `trades`, `events`, `pending_backend_sync`, `event_outbox`) and a
+  valid unique index `events_symbol_seq`. Any failure is listed by name and the
+  engine exits before serving traffic.
+- `ENGINE_APPLY_SCHEMA=1` is set only for a deliberate, reviewed migration run.
+  It is not a normal service setting.
+- Tests (`PERSIST_PG_TEST=1`) cover: current schema passes; missing table
+  fails without creating anything; dropped column is named in the error.
+- Deploy risk: before restarting against `dexdb`, run the verify check
+  read-only. A schema that fails verification stops the engine on purpose.
 - The reservation store is set up only after `Migrate` returns. A `Migrate`
   failure does not stop startup.
 - Real-binary check (Postgres unreachable, `POSTGRES_PORT` closed): the engine
