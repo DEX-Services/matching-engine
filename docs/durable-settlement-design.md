@@ -214,13 +214,41 @@ is not an authoritative outcome; it can be partial or rejected, and it does not
 hold the response. Pending rows stay pending until an operator reconciles them,
 and retries get 409.
 
-Fail-closed startup: if PostgreSQL is missing or `EnsureSchema` fails, the
+Fail-closed startup: if PostgreSQL is missing or `VerifySchema` fails, the
 engine uses the `Unavailable` store. Requests with a client ID get 503 and are
 never matched. Requests without an ID are unprotected and keep working.
 
+Schema ownership: `VerifySchema` (replacing `EnsureSchema`) is read-only. It
+checks that the `client_order_reservations` table exists with its primary key
+and creates nothing. The table is created only by the reviewed migration
+`Dex-Backend/docs/migrations/draft-client-order-reservations.sql`, which is not
+applied to `dexdb`. A missing table therefore fails closed instead of being
+created silently at startup.
+
+Startup audit (verified 2026-12-15):
+- `persistence.Migrate` runs at every engine start (`cmd/engine/main.go`). It
+  executes `CREATE TABLE/INDEX IF NOT EXISTS`, `ALTER TABLE ... ADD COLUMN IF
+  NOT EXISTS` on `orders`, `trades`, `pending_backend_sync`, and
+  `CREATE UNIQUE INDEX IF NOT EXISTS events_symbol_seq`. Its error is discarded.
+  This is an uncontrolled schema change on every restart and must be replaced
+  by the reviewed migration plan (see below). It is not changed in this stage.
+- The reservation store is set up only after `Migrate` returns. A `Migrate`
+  failure does not stop startup.
+- Real-binary check (Postgres unreachable, `POSTGRES_PORT` closed): the engine
+  logs "postgres disabled", serves HTTP on :8080, and returns 503 for a
+  protected `/order`. `/orders` for that account returns an empty list, so no
+  order was created. A no-ID order is rejected by the risk check because no
+  backend balances exist in that run.
+
+Controlled migration plan (not applied):
+1. Move every `Migrate` statement into reviewed, versioned migration files.
+2. Run them as an explicit deploy step, with `schema_migrations` tracking, and
+   fail the deploy on error.
+3. Have the engine startup only verify required tables and fail closed.
+4. Before applying any index, check for duplicate keys with a read-only query,
+   and apply concurrent index builds outside a transaction with an
+   `indisvalid` check afterwards.
+
 Limits: trades are not replayed from the store, attached replays do not return
 leg IDs, and attached legs have no separate idempotency key. The migration to
-callers is not complete; requests without an ID are unprotected. The reservation
-table is created by `EnsureSchema` at startup; a controlled migration is drafted
-in `Dex-Backend/docs/migrations/draft-client-order-reservations.sql` and is not
-applied to `dexdb`.
+callers is not complete; requests without an ID are unprotected.
