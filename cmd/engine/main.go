@@ -1381,8 +1381,14 @@ func main() {
 	// fixed write deadline.
 	recovery := &recoveryGate{next: mux}
 	recovery.ready.Store(!backend.Enabled())
+	// ENGINE_HTTP_ADDR lets tests and isolated runs bind their own port;
+	// production keeps the default :8080.
+	httpAddr := os.Getenv("ENGINE_HTTP_ADDR")
+	if httpAddr == "" {
+		httpAddr = ":8080"
+	}
 	srv := &http.Server{
-		Addr:              ":8080",
+		Addr:              httpAddr,
 		Handler:           withRateLimit(withCORS(withMaxBody(recovery))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -1394,7 +1400,7 @@ func main() {
 		os.Exit(1)
 	}
 	go func() {
-		slog.Info("HTTP server listening", "addr", ":8080")
+		slog.Info("HTTP server listening", "addr", srv.Addr)
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("http server", "error", err)
 		}
