@@ -147,3 +147,24 @@ func TestOutcomeReplay_LegacyDoneRowWithoutBodyFailsClosed(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// A malformed clientOrderId is rejected before any reservation exists, so the
+// rejection is provable and carries the stable order_rejected code.
+func TestOutcomeReplay_InvalidIDIsProvablyRejected(t *testing.T) {
+	d := replayDeps(t)
+	calls := 0
+	o := replayOrder("bad id with spaces", 1)
+	st, body := submitOrderReplayableWith(context.Background(), d, o, "", renderFor(o), stubRun(t, &calls, http.StatusOK, nil, nil))
+	if st != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", st)
+	}
+	var got struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil || got.Code != CodeOrderRejected {
+		t.Fatalf("body = %q, want JSON code %q", body, CodeOrderRejected)
+	}
+	if calls != 0 {
+		t.Fatalf("matching ran %d times for a rejected ID, want 0", calls)
+	}
+}
