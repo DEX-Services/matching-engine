@@ -1,0 +1,135 @@
+package clientorder
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ErrNotPending is returned by Finalize when the reservation is missing or
+// already finished. Finishing a reservation twice would overwrite a recorded
+// outcome, so it is refused.
+var ErrNotPending = errors.New("clientorder: reservation is not pending")
+
+// Schema creates the reservation table. It is idempotent. The table is new,
+// so creating it does not alter any existing table.
+const Schema = `
+CREATE TABLE IF NOT EXISTS client_order_reservations (
+    account_id      TEXT        NOT NULL,
+    client_order_id TEXT        NOT NULL,
+    fingerprint     TEXT        NOT NULL,
+    state           TEXT        NOT NULL CHECK (state IN ('pending', 'done')),
+    order_id        TEXT,
+    http_status     INTEGER,
+    error_text      TEXT,
+    order_json      TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account_id, client_order_id)
+);
+CREATE INDEX IF NOT EXISTS client_order_reservations_pending
+    ON client_order_reservations (created_at) WHERE state = 'pending';
+`
+
+// EnsureSchema creates the reservation table if it does not exist.
+func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	_, err := pool.Exec(ctx, Schema)
+	return err
+}
+
+// PostgresStore is the durable Store. Reserve is one INSERT ... ON CONFLICT
+// statement, so the primary key decides the single winner. A caller that
+// loses the race reads the winner's row in a second statement.
+type PostgresStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewPostgresStore wraps a pool. The schema must already exist (EnsureSchema).
+func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
+	return &PostgresStore{pool: pool}
+}
+
+// Reserve implements Store. An error means the reservation may or may not
+// exist, so the caller must not match the order.
+func (s *PostgresStore) Reserve(ctx context.Context, account, cid, fp string) (bool, Record, error) {
+	tag, err := s.pool.Exec(ctx,
+		`INSERT INTO client_order_reservations (account_id, client_order_id, fingerprint, state)
+		 VALUES ($1, $2, $3, 'pending')
+		 ON CONFLICT (account_id, client_order_id) DO NOTHING`,
+		account, cid, fp)
+	if err != nil {
+		return false, Record{}, fmt.Errorf("reserve clientOrderId: %w", err)
+	}
+	if tag.RowsAffected() == 1 {
+		return true, Record{}, nil
+	}
+	var r Record
+	var orderID, errText, orderJSON *string
+	var status *int32
+	err = s.pool.QueryRow(ctx,
+		`SELECT fingerprint, state, order_id, http_status, error_text, order_json
+		   FROM client_order_reservations
+		  WHERE account_id = $1 AND client_order_id = $2`,
+		account, cid).Scan(&r.Fingerprint, &r.State, &orderID, &status, &errText, &orderJSON)
+	if err != nil {
+		// The row existed a moment ago and is never deleted, so a miss here
+		// means the state is unknown. Refuse rather than match.
+		return false, Record{}, fmt.Errorf("read existing reservation: %w", err)
+	}
+	if orderID != nil {
+		r.OrderID = *orderID
+	}
+	if status != nil {
+		r.HTTPStatus = int(*status)
+	}
+	if errText != nil {
+		r.ErrorText = *errText
+	}
+	if orderJSON != nil {
+		r.OrderJSON = []byte(*orderJSON)
+	}
+	return false, r, nil
+}
+
+// Finalize implements Store. It moves a pending reservation to done exactly
+// once. The WHERE clause makes a second call a no-op error instead of an
+// overwrite.
+func (s *PostgresStore) Finalize(ctx context.Context, account, cid string, out Outcome) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE client_order_reservations
+		    SET state = 'done', order_id = $3, http_status = $4, error_text = $5,
+		        order_json = $6, updated_at = now()
+		  WHERE account_id = $1 AND client_order_id = $2 AND state = 'pending'`,
+		account, cid, out.OrderID, out.HTTPStatus, out.ErrorText, string(out.OrderJSON))
+	if err != nil {
+		return fmt.Errorf("finalize reservation: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrNotPending
+	}
+	return nil
+}
+
+// RecoverPending resolves reservations left pending by a crash. A pending
+// reservation whose order already reached the orders table is finished with
+// that order's ID, so its retry returns the original outcome. A pending
+// reservation with no order row stays pending: the engine cannot prove
+// whether matching happened, so retries are refused with 409 until an
+// operator reconciles it. It is never released automatically.
+//
+// It returns the number of reservations it finished.
+func RecoverPending(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	tag, err := pool.Exec(ctx,
+		`UPDATE client_order_reservations r
+		    SET state = 'done', order_id = o.id, http_status = 200, updated_at = now()
+		   FROM orders o
+		  WHERE r.state = 'pending'
+		    AND o.account_id = r.account_id
+		    AND o.client_order_id = r.client_order_id`)
+	if err != nil {
+		return 0, fmt.Errorf("recover pending reservations: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/events"
 	"github.com/dex/matching-engine/internal/fixedpoint"
-	"github.com/dex/matching-engine/internal/idempotency"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/google/uuid"
 )
@@ -46,7 +46,7 @@ func TestSubmitDedupe_RetryAfterFinishReturnsStoredOutcome(t *testing.T) {
 	bus := events.NewBus()
 	ch := bus.Subscribe(64)
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	d.reservations = clientorder.NewMemoryStore()
 
 	_, _, st1, err1 := submitOrderPipeline(context.Background(), d, dupOrder("cli-1"), "")
 	_, _, st2, err2 := submitOrderPipeline(context.Background(), d, dupOrder("cli-1"), "")
@@ -68,11 +68,15 @@ func TestSubmitDedupe_PendingDuplicateIsRefused(t *testing.T) {
 	bus := events.NewBus()
 	ch := bus.Subscribe(64)
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	d.reservations = clientorder.NewMemoryStore()
 
-	// Simulate an in-flight attempt that has claimed the key but not finished.
-	if st, _ := d.dedupe.Begin(idempotency.Key("acct-dup", "cli-2"), "fp"); st != idempotency.Started {
-		t.Fatalf("setup: want Started, got %v", st)
+	// Simulate an in-flight attempt that has reserved the key but not finished.
+	fp, err := clientorder.Fingerprint(dupOrder("cli-2"), clientorder.Extras{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, _, _ := d.reservations.Reserve(context.Background(), "acct-dup", "cli-2", fp); !claimed {
+		t.Fatal("setup: reservation not claimed")
 	}
 
 	_, _, status, err := submitOrderPipeline(context.Background(), d, dupOrder("cli-2"), "")
@@ -90,7 +94,7 @@ func TestSubmitDedupe_ConcurrentDuplicatesExecuteOnce(t *testing.T) {
 	bus := events.NewBus()
 	ch := bus.Subscribe(256)
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	d.reservations = clientorder.NewMemoryStore()
 
 	const workers = 32
 	var wg sync.WaitGroup
@@ -116,7 +120,8 @@ func TestSubmitDedupe_NoClientIDBypassesRegistry(t *testing.T) {
 	bus := events.NewBus()
 	ch := bus.Subscribe(64)
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	store := clientorder.NewMemoryStore()
+	d.reservations = store
 
 	for i := 0; i < 2; i++ {
 		_, _, _, _ = submitOrderPipeline(context.Background(), d, dupOrder(""), "")
@@ -124,8 +129,8 @@ func TestSubmitDedupe_NoClientIDBypassesRegistry(t *testing.T) {
 	if got := countRejectedEvents(ch); got != 2 {
 		t.Fatalf("orders without a client ID must each run, got %d events", got)
 	}
-	if d.dedupe.Len() != 0 {
-		t.Fatalf("no key should be recorded without a client ID, have %d", d.dedupe.Len())
+	if store.Len() != 0 {
+		t.Fatalf("no reservation should be recorded without a client ID, have %d", store.Len())
 	}
 }
 
@@ -148,7 +153,7 @@ func TestSubmitDedupe_SameIDDifferentDetailsConflicts(t *testing.T) {
 	bus := events.NewBus()
 	ch := bus.Subscribe(64)
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	d.reservations = clientorder.NewMemoryStore()
 
 	_, _, _, _ = submitOrderPipeline(context.Background(), d, dupOrder("cli-c"), "")
 	other := dupOrder("cli-c")
@@ -166,9 +171,16 @@ func TestSubmitDedupe_SameIDDifferentDetailsConflicts(t *testing.T) {
 // Before this fix, TimeInForce, MarginMode and ComboLegs were ignored, so a
 // reused ID with a different IOC/GTC or combo definition replayed silently.
 func TestOrderFingerprint_CoversBehaviorFields(t *testing.T) {
+	fpOf := func(o *models.Order) string {
+		fp, err := clientorder.Fingerprint(o, clientorder.Extras{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
 	base := dupOrder("cli-fp")
 	base.TimeInForce = models.GTC
-	baseFP := orderFingerprint(base, "")
+	baseFP := fpOf(base)
 
 	cases := map[string]func(o *models.Order){
 		"timeInForce": func(o *models.Order) { o.TimeInForce = models.GFD },
@@ -182,7 +194,7 @@ func TestOrderFingerprint_CoversBehaviorFields(t *testing.T) {
 		o := dupOrder("cli-fp")
 		o.TimeInForce = models.GTC
 		mutate(o)
-		if orderFingerprint(o, "") == baseFP {
+		if fpOf(o) == baseFP {
 			t.Errorf("fingerprint unchanged when %s differs", name)
 		}
 	}
@@ -192,12 +204,13 @@ func TestOrderFingerprint_CoversBehaviorFields(t *testing.T) {
 func TestSubmitDedupe_InvalidIDRejectedBeforeClaim(t *testing.T) {
 	bus := events.NewBus()
 	d := newTestSubmitDeps(bus)
-	d.dedupe = idempotency.NewRegistry(0)
+	store := clientorder.NewMemoryStore()
+	d.reservations = store
 	_, _, st, err := submitOrderPipeline(context.Background(), d, dupOrder("bad id!"), "")
 	if err == nil || st != http.StatusBadRequest {
 		t.Fatalf("invalid ID = %d %v, want 400", st, err)
 	}
-	if d.dedupe.Len() != 0 {
-		t.Fatalf("invalid ID claimed %d registry keys, want 0", d.dedupe.Len())
+	if store.Len() != 0 {
+		t.Fatalf("invalid ID reserved %d keys, want 0", store.Len())
 	}
 }

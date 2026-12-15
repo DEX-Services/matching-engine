@@ -21,12 +21,12 @@ import (
 	"github.com/dex/matching-engine/internal/attached"
 	"github.com/dex/matching-engine/internal/backendclient"
 	"github.com/dex/matching-engine/internal/cache"
+	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/config"
 	"github.com/dex/matching-engine/internal/discounts"
 	"github.com/dex/matching-engine/internal/events"
 	"github.com/dex/matching-engine/internal/feeconfig"
 	"github.com/dex/matching-engine/internal/fixedpoint"
-	"github.com/dex/matching-engine/internal/idempotency"
 	"github.com/dex/matching-engine/internal/liquidation"
 	"github.com/dex/matching-engine/internal/marketdata"
 	"github.com/dex/matching-engine/internal/matching"
@@ -221,9 +221,25 @@ func main() {
 
 	// Phase 7: Market Data
 	mdSvc := marketdata.NewService()
-	// dedupe enforces exactly-once submission per (account, clientOrderId).
-	// It is in-memory: outcomes are lost on restart. See internal/idempotency.
-	dedupe := idempotency.NewRegistry(24 * time.Hour)
+	// reservations enforces exactly-once submission per (account,
+	// clientOrderId), durably in PostgreSQL when available. Without Postgres
+	// it is in-memory and outcomes are lost on restart.
+	var reservations clientorder.Store = clientorder.NewMemoryStore()
+	if pgPool != nil {
+		if err := clientorder.EnsureSchema(ctx, pgPool); err != nil {
+			slog.Error("clientorder schema", "err", err)
+			os.Exit(1)
+		}
+		n, err := clientorder.RecoverPending(ctx, pgPool)
+		if err != nil {
+			slog.Error("clientorder recovery", "err", err)
+			os.Exit(1)
+		}
+		if n > 0 {
+			slog.Warn("clientOrderId reservations recovered from pending", "count", n)
+		}
+		reservations = clientorder.NewPostgresStore(pgPool)
+	}
 	for _, p := range currentMarkets {
 		eng, _ := reg.Get(p.symbol, p.market)
 		mdSvc.Register(p.symbol, p.market, eng)
@@ -584,7 +600,7 @@ func main() {
 		snap, trades, status, err := submitOrderPipeline(r.Context(), submitDeps{
 			reg: reg, ledger: ledger, backend: backend, checker: checker,
 			symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-			pgPool: pgPool, mdSvc: mdSvc, bus: bus, dedupe: dedupe,
+			pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 		}, o, q.Get("slippageBps"))
 		if err != nil {
 			http.Error(w, err.Error(), status)
@@ -604,7 +620,7 @@ func main() {
 	mux.HandleFunc("/attached-order", attachedOrderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-		pgPool: pgPool, mdSvc: mdSvc, bus: bus, dedupe: dedupe,
+		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 	}, attachedReg))
 
 	// Options/combo trading is DISABLED (product decision: crypto spot/futures

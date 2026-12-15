@@ -9,6 +9,7 @@ import (
 
 	"github.com/dex/matching-engine/internal/attached"
 	"github.com/dex/matching-engine/internal/backendclient"
+	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/risk"
@@ -121,6 +122,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			TimeInForce: models.GTC, Status: models.StatusPending, CreatedAt: time.Now(),
 			Leverage: leverage, MarginMode: q.Get("marginMode"), ReduceOnly: reduceOnly,
 			IsMarketMaker: models.IsMarketMakerAccount(q.Get("account")),
+			ClientOrderID: q.Get("clientOrderId"),
 		}
 
 		// SPOT TP/SL added 2026-09-16 (previously FUTURES-only — see git
@@ -170,9 +172,45 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			trades    []*models.Trade
 			status    = http.StatusOK
 			submitErr error
+			submitted bool
 		)
+		// The entry is reserved before Execute so a replayed request never
+		// re-runs Execute, which would register TP/SL legs a second time.
+		// Legs themselves are not covered by the entry's clientOrderId.
+		reserved := d.reservations != nil && entry.ClientOrderID != ""
+		if reserved {
+			ex := clientorder.Extras{
+				Attached:          true,
+				Slippage:          q.Get("slippageBps"),
+				TakeProfitPresent: tp.present, TakeProfitPrice: tp.price,
+				StopLossPresent: sl.present, StopLossPrice: sl.stopPrice,
+			}
+			claimed, prior, rst, rerr := reserveClientOrder(r.Context(), d, entry, ex)
+			if rerr != nil {
+				http.Error(w, rerr.Error(), rst)
+				return
+			}
+			if !claimed {
+				snap, _, rst, perr := replayReservation(entry, prior)
+				if perr != nil {
+					http.Error(w, perr.Error(), rst)
+					return
+				}
+				writeJSON(w, http.StatusOK, attachedReplayResponse(snap))
+				return
+			}
+		}
 		submit := func(o *models.Order) (*models.Order, error) {
-			snap, tr, st, err := submitOrderPipeline(r.Context(), d, o, q.Get("slippageBps"))
+			submitted = true
+			var snap *models.Order
+			var tr []*models.Trade
+			var st int
+			var err error
+			if reserved {
+				snap, tr, st, err = submitOrderPipelineUnchecked(r.Context(), d, o, q.Get("slippageBps"))
+			} else {
+				snap, tr, st, err = submitOrderPipeline(r.Context(), d, o, q.Get("slippageBps"))
+			}
 			trades, status, submitErr = tr, st, err
 			if err != nil {
 				return nil, err
@@ -243,6 +281,16 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 		}
 
 		result, activatedGroup, err := attached.Execute(attachedReg, attached.Command{Group: group, Entry: entry}, submit, submitLeg, reserveGroup, releaseGroup)
+		if reserved {
+			// Finalize on every path so the reservation never stays pending.
+			// If the entry was submitted, its outcome is recorded even when a
+			// leg later fails; a replay returns the entry without legs.
+			fsnap, fstatus, ferr := entryOutcome(submitted, entrySnap, status, submitErr, err)
+			if fst, ferr2 := finishClientOrder(r.Context(), d, entry, fsnap, fstatus, ferr); ferr2 != nil {
+				http.Error(w, ferr2.Error(), fst)
+				return
+			}
+		}
 		if err != nil {
 			if submitErr != nil {
 				http.Error(w, submitErr.Error(), status)
@@ -274,4 +322,31 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
+}
+
+// entryOutcome chooses what to record for the entry order. Once the entry has
+// been submitted its outcome is authoritative even if a leg later fails. If
+// Execute rejected the request before submitting the entry, the rejection is
+// recorded instead.
+func entryOutcome(submitted bool, snap *models.Order, status int, submitErr, execErr error) (*models.Order, int, error) {
+	if submitted {
+		return snap, status, submitErr
+	}
+	if execErr != nil {
+		return nil, http.StatusBadRequest, execErr
+	}
+	return snap, status, nil
+}
+
+// attachedReplayResponse reports a previously finished attached-order entry.
+// Protective legs are not returned on replay; they were created by the first
+// request and are visible through the normal order lookups.
+func attachedReplayResponse(snap *models.Order) AttachedOrderResponse {
+	resp := AttachedOrderResponse{}
+	if snap != nil {
+		resp.OrderID = snap.ID
+		resp.Status = string(snap.Status)
+		resp.Filled = snap.Filled.String()
+	}
+	return resp
 }

@@ -184,3 +184,34 @@ Still open, in order:
 Limitations as of this update: no caller sends a client order ID; the
 engine's journal and order store do not yet exist; crash safety is not
 claimed.
+
+## 12. Synchronous client-order reservation (implemented)
+
+Source of truth for order idempotency: the `client_order_reservations` table in
+PostgreSQL (`internal/clientorder/postgres.go`), keyed by
+`(account_id, client_order_id)`. Each row stores the request fingerprint, state
+(`pending` or `done`), the order ID, the HTTP status and the response JSON.
+
+Flow on `/order` and `/attached-order` when a client ID is supplied:
+
+1. Validate the ID (`^[A-Za-z0-9._:-]{1,64}$`) and compute the versioned
+   fingerprint (`v1:<sha256>`, `internal/clientorder/fingerprint.go`). Numerics
+   are fixed-point, so `1` and `1.000000` are equal. Every behavior-changing
+   field is included, plus attached and TP/SL details.
+2. `Reserve` runs `INSERT ... ON CONFLICT DO NOTHING` before matching. Only the
+   claimant matches. A loser reads the row:
+   - same fingerprint, `done`: replay the stored response;
+   - same fingerprint, `pending`: 409 (in progress or crashed);
+   - different fingerprint: 409 (conflict).
+3. If the DB write fails or its result is uncertain, the order is not matched
+   and the response is 503.
+4. `Finalize` marks the row `done` after matching. If it fails, the response is
+   500 and the row stays `pending`. The caller must not resubmit under a new ID.
+
+Restart recovery: `RecoverPending` marks a pending row `done` only if an
+`orders` row exists for the same account and client ID. A pending row with no
+order is left pending. It requires operator reconciliation, and retries get 409.
+
+Limits: trades are not replayed from the store, attached replays do not return
+leg IDs, and attached legs have no separate idempotency key. The migration to
+callers is not complete; requests without an ID are unprotected.

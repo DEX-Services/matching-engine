@@ -2,19 +2,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"regexp"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/dex/matching-engine/internal/backendclient"
+	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/config"
 	"github.com/dex/matching-engine/internal/events"
 	"github.com/dex/matching-engine/internal/fixedpoint"
-	"github.com/dex/matching-engine/internal/idempotency"
 	"github.com/dex/matching-engine/internal/marketdata"
 	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
@@ -47,9 +48,10 @@ type submitDeps struct {
 	// bus may be nil (e.g. in tests); rejectPipeline simply skips publishing.
 	bus *events.Bus
 
-	// dedupe makes submissions exactly-once per (account, clientOrderID).
-	// nil disables duplicate protection (tests and internal callers).
-	dedupe *idempotency.Registry
+	// reservations makes submissions exactly-once per (account, clientOrderId).
+	// It is consulted before matching. nil disables duplicate protection
+	// (tests and internal callers).
+	reservations clientorder.Store
 
 	// mmAcctLocks serializes marketMakerReplaceHandler per account. See
 	// mmAccountLocks' doc comment for why. submitDeps is passed BY VALUE
@@ -209,45 +211,114 @@ func prepareBudgetOrder(d submitDeps, o *models.Order) error {
 	return nil
 }
 
-// submitOutcome is the recorded result of one submission attempt, returned
-// verbatim to a retry with the same client order ID.
-type submitOutcome struct {
-	snap   *models.Order
-	trades []*models.Trade
-	status int
-	err    error
+// submitOrderPipeline enforces exactly-once submission for orders that carry a
+// client order ID. See submitOrderPipelineWith.
+func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
+	return submitOrderPipelineWith(ctx, d, o, slippageBps, clientorder.Extras{})
 }
 
-// submitOrderPipeline enforces exactly-once submission for orders that carry
-// a client order ID. The first attempt claims the key atomically and runs the
-// pipeline. A retry while that attempt is still running gets 409 Conflict and
-// is not executed. A retry after it finished gets the stored outcome, so an
-// order that may already have matched is never submitted a second time.
-func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
-	if d.dedupe == nil || o.ClientOrderID == "" {
+// submitOrderPipelineWith reserves (account, clientOrderId) durably before the
+// order can reach matching. The reservation is the single gate:
+//   - If the reservation write fails or its result is uncertain, the order is
+//     not matched and 503 is returned.
+//   - The first attempt claims the reservation and runs the pipeline, then
+//     records the outcome.
+//   - A retry with a different fingerprint gets 409 and is not executed.
+//   - A retry while the reservation is still pending (in flight, or left
+//     pending by a crash) gets 409 and is not executed.
+//   - A retry after completion gets the recorded status and error. The order
+//     snapshot is returned too; trades are not replayed.
+//
+// Requests without a client order ID bypass this gate and are not protected.
+func submitOrderPipelineWith(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, ex clientorder.Extras) (*models.Order, []*models.Trade, int, error) {
+	if d.reservations == nil || o.ClientOrderID == "" {
 		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
 	}
+	ex.Slippage = slippageBps
+	claimed, prior, st, err := reserveClientOrder(ctx, d, o, ex)
+	if err != nil {
+		return nil, nil, st, err
+	}
+	if !claimed {
+		return replayReservation(o, prior)
+	}
+	snap, trades, status, perr := submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
+	if st, ferr := finishClientOrder(ctx, d, o, snap, status, perr); ferr != nil {
+		return snap, trades, st, ferr
+	}
+	return snap, trades, status, perr
+}
+
+// reserveClientOrder durably reserves (account, clientOrderId) with the
+// request fingerprint before any matching. When the reservation is not
+// claimed it returns the existing record, which the caller replays or refuses.
+// A failed write returns 503 so the order is never matched in that case.
+func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex clientorder.Extras) (bool, clientorder.Record, int, error) {
 	if err := validateClientOrderID(o.ClientOrderID); err != nil {
-		return nil, nil, http.StatusBadRequest, err
+		return false, clientorder.Record{}, http.StatusBadRequest, err
 	}
-	key := idempotency.Key(o.AccountID, o.ClientOrderID)
-	state, prior := d.dedupe.Begin(key, orderFingerprint(o, slippageBps))
-	switch state {
-	case idempotency.Conflict:
-		return nil, nil, http.StatusConflict, fmt.Errorf("clientOrderId %q was already used for a different order", o.ClientOrderID)
-	case idempotency.Pending:
-		return nil, nil, http.StatusConflict, fmt.Errorf("order with clientOrderId %q is already being submitted", o.ClientOrderID)
-	case idempotency.Done:
-		out := prior.(submitOutcome)
-		return out.snap, out.trades, out.status, out.err
+	fp, err := clientorder.Fingerprint(o, ex)
+	if err != nil {
+		return false, clientorder.Record{}, http.StatusBadRequest, err
 	}
-	// Started: this attempt owns the key. The outcome is recorded even when
-	// the pipeline returns an error after the engine was reached, so a retry
-	// reports what happened rather than re-executing. A panic leaves the key
-	// Pending, which refuses retries instead of executing them again.
-	snap, trades, status, err := submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
-	d.dedupe.Finish(key, submitOutcome{snap: snap, trades: trades, status: status, err: err})
-	return snap, trades, status, err
+	claimed, prior, err := d.reservations.Reserve(ctx, o.AccountID, o.ClientOrderID, fp)
+	if err != nil {
+		// Reservation state is unknown, so the order is not matched.
+		slog.Error("clientOrderId reservation failed; order not submitted", "account", o.AccountID, "clientOrderId", o.ClientOrderID, "err", err)
+		return false, clientorder.Record{}, http.StatusServiceUnavailable, fmt.Errorf("could not reserve clientOrderId; order not submitted, retry with the same clientOrderId")
+	}
+	if claimed {
+		return true, clientorder.Record{}, http.StatusOK, nil
+	}
+	if prior.Fingerprint != fp {
+		return false, prior, http.StatusConflict, fmt.Errorf("clientOrderId %q was already used for a different order", o.ClientOrderID)
+	}
+	if prior.State == clientorder.StatePending {
+		return false, prior, http.StatusConflict, fmt.Errorf("order with clientOrderId %q is already being submitted or its outcome is unknown; not resubmitted", o.ClientOrderID)
+	}
+	return false, prior, http.StatusOK, nil
+}
+
+// finishClientOrder records the outcome of a claimed reservation. If it cannot
+// be written, the order has already been processed, so the reservation stays
+// pending and is not released. Callers must not resubmit under the same ID.
+func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap *models.Order, status int, perr error) (int, error) {
+	out := clientorder.Outcome{HTTPStatus: status}
+	if perr != nil {
+		out.ErrorText = perr.Error()
+	}
+	if snap != nil {
+		b, merr := json.Marshal(snap)
+		if merr != nil {
+			slog.Error("marshal order outcome", "err", merr)
+		}
+		out.OrderID = snap.ID
+		out.OrderJSON = b
+	}
+	if ferr := d.reservations.Finalize(ctx, o.AccountID, o.ClientOrderID, out); ferr != nil {
+		slog.Error("clientOrderId outcome not recorded", "account", o.AccountID, "clientOrderId", o.ClientOrderID, "err", ferr)
+		return http.StatusInternalServerError, fmt.Errorf("order processed but its clientOrderId outcome was not recorded; do not resubmit under a new ID")
+	}
+	return status, perr
+}
+
+// replayReservation returns the recorded outcome of a finished reservation.
+// The caller has already checked the fingerprint and that it is not pending.
+func replayReservation(o *models.Order, prior clientorder.Record) (*models.Order, []*models.Trade, int, error) {
+	var snap *models.Order
+	if len(prior.OrderJSON) > 0 {
+		snap = &models.Order{}
+		if err := json.Unmarshal(prior.OrderJSON, snap); err != nil {
+			return nil, nil, http.StatusInternalServerError, fmt.Errorf("stored outcome for clientOrderId %q is unreadable: %w", o.ClientOrderID, err)
+		}
+	} else if prior.OrderID != "" {
+		snap = &models.Order{ID: prior.OrderID, AccountID: o.AccountID, ClientOrderID: o.ClientOrderID}
+	}
+	var err error
+	if prior.ErrorText != "" {
+		err = errors.New(prior.ErrorText)
+	}
+	return snap, nil, prior.HTTPStatus, err
 }
 
 // clientOrderIDPattern limits client order IDs to 1-64 characters of letters,
@@ -260,24 +331,6 @@ func validateClientOrderID(id string) error {
 		return nil
 	}
 	return fmt.Errorf("invalid clientOrderId: must be 1-64 characters of [A-Za-z0-9._:-]")
-}
-
-// orderFingerprint captures every request field that changes how the order
-// executes or settles. A retry with the same clientOrderId must match it
-// exactly, or it is a conflict. Every field that changes behavior must be
-// listed here; omitting one would let a reused ID silently replay a
-// different order.
-func orderFingerprint(o *models.Order, slippageBps string) string {
-	legs := make([]string, 0, len(o.ComboLegs))
-	for _, l := range o.ComboLegs {
-		legs = append(legs, fmt.Sprintf("%s:%d", l.Symbol, l.Ratio))
-	}
-	return fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v",
-		o.Symbol, o.Market, o.Side, o.Type, o.TimeInForce,
-		int64(o.Price), int64(o.Quantity), int64(o.Budget), int64(o.StopPrice),
-		o.ReduceOnly, int64(o.Leverage), o.MarginMode, o.QuoteCurrency,
-		o.OptionType, o.StrikePrice.String(), o.Expiry.UnixNano(),
-		strings.Join(legs, ","), slippageBps, o.ClientOrderID)
 }
 
 func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
