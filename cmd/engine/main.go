@@ -180,7 +180,21 @@ func main() {
 			connectedPostgres = false
 		} else {
 			pgPool = pool
-			persistence.Migrate(ctx, pool)
+			// Schema changes are never made silently on startup. DDL runs
+			// only when an operator sets ENGINE_APPLY_SCHEMA=1 for a
+			// controlled deploy; otherwise the schema is verified read-only
+			// and startup stops if anything required is missing.
+			if os.Getenv("ENGINE_APPLY_SCHEMA") == "1" {
+				if err := persistence.Migrate(ctx, pool); err != nil {
+					slog.Error("ENGINE_APPLY_SCHEMA migration failed; refusing to start", "err", err)
+					os.Exit(1)
+				}
+				slog.Warn("ENGINE_APPLY_SCHEMA=1: schema migration applied")
+			}
+			if err := persistence.VerifySchema(ctx, pool); err != nil {
+				slog.Error("persistence schema verification failed; refusing to start", "err", err)
+				os.Exit(1)
+			}
 		}
 	}
 	reg := matching.NewRegistry(bus, settlementFactory, checker.Release, newEngineSeqLookup(ctx, pgPool))
