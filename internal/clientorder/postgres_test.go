@@ -32,11 +32,57 @@ func pgTestPool(t *testing.T) (*pgxpool.Pool, string) {
 		id TEXT PRIMARY KEY, account_id TEXT NOT NULL, client_order_id TEXT NOT NULL DEFAULT '')`); err != nil {
 		t.Fatalf("stub orders table: %v", err)
 	}
-	if err := EnsureSchema(ctx, pool); err != nil {
-		t.Fatalf("EnsureSchema: %v", err)
+	// Disposable cluster only: apply the reviewed schema (same text as the
+	// migration draft), then verify it read-only as the engine does.
+	if _, err := pool.Exec(ctx, Schema); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	if err := VerifySchema(ctx, pool); err != nil {
+		t.Fatalf("VerifySchema: %v", err)
 	}
 	// Unique account per test so runs never share reservations.
 	return pool, fmt.Sprintf("pgtest-%d", time.Now().UnixNano())
+}
+
+// VerifySchema must fail, and must not create anything, when the table is
+// absent. An empty search_path schema isolates this from the shared table.
+func TestPostgres_VerifySchemaFailsWhenTableMissing(t *testing.T) {
+	if os.Getenv("CLIENTORDER_PG_TEST") != "1" {
+		t.Skip("set CLIENTORDER_PG_TEST=1 with PG* env vars for a disposable cluster")
+	}
+	ctx := context.Background()
+	cfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	schema := fmt.Sprintf("noreservations_%d", time.Now().UnixNano())
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if _, err := pool.Exec(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatalf("create empty schema: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx2 := context.Background()
+		p2, err := pgxpool.New(ctx2, "")
+		if err == nil {
+			_, _ = p2.Exec(ctx2, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+			p2.Close()
+		}
+	})
+	if err := VerifySchema(ctx, pool); err == nil {
+		t.Fatalf("VerifySchema succeeded with no reservation table")
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname = $1`, schema).Scan(&n); err != nil {
+		t.Fatalf("count tables: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("VerifySchema created %d table(s); it must be read-only", n)
+	}
 }
 
 func TestPostgres_ConcurrentDuplicatesClaimOnce(t *testing.T) {

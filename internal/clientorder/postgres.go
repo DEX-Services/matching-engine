@@ -33,10 +33,26 @@ CREATE INDEX IF NOT EXISTS client_order_reservations_pending
     ON client_order_reservations (created_at) WHERE state = 'pending';
 `
 
-// EnsureSchema creates the reservation table if it does not exist.
-func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	_, err := pool.Exec(ctx, Schema)
-	return err
+// VerifySchema is read-only. It checks that the reservation table and its
+// primary key exist, and fails if they do not. It never creates or alters
+// anything. The table is created by the reviewed migration
+// (Dex-Backend/docs/migrations/draft-client-order-reservations.sql), so a
+// missing table makes protected orders fail closed instead of being created
+// silently at startup.
+func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
+	var pkCols string
+	err := pool.QueryRow(ctx, `
+		SELECT string_agg(a.attname, ',' ORDER BY array_position(i.indkey::int2[], a.attnum))
+		  FROM pg_index i
+		  JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+		 WHERE i.indrelid = 'client_order_reservations'::regclass AND i.indisprimary`).Scan(&pkCols)
+	if err != nil {
+		return fmt.Errorf("client_order_reservations not found; apply the reviewed migration: %w", err)
+	}
+	if pkCols != "account_id,client_order_id" {
+		return fmt.Errorf("client_order_reservations primary key is (%s), want (account_id,client_order_id)", pkCols)
+	}
+	return nil
 }
 
 // PostgresStore is the durable Store. Reserve is one INSERT ... ON CONFLICT
@@ -46,7 +62,7 @@ type PostgresStore struct {
 	pool *pgxpool.Pool
 }
 
-// NewPostgresStore wraps a pool. The schema must already exist (EnsureSchema).
+// NewPostgresStore wraps a pool. The schema must already exist (see VerifySchema).
 func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 	return &PostgresStore{pool: pool}
 }

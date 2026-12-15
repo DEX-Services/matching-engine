@@ -228,7 +228,7 @@ func main() {
 	// unaffected and remain unprotected.
 	var reservations clientorder.Store = clientorder.Unavailable{Reason: errors.New("postgres not connected")}
 	if pgPool != nil {
-		if err := clientorder.EnsureSchema(ctx, pgPool); err != nil {
+		if err := clientorder.VerifySchema(ctx, pgPool); err != nil {
 			slog.Error("clientorder schema unavailable; clientOrderId orders will be rejected", "err", err)
 			reservations = clientorder.Unavailable{Reason: err}
 		} else {
