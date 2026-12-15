@@ -162,6 +162,32 @@ func TestSubmitDedupe_SameIDDifferentDetailsConflicts(t *testing.T) {
 	}
 }
 
+// Fields that change execution or settlement must change the fingerprint.
+// Before this fix, TimeInForce, MarginMode and ComboLegs were ignored, so a
+// reused ID with a different IOC/GTC or combo definition replayed silently.
+func TestOrderFingerprint_CoversBehaviorFields(t *testing.T) {
+	base := dupOrder("cli-fp")
+	base.TimeInForce = models.GTC
+	baseFP := orderFingerprint(base, "")
+
+	cases := map[string]func(o *models.Order){
+		"timeInForce": func(o *models.Order) { o.TimeInForce = models.GFD },
+		"marginMode":  func(o *models.Order) { o.MarginMode = "CROSS" },
+		"comboLegs": func(o *models.Order) {
+			o.ComboLegs = []models.ComboLeg{{Symbol: "A", Ratio: 1}, {Symbol: "B", Ratio: -1}}
+		},
+		"quoteCurrency": func(o *models.Order) { o.QuoteCurrency = "USDT" },
+	}
+	for name, mutate := range cases {
+		o := dupOrder("cli-fp")
+		o.TimeInForce = models.GTC
+		mutate(o)
+		if orderFingerprint(o, "") == baseFP {
+			t.Errorf("fingerprint unchanged when %s differs", name)
+		}
+	}
+}
+
 // A malformed clientOrderId is rejected before any state is claimed.
 func TestSubmitDedupe_InvalidIDRejectedBeforeClaim(t *testing.T) {
 	bus := events.NewBus()

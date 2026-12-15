@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -261,13 +262,22 @@ func validateClientOrderID(id string) error {
 	return fmt.Errorf("invalid clientOrderId: must be 1-64 characters of [A-Za-z0-9._:-]")
 }
 
-// orderFingerprint captures the order details that define a request. A retry
-// with the same clientOrderId must match it exactly, or it is a conflict.
+// orderFingerprint captures every request field that changes how the order
+// executes or settles. A retry with the same clientOrderId must match it
+// exactly, or it is a conflict. Every field that changes behavior must be
+// listed here; omitting one would let a reused ID silently replay a
+// different order.
 func orderFingerprint(o *models.Order, slippageBps string) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%d|%t|%d|%s",
-		o.Symbol, o.Market, o.Side, o.Type,
+	legs := make([]string, 0, len(o.ComboLegs))
+	for _, l := range o.ComboLegs {
+		legs = append(legs, fmt.Sprintf("%s:%d", l.Symbol, l.Ratio))
+	}
+	return fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v",
+		o.Symbol, o.Market, o.Side, o.Type, o.TimeInForce,
 		int64(o.Price), int64(o.Quantity), int64(o.Budget), int64(o.StopPrice),
-		o.ReduceOnly, int64(o.Leverage), slippageBps)
+		o.ReduceOnly, int64(o.Leverage), o.MarginMode, o.QuoteCurrency,
+		o.OptionType, o.StrikePrice.String(), o.Expiry.UnixNano(),
+		strings.Join(legs, ","), slippageBps, o.ClientOrderID)
 }
 
 func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
