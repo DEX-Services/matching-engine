@@ -198,3 +198,44 @@ func TestAsync_RunsFnWithoutBlockingCaller(t *testing.T) {
 		t.Fatal("Async did not execute fn within timeout")
 	}
 }
+
+func TestSettleFillIdempotent_SendsKeyAndRejectsEmptyKey(t *testing.T) {
+	var gotPath, gotKey, gotSecret string
+	var gotBody fillSettleReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotKey = r.Header.Get("Idempotency-Key")
+		gotSecret = r.Header.Get("X-Engine-Secret")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := &Client{baseURL: srv.URL, secret: "s3cr3t", http: srv.Client()}
+	legs := []FillLeg{{UserID: "u1", Market: "FUTURES", Asset: "BI2XUSD", Op: "settle_locked", Amount: "100"}}
+	if err := c.SettleFillIdempotent(context.Background(), legs, nil, "fill:order-1:1"); err != nil {
+		t.Fatalf("SettleFillIdempotent: %v", err)
+	}
+	if gotPath != "/internal/settlement/fill" || gotKey != "fill:order-1:1" || gotSecret != "s3cr3t" {
+		t.Fatalf("path=%s key=%s secret=%s", gotPath, gotKey, gotSecret)
+	}
+	if len(gotBody.Legs) != 1 || gotBody.Legs[0].Op != "settle_locked" {
+		t.Fatalf("body legs = %+v", gotBody.Legs)
+	}
+	if err := c.SettleFillIdempotent(context.Background(), legs, nil, ""); err == nil {
+		t.Fatal("expected error for empty idempotency key")
+	}
+}
+
+func TestSettleFillIdempotent_PropagatesBackendRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "payload mismatch", http.StatusConflict)
+	}))
+	defer srv.Close()
+
+	c := &Client{baseURL: srv.URL, secret: "s3cr3t", http: srv.Client()}
+	err := c.SettleFillIdempotent(context.Background(), []FillLeg{{UserID: "u1"}}, nil, "fill:x")
+	if err == nil {
+		t.Fatal("expected conflict to surface as error")
+	}
+}

@@ -259,6 +259,62 @@ func (c *Client) CreditMarketIdempotent(ctx context.Context, userID, market, ass
 	return c.call(ctx, "/internal/balance/credit", userID, market, asset, amount, idempotencyKey)
 }
 
+// FillLeg and FillFee mirror Dex-Backend's repo.FillLeg and repo.FillFee.
+type FillLeg struct {
+	UserID string `json:"userId"`
+	Market string `json:"market"`
+	Asset  string `json:"asset"`
+	Op     string `json:"op"`
+	Amount string `json:"amount"`
+}
+
+type FillFee struct {
+	PayerUserID string `json:"payerUserId"`
+	Asset       string `json:"asset"`
+	Amount      string `json:"amount"`
+	Category    string `json:"category"`
+	TradeRef    string `json:"tradeRef"`
+}
+
+type fillSettleReq struct {
+	Legs []FillLeg `json:"legs"`
+	Fees []FillFee `json:"fees"`
+}
+
+// SettleFillIdempotent calls POST /internal/settlement/fill, applying every
+// leg and fee of one fill atomically in Dex-Backend. idempotencyKey is
+// required: it must be stable per fill so retries and restarts replay the
+// same effect instead of applying it twice.
+func (c *Client) SettleFillIdempotent(ctx context.Context, legs []FillLeg, fees []FillFee, idempotencyKey string) error {
+	if !c.Enabled() {
+		return nil
+	}
+	if idempotencyKey == "" {
+		return fmt.Errorf("backendclient /internal/settlement/fill: idempotency key required")
+	}
+	body, err := json.Marshal(fillSettleReq{Legs: legs, Fees: fees})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/internal/settlement/fill", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Engine-Secret", c.secret)
+	req.Header.Set("Idempotency-Key", idempotencyKey)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("backendclient /internal/settlement/fill: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("backendclient /internal/settlement/fill: status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+	return nil
+}
+
 type feeSettleReq struct {
 	UserID   string `json:"userId"`
 	Asset    string `json:"asset"`
