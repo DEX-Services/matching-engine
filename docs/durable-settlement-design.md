@@ -208,10 +208,19 @@ Flow on `/order` and `/attached-order` when a client ID is supplied:
 4. `Finalize` marks the row `done` after matching. If it fails, the response is
    500 and the row stays `pending`. The caller must not resubmit under a new ID.
 
-Restart recovery: `RecoverPending` marks a pending row `done` only if an
-`orders` row exists for the same account and client ID. A pending row with no
-order is left pending. It requires operator reconciliation, and retries get 409.
+Restart recovery: `PendingReport` is read-only. It lists pending rows and whether
+an `orders` row exists, but it never marks a row `done`. An `orders` row alone
+is not an authoritative outcome; it can be partial or rejected, and it does not
+hold the response. Pending rows stay pending until an operator reconciles them,
+and retries get 409.
+
+Fail-closed startup: if PostgreSQL is missing or `EnsureSchema` fails, the
+engine uses the `Unavailable` store. Requests with a client ID get 503 and are
+never matched. Requests without an ID are unprotected and keep working.
 
 Limits: trades are not replayed from the store, attached replays do not return
 leg IDs, and attached legs have no separate idempotency key. The migration to
-callers is not complete; requests without an ID are unprotected.
+callers is not complete; requests without an ID are unprotected. The reservation
+table is created by `EnsureSchema` at startup; a controlled migration is drafted
+in `Dex-Backend/docs/migrations/draft-client-order-reservations.sql` and is not
+applied to `dexdb`.
