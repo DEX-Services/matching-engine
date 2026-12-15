@@ -278,7 +278,7 @@ func submitOrderReplayableWith(ctx context.Context, d submitDeps, o *models.Orde
 	}
 	claimed, prior, st, err := reserveClientOrder(ctx, d, o, clientorder.Extras{Slippage: slippageBps})
 	if err != nil {
-		return st, []byte(err.Error() + "\n")
+		return st, errorBody(err)
 	}
 	if !claimed {
 		return replayStored(o, prior)
@@ -286,7 +286,7 @@ func submitOrderReplayableWith(ctx context.Context, d submitDeps, o *models.Orde
 	snap, trades, status, perr := run()
 	rst, body := render(snap, trades, status, perr)
 	if fst, ferr := finishClientOrder(ctx, d, o, snap, rst, perr, body); ferr != nil {
-		return fst, []byte(ferr.Error() + "\n")
+		return fst, errorBody(ferr)
 	}
 	return rst, body
 }
@@ -296,15 +296,55 @@ func submitOrderReplayableWith(ctx context.Context, d submitDeps, o *models.Orde
 // cannot be reproduced, so the retry is refused and the order is not resubmitted.
 func replayStored(o *models.Order, prior clientorder.Record) (int, []byte) {
 	if len(prior.ResponseBody) == 0 {
-		return http.StatusConflict, []byte(fmt.Sprintf("clientOrderId %q was already used and its original response was not stored; not resubmitted\n", o.ClientOrderID))
+		return http.StatusConflict, clientOrderErrorBody(CodeClientOrderPending,
+			fmt.Sprintf("clientOrderId %q was already used and its original response was not stored; not resubmitted", o.ClientOrderID))
 	}
 	return prior.HTTPStatus, prior.ResponseBody
 }
 
-// writeStored sends a stored or freshly rendered response. Error bodies are
-// plain text like http.Error; success bodies are JSON.
+// clientOrderError is a protected-submission error carrying a stable code.
+type clientOrderError struct {
+	code string
+	err  error
+}
+
+func (e clientOrderError) Error() string { return e.err.Error() }
+
+// errorBody renders an error for a protected submission as JSON with its code.
+// Errors without a code keep the plain-text body.
+func errorBody(err error) []byte {
+	var coe clientOrderError
+	if errors.As(err, &coe) {
+		return clientOrderErrorBody(coe.code, coe.err.Error())
+	}
+	return []byte(err.Error() + "\n")
+}
+
+// Stable error codes for protected (clientOrderId) submissions. The backend
+// and frontend branch on these, so they must not change.
+const (
+	// CodeClientOrderPending: the outcome is unknown or still in progress.
+	// The caller must keep the intent and not resubmit under a new ID.
+	CodeClientOrderPending = "client_order_pending"
+	// CodeClientOrderConflict: the ID was used for a different payload.
+	CodeClientOrderConflict = "client_order_conflict"
+	// CodeOrderRejected: the order was processed and definitively refused.
+	CodeOrderRejected = "order_rejected"
+)
+
+// clientOrderErrorBody is the JSON error body for protected submissions.
+func clientOrderErrorBody(code, msg string) []byte {
+	b, _ := json.Marshal(map[string]string{"error": msg, "code": code})
+	return append(b, '\n')
+}
+
+// writeStored sends a stored or freshly rendered response. Error bodies that
+// are JSON keep their JSON content type; other error bodies are plain text
+// like http.Error; success bodies are JSON.
 func writeStored(w http.ResponseWriter, status int, body []byte) {
-	if status >= 400 {
+	if status >= 400 && json.Valid(body) && len(body) > 0 && body[0] == '{' {
+		w.Header().Set("Content-Type", "application/json")
+	} else if status >= 400 {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 	} else {
@@ -335,16 +375,16 @@ func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex c
 	if err != nil {
 		// Reservation state is unknown, so the order is not matched.
 		slog.Error("clientOrderId reservation failed; order not submitted", "account", o.AccountID, "clientOrderId", o.ClientOrderID, "err", err)
-		return false, clientorder.Record{}, http.StatusServiceUnavailable, fmt.Errorf("could not reserve clientOrderId; order not submitted, retry with the same clientOrderId")
+		return false, clientorder.Record{}, http.StatusServiceUnavailable, clientOrderError{CodeClientOrderPending, fmt.Errorf("could not reserve clientOrderId; order not submitted, retry with the same clientOrderId")}
 	}
 	if claimed {
 		return true, clientorder.Record{}, http.StatusOK, nil
 	}
 	if prior.Fingerprint != fp {
-		return false, prior, http.StatusConflict, fmt.Errorf("clientOrderId %q was already used for a different order", o.ClientOrderID)
+		return false, prior, http.StatusConflict, clientOrderError{CodeClientOrderConflict, fmt.Errorf("clientOrderId %q was already used for a different order", o.ClientOrderID)}
 	}
 	if prior.State == clientorder.StatePending {
-		return false, prior, http.StatusConflict, fmt.Errorf("order with clientOrderId %q is already being submitted or its outcome is unknown; not resubmitted", o.ClientOrderID)
+		return false, prior, http.StatusConflict, clientOrderError{CodeClientOrderPending, fmt.Errorf("order with clientOrderId %q is already being submitted or its outcome is unknown; not resubmitted", o.ClientOrderID)}
 	}
 	return false, prior, http.StatusOK, nil
 }
@@ -377,7 +417,7 @@ func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap 
 func orderRenderer(o *models.Order) orderRender {
 	return func(snap *models.Order, trades []*models.Trade, status int, err error) (int, []byte) {
 		if err != nil {
-			return status, []byte(err.Error() + "\n")
+			return status, errorBody(err)
 		}
 		filled := o.Filled
 		respStatus := o.Status

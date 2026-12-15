@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -114,9 +115,15 @@ func TestOutcomeReplay_ConflictingPayloadRejected(t *testing.T) {
 	submitOrderReplayableWith(ctx, d, o, "", renderFor(o), stubRun(t, &calls, http.StatusOK, nil, nil))
 
 	other := replayOrder("cid-conflict", 2)
-	st, _ := submitOrderReplayableWith(ctx, d, other, "", renderFor(other), stubRun(t, &calls, http.StatusOK, nil, nil))
+	st, body := submitOrderReplayableWith(ctx, d, other, "", renderFor(other), stubRun(t, &calls, http.StatusOK, nil, nil))
 	if st != http.StatusConflict {
 		t.Fatalf("conflicting payload status = %d, want 409", st)
+	}
+	var got struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil || got.Code != CodeClientOrderConflict {
+		t.Fatalf("conflict body = %q, want JSON code %q", body, CodeClientOrderConflict)
 	}
 	if calls != 1 {
 		t.Fatalf("matching ran %d times, want 1", calls)
@@ -128,6 +135,9 @@ func TestOutcomeReplay_LegacyDoneRowWithoutBodyFailsClosed(t *testing.T) {
 	st, body := replayStored(replayOrder("cid-legacy", 1), clientorder.Record{State: clientorder.StateDone})
 	if st != http.StatusConflict {
 		t.Fatalf("legacy row status = %d, want 409", st)
+	}
+	if !bytes.Contains(body, []byte(CodeClientOrderPending)) {
+		t.Fatalf("legacy body = %q, want code %q", body, CodeClientOrderPending)
 	}
 	if !bytes.Contains(body, []byte("not resubmitted")) {
 		t.Fatalf("legacy body = %q, want a not-resubmitted message", body)

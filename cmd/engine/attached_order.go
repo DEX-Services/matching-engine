@@ -189,7 +189,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			}
 			claimed, prior, rst, rerr := reserveClientOrder(r.Context(), d, entry, ex)
 			if rerr != nil {
-				http.Error(w, rerr.Error(), rst)
+				writeStored(w, rst, errorBody(rerr))
 				return
 			}
 			if !claimed {
