@@ -33,12 +33,14 @@ type TradesResponse struct {
 	Trades []TradeDTO `json:"trades"`
 }
 
-// OrderResponse is the payload for POST /order and POST /cancel.
+// OrderResponse is the payload for POST /order and POST /cancel. TradeIDs lists
+// the trades produced by this request, so a client can reconcile its fills.
 type OrderResponse struct {
-	OrderID string `json:"orderId"`
-	Status  string `json:"status"`
-	Filled  string `json:"filled"`
-	Trades  int    `json:"trades"`
+	OrderID  string   `json:"orderId"`
+	Status   string   `json:"status"`
+	Filled   string   `json:"filled"`
+	Trades   int      `json:"trades"`
+	TradeIDs []string `json:"tradeIds,omitempty"`
 }
 
 // OrderStatusResponse is the payload for GET /order/status. Found reports

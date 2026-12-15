@@ -614,24 +614,12 @@ func main() {
 			Budget:        budget,
 		}
 
-		snap, trades, status, err := submitOrderPipeline(r.Context(), submitDeps{
+		status, body := submitOrderReplayable(r.Context(), submitDeps{
 			reg: reg, ledger: ledger, backend: backend, checker: checker,
 			symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
 			pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
-		}, o, q.Get("slippageBps"))
-		if err != nil {
-			http.Error(w, err.Error(), status)
-			return
-		}
-		filled := o.Filled
-		respStatus := o.Status
-		if snap != nil {
-			filled = snap.Filled
-			respStatus = snap.Status
-		}
-		writeJSON(w, http.StatusOK, OrderResponse{
-			OrderID: o.ID, Status: string(respStatus), Filled: filled.String(), Trades: len(trades),
-		})
+		}, o, q.Get("slippageBps"), orderRenderer(o))
+		writeStored(w, status, body)
 	}))
 
 	mux.HandleFunc("/attached-order", attachedOrderHandler(submitDeps{

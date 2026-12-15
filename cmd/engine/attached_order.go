@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -44,13 +45,14 @@ func (s *spotPositionSizer) CurrentSize(accountID, symbol string) fixedpoint.Fix
 
 // AttachedOrderResponse is the payload for POST /attached-order.
 type AttachedOrderResponse struct {
-	OrderID      string `json:"orderId"`
-	Status       string `json:"status"`
-	Filled       string `json:"filled"`
-	Trades       int    `json:"trades"`
-	GroupID      string `json:"groupId,omitempty"`
-	TakeProfitID string `json:"takeProfitId,omitempty"`
-	StopLossID   string `json:"stopLossId,omitempty"`
+	OrderID      string   `json:"orderId"`
+	Status       string   `json:"status"`
+	Filled       string   `json:"filled"`
+	Trades       int      `json:"trades"`
+	GroupID      string   `json:"groupId,omitempty"`
+	TakeProfitID string   `json:"takeProfitId,omitempty"`
+	StopLossID   string   `json:"stopLossId,omitempty"`
+	TradeIDs     []string `json:"tradeIds,omitempty"`
 }
 
 // legSpec is the query-string shape for one protective leg, prefixed "tp" or
@@ -191,12 +193,8 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 				return
 			}
 			if !claimed {
-				snap, _, rst, perr := replayReservation(entry, prior)
-				if perr != nil {
-					http.Error(w, perr.Error(), rst)
-					return
-				}
-				writeJSON(w, http.StatusOK, attachedReplayResponse(snap))
+				st, body := replayStored(entry, prior)
+				writeStored(w, st, body)
 				return
 			}
 		}
@@ -281,72 +279,68 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 		}
 
 		result, activatedGroup, err := attached.Execute(attachedReg, attached.Command{Group: group, Entry: entry}, submit, submitLeg, reserveGroup, releaseGroup)
+		_ = result // entry itself is the authoritative record; entrySnap below carries its post-submit state
+
+		respStatus, respBody := attachedRender(entry, entrySnap, trades, activatedGroup, status, submitErr, err)
 		if reserved {
 			// Finalize on every path so the reservation never stays pending.
-			// If the entry was submitted, its outcome is recorded even when a
-			// leg later fails; a replay returns the entry without legs.
-			fsnap, fstatus, ferr := entryOutcome(submitted, entrySnap, status, submitErr, err)
-			if fst, ferr2 := finishClientOrder(r.Context(), d, entry, fsnap, fstatus, ferr); ferr2 != nil {
+			// The rendered response is stored, so a replay returns exactly what
+			// this request returned, including the failure of a leg after the
+			// entry was submitted. Legs are never re-run.
+			fsnap, ferr := entryOutcome(submitted, entrySnap, submitErr, err)
+			if fst, ferr2 := finishClientOrder(r.Context(), d, entry, fsnap, respStatus, ferr, respBody); ferr2 != nil {
 				http.Error(w, ferr2.Error(), fst)
 				return
 			}
 		}
-		if err != nil {
-			if submitErr != nil {
-				http.Error(w, submitErr.Error(), status)
-				return
-			}
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = result // entry itself is the authoritative record; entrySnap below carries its post-submit state
-
-		resp := AttachedOrderResponse{OrderID: entry.ID}
-		filled := entry.Filled
-		respStatus := entry.Status
-		if entrySnap != nil {
-			filled = entrySnap.Filled
-			respStatus = entrySnap.Status
-		}
-		resp.Status = string(respStatus)
-		resp.Filled = filled.String()
-		resp.Trades = len(trades)
-		if activatedGroup != nil {
-			resp.GroupID = activatedGroup.ID
-			if activatedGroup.TakeProfit != nil {
-				resp.TakeProfitID = activatedGroup.TakeProfit.ID
-			}
-			if activatedGroup.StopLoss != nil {
-				resp.StopLossID = activatedGroup.StopLoss.ID
-			}
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeStored(w, respStatus, respBody)
 	})
 }
 
-// entryOutcome chooses what to record for the entry order. Once the entry has
-// been submitted its outcome is authoritative even if a leg later fails. If
-// Execute rejected the request before submitting the entry, the rejection is
-// recorded instead.
-func entryOutcome(submitted bool, snap *models.Order, status int, submitErr, execErr error) (*models.Order, int, error) {
-	if submitted {
-		return snap, status, submitErr
-	}
+// attachedRender renders the attached-order response. A failure returns its
+// error text: the entry's own error if it was submitted and rejected, or a leg
+// or validation error otherwise. A success returns AttachedOrderResponse.
+func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*models.Trade, activatedGroup *attached.Group, status int, submitErr, execErr error) (int, []byte) {
 	if execErr != nil {
-		return nil, http.StatusBadRequest, execErr
+		if submitErr != nil {
+			return status, []byte(submitErr.Error() + "\n")
+		}
+		return http.StatusBadRequest, []byte(execErr.Error() + "\n")
 	}
-	return snap, status, nil
+	resp := AttachedOrderResponse{OrderID: entry.ID}
+	filled := entry.Filled
+	respStatus := entry.Status
+	if entrySnap != nil {
+		filled = entrySnap.Filled
+		respStatus = entrySnap.Status
+	}
+	resp.Status = string(respStatus)
+	resp.Filled = filled.String()
+	resp.Trades = len(trades)
+	resp.TradeIDs = tradeIDs(trades)
+	if activatedGroup != nil {
+		resp.GroupID = activatedGroup.ID
+		if activatedGroup.TakeProfit != nil {
+			resp.TakeProfitID = activatedGroup.TakeProfit.ID
+		}
+		if activatedGroup.StopLoss != nil {
+			resp.StopLossID = activatedGroup.StopLoss.ID
+		}
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return http.StatusInternalServerError, []byte("marshal attached order response\n")
+	}
+	return http.StatusOK, append(b, '\n')
 }
 
-// attachedReplayResponse reports a previously finished attached-order entry.
-// Protective legs are not returned on replay; they were created by the first
-// request and are visible through the normal order lookups.
-func attachedReplayResponse(snap *models.Order) AttachedOrderResponse {
-	resp := AttachedOrderResponse{}
-	if snap != nil {
-		resp.OrderID = snap.ID
-		resp.Status = string(snap.Status)
-		resp.Filled = snap.Filled.String()
+// entryOutcome chooses the entry order snapshot and error to record. Once the
+// entry has been submitted its outcome is authoritative even if a leg later
+// fails. If Execute rejected the request before submitting the entry, the
+// rejection is recorded instead.
+func entryOutcome(submitted bool, snap *models.Order, submitErr, execErr error) (*models.Order, error) {
+	if submitted {
+		return snap, submitErr
 	}
-	return resp
+	return nil, execErr
 }

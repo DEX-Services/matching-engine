@@ -208,6 +208,14 @@ Flow on `/order` and `/attached-order` when a client ID is supplied:
 4. `Finalize` marks the row `done` after matching. If it fails, the response is
    500 and the row stays `pending`. The caller must not resubmit under a new ID.
 
+Outcome replay: a finished reservation stores the original HTTP status, the
+response body (`response_body`, the exact bytes returned, including attached TP/SL
+results and trade IDs), the order snapshot and the error text. An identical retry
+returns the stored status and bytes and never re-runs matching. A `done` row with no
+stored body (legacy) returns 409 and is never resubmitted. A `pending` row is never
+converted to success from an `orders` row alone. Its outcome is authoritative only
+once `Finalize` has written it.
+
 Restart recovery: `PendingReport` is read-only. It lists pending rows and whether
 an `orders` row exists, but it never marks a row `done`. An `orders` row alone
 is not an authoritative outcome; it can be partial or rejected, and it does not

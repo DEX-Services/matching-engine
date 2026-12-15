@@ -117,7 +117,8 @@ func TestPostgres_RetryAfterLostResponseReturnsOutcome(t *testing.T) {
 	if claimed, _, err := s.Reserve(ctx, acct, "cid-lost", "v1:a"); err != nil || !claimed {
 		t.Fatalf("first reserve: claimed=%v err=%v", claimed, err)
 	}
-	if err := s.Finalize(ctx, acct, "cid-lost", Outcome{HTTPStatus: 200, OrderID: "ord-1", OrderJSON: []byte(`{"id":"ord-1"}`)}); err != nil {
+	body := []byte("{\"orderId\":\"ord-1\",\"tradeIds\":[\"t1\"]}\n")
+	if err := s.Finalize(ctx, acct, "cid-lost", Outcome{HTTPStatus: 200, OrderID: "ord-1", OrderJSON: []byte(`{"id":"ord-1"}`), ResponseBody: body}); err != nil {
 		t.Fatalf("Finalize: %v", err)
 	}
 	// Simulates a client that never saw the first response and retries.
@@ -127,6 +128,9 @@ func TestPostgres_RetryAfterLostResponseReturnsOutcome(t *testing.T) {
 	}
 	if prior.State != "done" || prior.OrderID != "ord-1" || prior.HTTPStatus != 200 || string(prior.OrderJSON) != `{"id":"ord-1"}` {
 		t.Fatalf("retry did not return the stored outcome: %+v", prior)
+	}
+	if string(prior.ResponseBody) != string(body) {
+		t.Fatalf("stored response body = %q, want %q", prior.ResponseBody, body)
 	}
 	if prior.Fingerprint != "v1:a" {
 		t.Fatalf("stored fingerprint %q", prior.Fingerprint)

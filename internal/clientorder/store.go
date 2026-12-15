@@ -14,22 +14,27 @@ const (
 )
 
 // Record is a stored reservation. For a done record, HTTPStatus, ErrorText,
-// OrderID and OrderJSON describe the outcome that every replay returns.
+// OrderID, OrderJSON and ResponseBody describe the outcome. ResponseBody is the
+// exact HTTP body the first request received, so a replay returns the same
+// bytes. A done record with no ResponseBody predates body storage and cannot
+// be replayed.
 type Record struct {
-	Fingerprint string
-	State       string
-	OrderID     string
-	HTTPStatus  int
-	ErrorText   string
-	OrderJSON   []byte
+	Fingerprint  string
+	State        string
+	OrderID      string
+	HTTPStatus   int
+	ErrorText    string
+	OrderJSON    []byte
+	ResponseBody []byte
 }
 
 // Outcome is recorded when an attempt that owned the reservation finishes.
 type Outcome struct {
-	OrderID    string
-	HTTPStatus int
-	ErrorText  string
-	OrderJSON  []byte
+	OrderID      string
+	HTTPStatus   int
+	ErrorText    string
+	OrderJSON    []byte
+	ResponseBody []byte
 }
 
 // Store reserves (account, clientOrderId) before an order is matched.
@@ -110,6 +115,7 @@ func (s *MemoryStore) Finalize(_ context.Context, account, cid string, out Outco
 	r.HTTPStatus = out.HTTPStatus
 	r.ErrorText = out.ErrorText
 	r.OrderJSON = out.OrderJSON
+	r.ResponseBody = out.ResponseBody
 	s.records[k] = r
 	return nil
 }

@@ -243,10 +243,75 @@ func submitOrderPipelineWith(ctx context.Context, d submitDeps, o *models.Order,
 		return replayReservation(o, prior)
 	}
 	snap, trades, status, perr := submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
-	if st, ferr := finishClientOrder(ctx, d, o, snap, status, perr); ferr != nil {
+	if st, ferr := finishClientOrder(ctx, d, o, snap, status, perr, nil); ferr != nil {
 		return snap, trades, st, ferr
 	}
 	return snap, trades, status, perr
+}
+
+// orderRender turns a finished submission into the HTTP status and body the
+// client receives. For a protected order the rendered bytes are stored with
+// the reservation, so every replay returns the same status and body.
+type orderRender func(snap *models.Order, trades []*models.Trade, status int, err error) (int, []byte)
+
+// submitOrderReplayable runs a submission and returns the HTTP status and body
+// to send. With a clientOrderId it reserves the key first and stores the
+// rendered response, so a retry replays the original response byte-for-byte
+// instead of matching again. Only one caller per key runs the pipeline.
+func submitOrderReplayable(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, render orderRender) (int, []byte) {
+	return submitOrderReplayableWith(ctx, d, o, slippageBps, render, func() (*models.Order, []*models.Trade, int, error) {
+		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
+	})
+}
+
+// orderRun performs the matching for a claimed reservation. Production passes
+// the real pipeline; tests pass a stub to exercise the store and replay path
+// with filled, partial and rejected outcomes.
+type orderRun func() (*models.Order, []*models.Trade, int, error)
+
+// submitOrderReplayableWith is submitOrderReplayable with the matching step
+// injected. The run function runs at most once per clientOrderId.
+func submitOrderReplayableWith(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, render orderRender, run orderRun) (int, []byte) {
+	if o.ClientOrderID == "" {
+		snap, trades, status, perr := run()
+		return render(snap, trades, status, perr)
+	}
+	claimed, prior, st, err := reserveClientOrder(ctx, d, o, clientorder.Extras{Slippage: slippageBps})
+	if err != nil {
+		return st, []byte(err.Error() + "\n")
+	}
+	if !claimed {
+		return replayStored(o, prior)
+	}
+	snap, trades, status, perr := run()
+	rst, body := render(snap, trades, status, perr)
+	if fst, ferr := finishClientOrder(ctx, d, o, snap, rst, perr, body); ferr != nil {
+		return fst, []byte(ferr.Error() + "\n")
+	}
+	return rst, body
+}
+
+// replayStored returns the status and body of a finished reservation. A record
+// without a stored body was finished before bodies were stored. Its response
+// cannot be reproduced, so the retry is refused and the order is not resubmitted.
+func replayStored(o *models.Order, prior clientorder.Record) (int, []byte) {
+	if len(prior.ResponseBody) == 0 {
+		return http.StatusConflict, []byte(fmt.Sprintf("clientOrderId %q was already used and its original response was not stored; not resubmitted\n", o.ClientOrderID))
+	}
+	return prior.HTTPStatus, prior.ResponseBody
+}
+
+// writeStored sends a stored or freshly rendered response. Error bodies are
+// plain text like http.Error; success bodies are JSON.
+func writeStored(w http.ResponseWriter, status int, body []byte) {
+	if status >= 400 {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(status)
+	w.Write(body)
 }
 
 // reserveClientOrder durably reserves (account, clientOrderId) with the
@@ -287,8 +352,8 @@ func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex c
 // finishClientOrder records the outcome of a claimed reservation. If it cannot
 // be written, the order has already been processed, so the reservation stays
 // pending and is not released. Callers must not resubmit under the same ID.
-func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap *models.Order, status int, perr error) (int, error) {
-	out := clientorder.Outcome{HTTPStatus: status}
+func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap *models.Order, status int, perr error, body []byte) (int, error) {
+	out := clientorder.Outcome{HTTPStatus: status, ResponseBody: body}
 	if perr != nil {
 		out.ErrorText = perr.Error()
 	}
@@ -307,7 +372,43 @@ func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap 
 	return status, perr
 }
 
-// replayReservation returns the recorded outcome of a finished reservation.
+// orderRenderer renders the POST /order response for order o. A failed
+// submission returns its error text; a successful one returns OrderResponse.
+func orderRenderer(o *models.Order) orderRender {
+	return func(snap *models.Order, trades []*models.Trade, status int, err error) (int, []byte) {
+		if err != nil {
+			return status, []byte(err.Error() + "\n")
+		}
+		filled := o.Filled
+		respStatus := o.Status
+		if snap != nil {
+			filled = snap.Filled
+			respStatus = snap.Status
+		}
+		b, merr := json.Marshal(OrderResponse{
+			OrderID: o.ID, Status: string(respStatus), Filled: filled.String(),
+			Trades: len(trades), TradeIDs: tradeIDs(trades),
+		})
+		if merr != nil {
+			return http.StatusInternalServerError, []byte("marshal order response\n")
+		}
+		return http.StatusOK, append(b, '\n')
+	}
+}
+
+// tradeIDs lists the IDs of trades in order, or nil when there are none.
+func tradeIDs(trades []*models.Trade) []string {
+	var ids []string
+	for _, t := range trades {
+		if t != nil {
+			ids = append(ids, t.ID)
+		}
+	}
+	return ids
+}
+
+// replayReservation returns the recorded outcome of a finished reservation
+// for the legacy submitOrderPipeline path, which does not store a body.
 // The caller has already checked the fingerprint and that it is not pending.
 func replayReservation(o *models.Order, prior clientorder.Record) (*models.Order, []*models.Trade, int, error) {
 	var snap *models.Order

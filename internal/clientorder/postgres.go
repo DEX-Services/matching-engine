@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS client_order_reservations (
     http_status     INTEGER,
     error_text      TEXT,
     order_json      TEXT,
+    response_body   TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (account_id, client_order_id)
@@ -51,6 +52,17 @@ func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if pkCols != "account_id,client_order_id" {
 		return fmt.Errorf("client_order_reservations primary key is (%s), want (account_id,client_order_id)", pkCols)
+	}
+	var have int
+	err = pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		 WHERE table_schema = current_schema() AND table_name = 'client_order_reservations'
+		   AND column_name = 'response_body'`).Scan(&have)
+	if err != nil {
+		return fmt.Errorf("check client_order_reservations columns: %w", err)
+	}
+	if have != 1 {
+		return fmt.Errorf("client_order_reservations lacks response_body; apply the reviewed migration")
 	}
 	return nil
 }
@@ -82,13 +94,13 @@ func (s *PostgresStore) Reserve(ctx context.Context, account, cid, fp string) (b
 		return true, Record{}, nil
 	}
 	var r Record
-	var orderID, errText, orderJSON *string
+	var orderID, errText, orderJSON, respBody *string
 	var status *int32
 	err = s.pool.QueryRow(ctx,
-		`SELECT fingerprint, state, order_id, http_status, error_text, order_json
+		`SELECT fingerprint, state, order_id, http_status, error_text, order_json, response_body
 		   FROM client_order_reservations
 		  WHERE account_id = $1 AND client_order_id = $2`,
-		account, cid).Scan(&r.Fingerprint, &r.State, &orderID, &status, &errText, &orderJSON)
+		account, cid).Scan(&r.Fingerprint, &r.State, &orderID, &status, &errText, &orderJSON, &respBody)
 	if err != nil {
 		// The row existed a moment ago and is never deleted, so a miss here
 		// means the state is unknown. Refuse rather than match.
@@ -106,6 +118,9 @@ func (s *PostgresStore) Reserve(ctx context.Context, account, cid, fp string) (b
 	if orderJSON != nil {
 		r.OrderJSON = []byte(*orderJSON)
 	}
+	if respBody != nil {
+		r.ResponseBody = []byte(*respBody)
+	}
 	return false, r, nil
 }
 
@@ -116,9 +131,9 @@ func (s *PostgresStore) Finalize(ctx context.Context, account, cid string, out O
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE client_order_reservations
 		    SET state = 'done', order_id = $3, http_status = $4, error_text = $5,
-		        order_json = $6, updated_at = now()
+		        order_json = $6, response_body = $7, updated_at = now()
 		  WHERE account_id = $1 AND client_order_id = $2 AND state = 'pending'`,
-		account, cid, out.OrderID, out.HTTPStatus, out.ErrorText, string(out.OrderJSON))
+		account, cid, out.OrderID, out.HTTPStatus, out.ErrorText, string(out.OrderJSON), string(out.ResponseBody))
 	if err != nil {
 		return fmt.Errorf("finalize reservation: %w", err)
 	}
