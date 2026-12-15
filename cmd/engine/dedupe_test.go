@@ -135,12 +135,13 @@ func TestSubmitDedupe_NoClientIDBypassesRegistry(t *testing.T) {
 }
 
 func TestValidateClientOrderID(t *testing.T) {
-	for _, ok := range []string{"", "a", "order-1.2_x:3", strings.Repeat("a", 64)} {
+	// UUIDs are what the frontend generates; they must keep working.
+	for _, ok := range []string{"", "a", "order-1_x", "3f2b8c1e-9d4a-4b6e-8f0a-1c2d3e4f5a6b", strings.Repeat("a", 64)} {
 		if err := validateClientOrderID(ok); err != nil {
 			t.Errorf("%q rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"has space", "semi;colon", "slash/x", strings.Repeat("a", 65), "é"} {
+	for _, bad := range []string{"has space", "semi;colon", "slash/x", "order-1.2", "dot.id", "colon:id", strings.Repeat("a", 65), "é"} {
 		if err := validateClientOrderID(bad); err == nil {
 			t.Errorf("%q accepted, want rejection", bad)
 		}
