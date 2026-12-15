@@ -112,24 +112,41 @@ func (s *PostgresStore) Finalize(ctx context.Context, account, cid string, out O
 	return nil
 }
 
-// RecoverPending resolves reservations left pending by a crash. A pending
-// reservation whose order already reached the orders table is finished with
-// that order's ID, so its retry returns the original outcome. A pending
-// reservation with no order row stays pending: the engine cannot prove
-// whether matching happened, so retries are refused with 409 until an
-// operator reconciles it. It is never released automatically.
-//
-// It returns the number of reservations it finished.
-func RecoverPending(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
-	tag, err := pool.Exec(ctx,
-		`UPDATE client_order_reservations r
-		    SET state = 'done', order_id = o.id, http_status = 200, updated_at = now()
-		   FROM orders o
+// PendingReservation is a reservation still pending. OrderID is set when an
+// orders row exists for the same key. That is evidence only, not an outcome:
+// the order row can be partial or rejected, and it cannot show the response
+// the client was owed.
+type PendingReservation struct {
+	AccountID     string
+	ClientOrderID string
+	OrderID       string
+}
+
+// PendingReport lists pending reservations for operator reconciliation at
+// startup. It changes no rows. A pending reservation is never completed
+// automatically, because a complete, authoritative outcome cannot be
+// reconstructed from the orders table alone. Retries of a pending key get 409
+// until an operator resolves it.
+func PendingReport(ctx context.Context, pool *pgxpool.Pool) ([]PendingReservation, error) {
+	rows, err := pool.Query(ctx,
+		`SELECT r.account_id, r.client_order_id,
+		        COALESCE((SELECT min(o.id) FROM orders o
+		                   WHERE o.account_id = r.account_id
+		                     AND o.client_order_id = r.client_order_id), '')
+		   FROM client_order_reservations r
 		  WHERE r.state = 'pending'
-		    AND o.account_id = r.account_id
-		    AND o.client_order_id = r.client_order_id`)
+		  ORDER BY r.created_at`)
 	if err != nil {
-		return 0, fmt.Errorf("recover pending reservations: %w", err)
+		return nil, fmt.Errorf("list pending reservations: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	defer rows.Close()
+	var out []PendingReservation
+	for rows.Next() {
+		var p PendingReservation
+		if err := rows.Scan(&p.AccountID, &p.ClientOrderID, &p.OrderID); err != nil {
+			return nil, fmt.Errorf("scan pending reservation: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }

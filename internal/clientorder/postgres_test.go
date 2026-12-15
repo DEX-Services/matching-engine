@@ -123,8 +123,8 @@ func TestPostgres_FinalizeOnlyOnce(t *testing.T) {
 }
 
 // A crash after the reservation but before matching leaves a pending row with
-// no order. Recovery must not finish it, and a retry must be refused as
-// pending rather than matched again.
+// no order. Recovery reports it and changes nothing, and a retry is refused
+// as pending rather than matched again.
 func TestPostgres_CrashBeforeMatchingStaysPending(t *testing.T) {
 	pool, acct := pgTestPool(t)
 	ctx := context.Background()
@@ -132,21 +132,27 @@ func TestPostgres_CrashBeforeMatchingStaysPending(t *testing.T) {
 	if _, _, err := s.Reserve(ctx, acct, "cid-prematch", "v1:x"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RecoverPending(ctx, pool); err != nil {
-		t.Fatalf("RecoverPending: %v", err)
+	pending, err := PendingReport(ctx, pool)
+	if err != nil {
+		t.Fatalf("PendingReport: %v", err)
+	}
+	if !hasPending(pending, acct, "cid-prematch", "") {
+		t.Fatalf("pre-match reservation not reported as pending without order: %+v", pending)
 	}
 	claimed, prior, err := s.Reserve(ctx, acct, "cid-prematch", "v1:x")
 	if err != nil || claimed {
 		t.Fatalf("retry after crash: claimed=%v err=%v", claimed, err)
 	}
-	if prior.State != "pending" {
-		t.Fatalf("expected pending after recovery with no order row, got %q", prior.State)
+	if prior.State != StatePending {
+		t.Fatalf("expected pending, got %q", prior.State)
 	}
 }
 
-// A crash after matching: the order row exists but Finalize never ran.
-// Recovery must finish the reservation so a retry returns that order.
-func TestPostgres_CrashAfterMatchingRecoversOutcome(t *testing.T) {
+// A crash after matching: the order row exists but Finalize never ran. An
+// orders row is only evidence, not a complete outcome, so recovery must NOT
+// finish the reservation. The retry is refused as pending, and the report
+// shows the order ID for the operator.
+func TestPostgres_CrashAfterMatchingStaysPendingForReconciliation(t *testing.T) {
 	pool, acct := pgTestPool(t)
 	ctx := context.Background()
 	s := NewPostgresStore(pool)
@@ -157,20 +163,29 @@ func TestPostgres_CrashAfterMatchingRecoversOutcome(t *testing.T) {
 		"ord-postmatch", acct, "cid-postmatch"); err != nil {
 		t.Fatalf("insert order: %v", err)
 	}
-	n, err := RecoverPending(ctx, pool)
+	pending, err := PendingReport(ctx, pool)
 	if err != nil {
-		t.Fatalf("RecoverPending: %v", err)
+		t.Fatalf("PendingReport: %v", err)
 	}
-	if n < 1 {
-		t.Fatalf("expected at least one recovered reservation, got %d", n)
+	if !hasPending(pending, acct, "cid-postmatch", "ord-postmatch") {
+		t.Fatalf("expected pending with order evidence, got %+v", pending)
 	}
 	claimed, prior, err := s.Reserve(ctx, acct, "cid-postmatch", "v1:x")
 	if err != nil || claimed {
 		t.Fatalf("retry: claimed=%v err=%v", claimed, err)
 	}
-	if prior.State != "done" || prior.OrderID != "ord-postmatch" {
-		t.Fatalf("recovered outcome wrong: %+v", prior)
+	if prior.State != StatePending {
+		t.Fatalf("orders row must not complete the reservation, got %+v", prior)
 	}
+}
+
+func hasPending(list []PendingReservation, acct, cid, orderID string) bool {
+	for _, p := range list {
+		if p.AccountID == acct && p.ClientOrderID == cid && p.OrderID == orderID {
+			return true
+		}
+	}
+	return false
 }
 
 // If the database is unavailable the reservation state is unknown. Reserve

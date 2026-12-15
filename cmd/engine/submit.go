@@ -231,7 +231,7 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 //
 // Requests without a client order ID bypass this gate and are not protected.
 func submitOrderPipelineWith(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, ex clientorder.Extras) (*models.Order, []*models.Trade, int, error) {
-	if d.reservations == nil || o.ClientOrderID == "" {
+	if o.ClientOrderID == "" {
 		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
 	}
 	ex.Slippage = slippageBps
@@ -256,6 +256,11 @@ func submitOrderPipelineWith(ctx context.Context, d submitDeps, o *models.Order,
 func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex clientorder.Extras) (bool, clientorder.Record, int, error) {
 	if err := validateClientOrderID(o.ClientOrderID); err != nil {
 		return false, clientorder.Record{}, http.StatusBadRequest, err
+	}
+	if d.reservations == nil {
+		// Fail closed: a protected order must never match without a store.
+		return false, clientorder.Record{}, http.StatusServiceUnavailable,
+			fmt.Errorf("clientOrderId reservations are not configured; order not submitted")
 	}
 	fp, err := clientorder.Fingerprint(o, ex)
 	if err != nil {

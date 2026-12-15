@@ -2,6 +2,8 @@ package clientorder
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -38,6 +40,27 @@ type Outcome struct {
 type Store interface {
 	Reserve(ctx context.Context, account, clientOrderID, fingerprint string) (claimed bool, existing Record, err error)
 	Finalize(ctx context.Context, account, clientOrderID string, out Outcome) error
+}
+
+// ErrStoreUnavailable is returned by Unavailable for every reservation. It
+// means no durable reservation exists, so protected orders must not match.
+var ErrStoreUnavailable = errors.New("clientorder: durable reservation store unavailable")
+
+// Unavailable is the store used when PostgreSQL is missing or its schema
+// cannot be set up. It fails closed: no clientOrderId reservation succeeds.
+// Requests without a clientOrderId do not use the store at all.
+type Unavailable struct {
+	Reason error
+}
+
+// Reserve implements Store and always fails without claiming.
+func (u Unavailable) Reserve(context.Context, string, string, string) (bool, Record, error) {
+	return false, Record{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, u.Reason)
+}
+
+// Finalize implements Store and always fails.
+func (u Unavailable) Finalize(context.Context, string, string, Outcome) error {
+	return fmt.Errorf("%w: %v", ErrStoreUnavailable, u.Reason)
 }
 
 type memKey struct{ account, cid string }

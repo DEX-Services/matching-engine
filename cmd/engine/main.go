@@ -222,23 +222,26 @@ func main() {
 	// Phase 7: Market Data
 	mdSvc := marketdata.NewService()
 	// reservations enforces exactly-once submission per (account,
-	// clientOrderId), durably in PostgreSQL when available. Without Postgres
-	// it is in-memory and outcomes are lost on restart.
-	var reservations clientorder.Store = clientorder.NewMemoryStore()
+	// clientOrderId) durably in PostgreSQL. It fails closed: if Postgres is
+	// missing or its schema cannot be set up, requests that carry a
+	// clientOrderId get 503 and are not matched. Requests without one are
+	// unaffected and remain unprotected.
+	var reservations clientorder.Store = clientorder.Unavailable{Reason: errors.New("postgres not connected")}
 	if pgPool != nil {
 		if err := clientorder.EnsureSchema(ctx, pgPool); err != nil {
-			slog.Error("clientorder schema", "err", err)
-			os.Exit(1)
+			slog.Error("clientorder schema unavailable; clientOrderId orders will be rejected", "err", err)
+			reservations = clientorder.Unavailable{Reason: err}
+		} else {
+			pending, err := clientorder.PendingReport(ctx, pgPool)
+			if err != nil {
+				slog.Error("clientorder pending report failed", "err", err)
+			}
+			for _, p := range pending {
+				slog.Warn("clientOrderId reservation pending; retries get 409 until reconciled",
+					"account", p.AccountID, "clientOrderId", p.ClientOrderID, "orderRowExists", p.OrderID != "")
+			}
+			reservations = clientorder.NewPostgresStore(pgPool)
 		}
-		n, err := clientorder.RecoverPending(ctx, pgPool)
-		if err != nil {
-			slog.Error("clientorder recovery", "err", err)
-			os.Exit(1)
-		}
-		if n > 0 {
-			slog.Warn("clientOrderId reservations recovered from pending", "count", n)
-		}
-		reservations = clientorder.NewPostgresStore(pgPool)
 	}
 	for _, p := range currentMarkets {
 		eng, _ := reg.Get(p.symbol, p.market)

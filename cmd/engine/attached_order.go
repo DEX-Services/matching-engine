@@ -177,7 +177,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 		// The entry is reserved before Execute so a replayed request never
 		// re-runs Execute, which would register TP/SL legs a second time.
 		// Legs themselves are not covered by the entry's clientOrderId.
-		reserved := d.reservations != nil && entry.ClientOrderID != ""
+		reserved := entry.ClientOrderID != ""
 		if reserved {
 			ex := clientorder.Extras{
 				Attached:          true,
