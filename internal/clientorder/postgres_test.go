@@ -2,6 +2,7 @@ package clientorder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -250,5 +251,61 @@ func TestPostgres_ReserveFailureDoesNotClaim(t *testing.T) {
 	}
 	if claimed {
 		t.Fatal("closed pool must not report a claim")
+	}
+}
+
+// A database interruption during finalization (the request context is done
+// before the UPDATE commits) must leave the reservation pending. A retry is
+// then refused as pending and never claimed, so the order cannot be
+// resubmitted. Finalizing later with a live context records the outcome once.
+func TestPostgres_InterruptedFinalizeStaysPendingThenRecordsOnce(t *testing.T) {
+	pool, acct := pgTestPool(t)
+	ctx := context.Background()
+	s := NewPostgresStore(pool)
+	if claimed, _, err := s.Reserve(ctx, acct, "cid-interrupt", "v1:i"); err != nil || !claimed {
+		t.Fatalf("reserve: claimed=%v err=%v", claimed, err)
+	}
+	dead, cancel := context.WithCancel(ctx)
+	cancel()
+	out := Outcome{HTTPStatus: 200, OrderID: "ord-i", OrderJSON: []byte(`{"id":"ord-i"}`), ResponseBody: []byte("ok")}
+	if err := s.Finalize(dead, acct, "cid-interrupt", out); err == nil {
+		t.Fatal("Finalize with a done context must fail")
+	}
+	claimed, prior, err := s.Reserve(ctx, acct, "cid-interrupt", "v1:i")
+	if err != nil || claimed || prior.State != StatePending {
+		t.Fatalf("after interrupted finalize: claimed=%v state=%q err=%v", claimed, prior.State, err)
+	}
+	if err := s.Finalize(ctx, acct, "cid-interrupt", out); err != nil {
+		t.Fatalf("recovery Finalize: %v", err)
+	}
+	if err := s.Finalize(ctx, acct, "cid-interrupt", Outcome{HTTPStatus: 500, ErrorText: "second"}); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("second Finalize must be refused, got %v", err)
+	}
+	_, final, err := s.Reserve(ctx, acct, "cid-interrupt", "v1:i")
+	if err != nil || final.State != StateDone || final.HTTPStatus != 200 || final.OrderID != "ord-i" {
+		t.Fatalf("stored outcome changed: %+v err=%v", final, err)
+	}
+}
+
+// A lost acknowledgement: the UPDATE committed but the client saw an error.
+// The retry must return the committed outcome, and a repeated Finalize from
+// the same process must not overwrite it.
+func TestPostgres_LostFinalizeAckReturnsCommittedOutcome(t *testing.T) {
+	pool, acct := pgTestPool(t)
+	ctx := context.Background()
+	s := NewPostgresStore(pool)
+	if _, _, err := s.Reserve(ctx, acct, "cid-ack", "v1:a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finalize(ctx, acct, "cid-ack", Outcome{HTTPStatus: 200, OrderID: "ord-a"}); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	// The client treats its own Finalize as failed and calls again.
+	if err := s.Finalize(ctx, acct, "cid-ack", Outcome{HTTPStatus: 503, ErrorText: "retry"}); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("repeat Finalize: %v", err)
+	}
+	claimed, prior, err := s.Reserve(ctx, acct, "cid-ack", "v1:a")
+	if err != nil || claimed || prior.State != StateDone || prior.OrderID != "ord-a" || prior.HTTPStatus != 200 {
+		t.Fatalf("committed outcome lost: claimed=%v %+v err=%v", claimed, prior, err)
 	}
 }
