@@ -410,7 +410,12 @@ func finishClientOrder(ctx context.Context, d submitDeps, o *models.Order, snap 
 		out.OrderID = snap.ID
 		out.OrderJSON = b
 	}
-	if ferr := d.reservations.Finalize(ctx, o.AccountID, o.ClientOrderID, out); ferr != nil {
+	// The order is already processed. A client disconnect must not cancel the
+	// write, or the reservation stays pending for a completed order. The write
+	// is detached from the request and bounded by its own timeout.
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if ferr := d.reservations.Finalize(fctx, o.AccountID, o.ClientOrderID, out); ferr != nil {
 		slog.Error("clientOrderId outcome not recorded", "account", o.AccountID, "clientOrderId", o.ClientOrderID, "err", ferr)
 		return http.StatusInternalServerError, fmt.Errorf("order processed but its clientOrderId outcome was not recorded; do not resubmit under a new ID")
 	}
