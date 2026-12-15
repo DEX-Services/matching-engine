@@ -141,9 +141,19 @@ func TestValidateClientOrderID(t *testing.T) {
 			t.Errorf("%q rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"has space", "semi;colon", "slash/x", "order-1.2", "dot.id", "colon:id", strings.Repeat("a", 65), "é"} {
+	for _, bad := range []string{"has space", "semi;colon", "slash/x", strings.Repeat("a", 65), "é"} {
 		if err := validateClientOrderID(bad); err == nil {
 			t.Errorf("%q accepted, want rejection", bad)
+		}
+	}
+}
+
+// IDs with '.' or ':' were accepted before the backend narrowed its rule.
+// They must still pass validation so stored records stay reachable.
+func TestValidateClientOrderID_LegacyIDsStillAccepted(t *testing.T) {
+	for _, legacy := range []string{"order-1.2", "dot.id", "colon:id", "bot:mm.1:42"} {
+		if err := validateClientOrderID(legacy); err != nil {
+			t.Errorf("legacy ID %q rejected, stored records would become unreachable: %v", legacy, err)
 		}
 	}
 }

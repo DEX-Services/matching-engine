@@ -473,9 +473,10 @@ func replayReservation(o *models.Order, prior clientorder.Record) (*models.Order
 }
 
 // clientOrderIDPattern limits client order IDs to 1-64 characters of letters,
-// digits, '.', '_', ':' and '-'.
-// Must match the backend and frontend rule: 1-64 characters of [A-Za-z0-9_-].
-var clientOrderIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+// digits, '.', '_', ':' and '-'. The engine keeps the legacy '.' and ':' so
+// IDs already stored remain reachable for retry and outcome lookup. The
+// backend and frontend accept the narrower [A-Za-z0-9_-] set for new orders.
+var clientOrderIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 
 // validateClientOrderID accepts an empty ID (no dedupe) or a well-formed ID.
 func validateClientOrderID(id string) error {
