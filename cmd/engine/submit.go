@@ -359,8 +359,9 @@ func writeStored(w http.ResponseWriter, status int, body []byte) {
 // claimed it returns the existing record, which the caller replays or refuses.
 // A failed write returns 503 so the order is never matched in that case.
 func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex clientorder.Extras) (bool, clientorder.Record, int, error) {
-	// Both failures below happen before any reservation row is written, so no
-	// order exists and the rejection is provable: CodeOrderRejected is safe.
+	// A malformed ID fails before any reservation is read or written. Every
+	// stored ID passed this same check, so no earlier record can share it:
+	// the rejection is provable and carries CodeOrderRejected.
 	if err := validateClientOrderID(o.ClientOrderID); err != nil {
 		return false, clientorder.Record{}, http.StatusBadRequest, clientOrderError{CodeOrderRejected, err}
 	}
@@ -371,7 +372,9 @@ func reserveClientOrder(ctx context.Context, d submitDeps, o *models.Order, ex c
 	}
 	fp, err := clientorder.Fingerprint(o, ex)
 	if err != nil {
-		return false, clientorder.Record{}, http.StatusBadRequest, clientOrderError{CodeOrderRejected, err}
+		// Not coded: a valid ID may already have an earlier record, so this is
+		// not a provable rejection. The caller keeps its intent.
+		return false, clientorder.Record{}, http.StatusBadRequest, err
 	}
 	claimed, prior, err := d.reservations.Reserve(ctx, o.AccountID, o.ClientOrderID, fp)
 	if err != nil {
