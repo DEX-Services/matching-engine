@@ -556,22 +556,12 @@ func main() {
 	// after every restart (see recoveryGate). Refused while the journal still
 	// blocks any account, or before the balance backfill has completed.
 	mux.HandleFunc("/admin/recovery/ack", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
-		reason := r.URL.Query().Get("reason")
-		if reason == "" {
-			http.Error(w, "reason required", http.StatusBadRequest)
-			return
+		status, msg := recoveryGateRef.ackDecision(r.URL.Query(), futuresSettlement.BlockedAccounts())
+		if status == http.StatusOK {
+			slog.Warn("recovery: operator override reopened trading",
+				"operator", r.URL.Query().Get("operator"), "reason", r.URL.Query().Get("reason"))
 		}
-		if !recoveryGateRef.ready.Load() {
-			http.Error(w, "balance recovery not complete", http.StatusConflict)
-			return
-		}
-		if blocked := futuresSettlement.BlockedAccounts(); len(blocked) > 0 {
-			http.Error(w, "accounts still blocked by unresolved settlement: "+strings.Join(blocked, ","), http.StatusConflict)
-			return
-		}
-		recoveryGateRef.acked.Store(true)
-		slog.Warn("recovery: trading acknowledged by operator", "reason", reason)
-		fmt.Fprintln(w, "trading acknowledged")
+		http.Error(w, msg, status)
 	}))
 	mux.HandleFunc("/admin/halt", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		sym, mkt := r.URL.Query().Get("symbol"), r.URL.Query().Get("market")

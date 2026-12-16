@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -22,6 +23,28 @@ func TestRecoveryGate(t *testing.T) {
 	g.ready.Store(true)
 	check("/order", http.StatusNoContent)
 	check("/internal/transfer", http.StatusNoContent)
+}
+
+func TestAckDecisionRequiresExplicitOverride(t *testing.T) {
+	g := &recoveryGate{}
+	g.ready.Store(true)
+	good := url.Values{
+		"operator":                {"ops-1"},
+		"reason":                  {"restart after incident"},
+		"accept_unverified_state": {"I_ACCEPT_UNVERIFIED_ORDERS_AND_POSITIONS"},
+	}
+	if s, _ := g.ackDecision(url.Values{"reason": {"x"}}, nil); s != http.StatusBadRequest {
+		t.Fatalf("missing operator/override: got %d", s)
+	}
+	if s, _ := g.ackDecision(url.Values{"operator": {"o"}, "reason": {"x"}}, nil); s != http.StatusBadRequest {
+		t.Fatalf("bare ack without override accepted: got %d", s)
+	}
+	if s, _ := g.ackDecision(good, []string{"buyer"}); s != http.StatusConflict || g.acked.Load() {
+		t.Fatalf("blocked account must refuse ack: got %d acked=%v", s, g.acked.Load())
+	}
+	if s, _ := g.ackDecision(good, nil); s != http.StatusOK || !g.acked.Load() {
+		t.Fatalf("valid override: got %d acked=%v", s, g.acked.Load())
+	}
 }
 
 func TestRecoveryGateHoldsTradingUntilAcked(t *testing.T) {

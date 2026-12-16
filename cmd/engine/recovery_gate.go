@@ -2,11 +2,35 @@ package main
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"sync/atomic"
 )
 
 // recoveryGateRef is the live gate, used by the operator acknowledgement route.
 var recoveryGateRef *recoveryGate
+
+// ackDecision decides whether an operator request may reopen trading.
+// Reopening is an explicit, audited override, not a verified reconciliation:
+// the engine cannot yet prove resting orders, positions or reservations from
+// durable records, so the request must state that risk. It is refused while
+// any account is still blocked by an unproven settlement effect.
+func (g *recoveryGate) ackDecision(q url.Values, blocked []string) (int, string) {
+	if q.Get("operator") == "" || q.Get("reason") == "" {
+		return http.StatusBadRequest, "operator and reason required"
+	}
+	if q.Get("accept_unverified_state") != "I_ACCEPT_UNVERIFIED_ORDERS_AND_POSITIONS" {
+		return http.StatusBadRequest, "override requires accept_unverified_state=I_ACCEPT_UNVERIFIED_ORDERS_AND_POSITIONS"
+	}
+	if !g.ready.Load() {
+		return http.StatusConflict, "balance recovery not complete"
+	}
+	if len(blocked) > 0 {
+		return http.StatusConflict, "accounts still blocked by unresolved settlement: " + strings.Join(blocked, ",")
+	}
+	g.acked.Store(true)
+	return http.StatusOK, "trading reopened by audited override"
+}
 
 // tradePaths are the endpoints that create new exposure. Cancels stay open so
 // a known order can always be reduced.
