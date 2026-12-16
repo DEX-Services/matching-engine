@@ -498,6 +498,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	if d.futuresSettlement != nil && d.futuresSettlement.AccountBlocked(o.AccountID) {
 		return rejectPipeline(d, o, "account blocked pending settlement reconciliation", http.StatusConflict, settlement.ErrAccountBlocked)
 	}
+	if holds.Held(o.AccountID) {
+		return rejectPipeline(d, o, "account held: startup reconciliation could not prove its orders or reservations; an operator must resolve it", http.StatusConflict, errAccountHeld)
+	}
 	// Market-order slippage protection: an optional slippageBps value caps
 	// how far a market order may walk the book from the best opposite quote
 	// at submission time. Without this, a market order against a thin book

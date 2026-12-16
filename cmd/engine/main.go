@@ -38,6 +38,7 @@ import (
 	"github.com/dex/matching-engine/internal/risk_admin"
 	"github.com/dex/matching-engine/internal/settlejournal"
 	"github.com/dex/matching-engine/internal/settlement"
+	"github.com/dex/matching-engine/internal/statestore"
 	"github.com/dex/matching-engine/internal/volsurface"
 	"github.com/dex/matching-engine/internal/ws"
 	"github.com/dex/matching-engine/internal/wsauth"
@@ -173,6 +174,8 @@ func main() {
 	// that has never been registered before. Phase 5 further down reuses
 	// this same pgPool/connectedPostgres rather than reconnecting.
 	var pgPool *pgxpool.Pool
+	var stateStore *statestore.Store
+	var stateMeta statestore.Meta
 	connectedPostgres := os.Getenv("POSTGRES_HOST") != ""
 	if connectedPostgres {
 		pool, err := persistence.NewPool(ctx)
@@ -213,10 +216,34 @@ func main() {
 				slog.Error("settlement recovery failed; refusing to start", "err", err)
 				os.Exit(1)
 			}
+			if os.Getenv("ENGINE_APPLY_SCHEMA") == "1" {
+				if _, err := pool.Exec(ctx, statestore.Schema); err != nil {
+					slog.Error("state store migration failed; refusing to start", "err", err)
+					os.Exit(1)
+				}
+			}
+			if err := statestore.VerifySchema(ctx, pool); err != nil {
+				slog.Error("state store verification failed; refusing to start", "err", err)
+				os.Exit(1)
+			}
+			stateStore = statestore.New(pool, ledger, futuresSettlement)
+			meta, err := stateStore.Begin(ctx)
+			if err != nil {
+				slog.Error("state store generation failed; refusing to start", "err", err)
+				os.Exit(1)
+			}
+			stateMeta = meta
 		}
 	}
 	reg := matching.NewRegistry(bus, settlementFactory, checker.Release, newEngineSeqLookup(ctx, pgPool))
 	defer reg.StopAll()
+	// Trading stays held until startup reconciliation proves the restored state
+	// (see recoveryGate). Without a durable store there is nothing to prove.
+	recovery := &recoveryGate{requireProof: stateStore != nil}
+	recoveryGateRef = recovery
+	if stateStore != nil {
+		reg.SetStateCollector(stateStore)
+	}
 
 	// Phase 7: Halt Registry
 	haltReg := risk_admin.NewRegistry()
@@ -552,17 +579,45 @@ func main() {
 		}
 		fmt.Fprintf(w, "replayed %s\n", id)
 	}))
-	// Operator acknowledgement of restart reconciliation. Trading stays held
-	// after every restart (see recoveryGate). Refused while the journal still
-	// blocks any account, or before the balance backfill has completed.
-	mux.HandleFunc("/admin/recovery/ack", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
-		status, msg := recoveryGateRef.ackDecision(r.URL.Query(), futuresSettlement.BlockedAccounts())
-		if status == http.StatusOK {
-			slog.Warn("recovery: operator override reopened trading",
-				"operator", r.URL.Query().Get("operator"), "reason", r.URL.Query().Get("reason"))
+	// Operator recovery routes: status, audited override, and cancel-account.
+	var recoveryMgr *recoveryManager
+	if stateStore != nil {
+		tol := fixedpoint.Zero
+		if s := os.Getenv("ENGINE_RECOVERY_LOCK_TOLERANCE"); s != "" {
+			v, terr := fixedpoint.FromString(s)
+			if terr != nil || v.IsNegative() {
+				slog.Error("ENGINE_RECOVERY_LOCK_TOLERANCE invalid; refusing to start", "value", s)
+				os.Exit(1)
+			}
+			tol = v
 		}
-		http.Error(w, msg, status)
-	}))
+		var ls lockSource
+		if backend.Enabled() {
+			ls = backend
+		}
+		recoveryMgr = &recoveryManager{
+			store: stateStore, backend: ls, led: ledger, fut: futuresSettlement,
+			gate: recovery, holds: holds, tolerance: tol,
+			restore: func(symbol string, market models.MarketType, orders []*models.Order) error {
+				return reg.GetOrCreate(symbol, market).Restore(orders)
+			},
+			onBook: func(symbol string, market models.MarketType, id string) bool {
+				eng, gerr := reg.Get(symbol, market)
+				if gerr != nil {
+					return false
+				}
+				_, ok := eng.OrderByID(id)
+				return ok
+			},
+		}
+		registerRecoveryRoutes(mux, recoveryMgr, futuresSettlement.BlockedAccounts)
+	}
+	withPersist := func(h http.HandlerFunc) http.HandlerFunc {
+		if recoveryMgr == nil {
+			return h
+		}
+		return recoveryMgr.persistAfter(h)
+	}
 	mux.HandleFunc("/admin/halt", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		sym, mkt := r.URL.Query().Get("symbol"), r.URL.Query().Get("market")
 		if err := haltReg.Halt(sym, mkt, risk_admin.HaltManual, "admin"); err != nil {
@@ -600,17 +655,17 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"halted": out})
 	}))
-	mux.HandleFunc("/order", requireEngineServiceAuth(orderHandler(submitDeps{
+	mux.HandleFunc("/order", requireEngineServiceAuth(withPersist(orderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
-	})))
+	}))))
 
-	mux.HandleFunc("/attached-order", attachedOrderHandler(submitDeps{
+	mux.HandleFunc("/attached-order", withPersist(attachedOrderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
-	}, attachedReg))
+	}, attachedReg)))
 
 	// Options/combo trading is DISABLED (product decision: crypto spot/futures
 	// only for now). The route itself is commented out — not registered, not
@@ -627,16 +682,16 @@ func main() {
 	// 	pgPool: pgPool, mdSvc: mdSvc, bus: bus,
 	// }))
 
-	mux.HandleFunc("/cancel", requireEngineServiceAuth(cancelHandler(submitDeps{
+	mux.HandleFunc("/cancel", requireEngineServiceAuth(withPersist(cancelHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-	})))
+	}))))
 	// Internal market-maker batch replacement. Unlike /order and /cancel this
 	// route installs a full passive ladder in one engine command.
-	mux.HandleFunc("/market-maker/replace", requireEngineServiceAuth(marketMakerReplaceHandler(submitDeps{
+	mux.HandleFunc("/market-maker/replace", requireEngineServiceAuth(withPersist(marketMakerReplaceHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, mmAcctLocks: newMMAccountLocks(),
-	})))
+	}))))
 
 	mux.HandleFunc("/depth", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -1243,8 +1298,7 @@ func main() {
 	// a goroutine indefinitely. WriteTimeout is intentionally NOT set: /ws
 	// is a long-lived streaming connection that must not be cut off by a
 	// fixed write deadline.
-	recovery := &recoveryGate{next: mux, requireAck: backend.Enabled() || connectedPostgres}
-	recoveryGateRef = recovery
+	recovery.next = mux
 	recovery.ready.Store(!backend.Enabled())
 	// ENGINE_HTTP_ADDR lets tests and isolated runs bind their own port;
 	// production keeps the default :8080.
@@ -1297,6 +1351,16 @@ func main() {
 			case <-time.After(5 * time.Second):
 			}
 		}
+	}
+
+	// Rebuild resting orders, positions and reservations from the durable store
+	// and prove them against the settlement journal and the backend's locks.
+	// Trading stays held until that succeeds (or an operator overrides it).
+	if recoveryMgr != nil && recovery.ready.Load() {
+		recoveryMgr.Run(ctx, stateMeta)
+	}
+	if recoveryMgr != nil {
+		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)
 	}
 
 	// The integration-test demo seeder injects fake orders (buy@99-100,

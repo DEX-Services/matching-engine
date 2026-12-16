@@ -26,7 +26,7 @@ func TestRecoveryGate(t *testing.T) {
 }
 
 func TestAckDecisionRequiresExplicitOverride(t *testing.T) {
-	g := &recoveryGate{}
+	g := &recoveryGate{requireProof: true}
 	g.ready.Store(true)
 	good := url.Values{
 		"operator":                {"ops-1"},
@@ -39,16 +39,27 @@ func TestAckDecisionRequiresExplicitOverride(t *testing.T) {
 	if s, _ := g.ackDecision(url.Values{"operator": {"o"}, "reason": {"x"}}, nil); s != http.StatusBadRequest {
 		t.Fatalf("bare ack without override accepted: got %d", s)
 	}
-	if s, _ := g.ackDecision(good, []string{"buyer"}); s != http.StatusConflict || g.acked.Load() {
-		t.Fatalf("blocked account must refuse ack: got %d acked=%v", s, g.acked.Load())
+	if s, _ := g.ackDecision(good, []string{"buyer"}); s != http.StatusConflict || g.overridden.Load() {
+		t.Fatalf("blocked account must refuse override: got %d overridden=%v", s, g.overridden.Load())
 	}
-	if s, _ := g.ackDecision(good, nil); s != http.StatusOK || !g.acked.Load() {
-		t.Fatalf("valid override: got %d acked=%v", s, g.acked.Load())
+	g.flushHold.Store(true)
+	if s, _ := g.ackDecision(good, nil); s != http.StatusConflict || g.overridden.Load() {
+		t.Fatalf("override must be refused while the state store is failing: got %d", s)
+	}
+	g.flushHold.Store(false)
+	if s, _ := g.ackDecision(good, nil); s != http.StatusOK || !g.overridden.Load() {
+		t.Fatalf("valid override: got %d overridden=%v", s, g.overridden.Load())
+	}
+	if g.verified.Load() {
+		t.Fatal("an override must never be recorded as verified recovery")
+	}
+	if st := g.snapshot()["state"]; st != "open_by_unverified_override" {
+		t.Fatalf("state = %v, want open_by_unverified_override", st)
 	}
 }
 
-func TestRecoveryGateHoldsTradingUntilAcked(t *testing.T) {
-	g := &recoveryGate{requireAck: true, next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })}
+func TestRecoveryGateTradingRequiresProofAndDurability(t *testing.T) {
+	g := &recoveryGate{requireProof: true, next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })}
 	g.ready.Store(true)
 	check := func(path string, want int) {
 		t.Helper()
@@ -63,6 +74,25 @@ func TestRecoveryGateHoldsTradingUntilAcked(t *testing.T) {
 	check("/market-maker/replace", http.StatusServiceUnavailable)
 	check("/cancel", http.StatusNoContent)
 	check("/internal/transfer", http.StatusNoContent)
-	g.acked.Store(true)
+
+	g.verified.Store(true)
 	check("/order", http.StatusNoContent)
+
+	// A failing state store holds trading even after verification, and
+	// releasing the hold reopens it; cancels are never held.
+	g.flushHold.Store(true)
+	check("/order", http.StatusServiceUnavailable)
+	check("/cancel", http.StatusNoContent)
+	g.flushHold.Store(false)
+	check("/order", http.StatusNoContent)
+}
+
+func TestRecoveryGateNotRequiredWithoutDurableStore(t *testing.T) {
+	g := &recoveryGate{next: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })}
+	g.ready.Store(true)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/order", nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("got %d", w.Code)
+	}
 }

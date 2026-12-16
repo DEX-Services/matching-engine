@@ -46,6 +46,7 @@ type Registry struct {
 	factory   SettlementFactory
 	release   ReleaseFunc
 	seqLookup SeqLookup
+	collector StateCollector
 
 	// OnAutoHalt, if set, is attached to every engine this registry creates
 	// (including lazily-created option/combo engines) so a self-halt (e.g.
@@ -198,10 +199,35 @@ func (r *Registry) newEngine(symbol string, market models.MarketType) *Engine {
 		startSeq = r.seqLookup(symbol)
 	}
 	eng := NewEngine(symbol, market, r.pub, sh, r.release, startSeq)
+	if r.collector != nil {
+		eng.SetStateCollector(r.collector)
+	}
 	if r.OnAutoHalt != nil {
 		eng.SetOnAutoHalt(func(reason, note string) {
 			r.OnAutoHalt(symbol, string(market), reason, note)
 		})
 	}
 	return eng
+}
+
+// SetStateCollector installs the collector on every existing engine and on
+// every engine created later.
+func (r *Registry) SetStateCollector(c StateCollector) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.collector = c
+	for _, e := range r.engines {
+		e.SetStateCollector(c)
+	}
+}
+
+// Engines returns every registered engine key.
+func (r *Registry) Engines() []SymbolKey {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]SymbolKey, 0, len(r.engines))
+	for k := range r.engines {
+		out = append(out, k)
+	}
+	return out
 }

@@ -62,6 +62,10 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
+		if holds.Held(req.Account) {
+			http.Error(w, errAccountHeld.Error(), http.StatusConflict)
+			return
+		}
 		market := models.MarketType(req.Market)
 		ref, err := fixedpoint.FromString(req.ReferencePrice)
 		if req.Account == "" || req.Symbol == "" || (len(req.Orders) != 0 && (err != nil || !ref.IsPositive() || len(req.Orders) != 10)) {

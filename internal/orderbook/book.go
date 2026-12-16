@@ -83,6 +83,8 @@ type Book struct {
 	// stop triggers. Zero until the first trade.
 	lastTradePrice fixedpoint.Fixed
 
+	// dirty holds IDs of orders whose resting state changed since DrainDirty.
+	dirty map[string]struct{}
 	// activated accumulates stop orders triggered during the current Submit;
 	// drained by the engine via DrainActivated for event publication.
 	activated []*models.Order
@@ -647,8 +649,8 @@ func (b *Book) applyFill(aggressor, maker *models.Order, trade *models.Trade, fi
 	maker.Filled = maker.Filled.Add(fillQty)
 	aggressor.UpdatedAt = now
 	maker.UpdatedAt = now
-
-	b.updateStatus(aggressor)
+	b.markDirty(aggressor.ID)
+	b.markDirty(maker.ID)
 	b.updateStatus(maker)
 
 	b.lastTradePrice = trade.Price
@@ -723,6 +725,7 @@ func (b *Book) restStopOrder(order *models.Order) error {
 // field doc comment for why two separate sorted indexes (one per side)
 // exist and which direction each is sorted.
 func (b *Book) addToStopIndex(order *models.Order) {
+	b.markDirty(order.ID)
 	if order.IsBuy() {
 		if _, exists := b.buyStopLevels[order.StopPrice]; !exists {
 			b.buyStopLevels[order.StopPrice] = NewPriceLevel(order.StopPrice)
@@ -739,6 +742,7 @@ func (b *Book) addToStopIndex(order *models.Order) {
 }
 
 func (b *Book) removeFromStopIndex(order *models.Order) {
+	b.markDirty(order.ID)
 	if order.IsBuy() {
 		if level, ok := b.buyStopLevels[order.StopPrice]; ok {
 			level.Remove(order.ID)
@@ -953,6 +957,7 @@ func (b *Book) addToBook(order *models.Order) {
 		b.asks[key].Add(order)
 	}
 	b.orderIndex[order.ID] = order
+	b.markDirty(order.ID)
 	b.version++
 }
 
@@ -976,6 +981,7 @@ func (b *Book) removeFromBook(order *models.Order) {
 		}
 	}
 	delete(b.orderIndex, order.ID)
+	b.markDirty(order.ID)
 	b.version++
 }
 

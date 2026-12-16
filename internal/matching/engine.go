@@ -30,7 +30,44 @@ const (
 	reqDepth
 	reqReplaceAccountOrders
 	reqCheckMarkPriceTriggers
+	reqRestore
 )
+
+// StateCollector receives, from the engine goroutine, every resting-order
+// change and trade ID produced by a request. Collect only queues them in
+// memory; a separate flush makes them durable (see internal/statestore).
+type StateCollector interface {
+	Collect(symbol string, market models.MarketType, orders []orderbook.OrderState, tradeIDs []string)
+}
+
+// SetStateCollector installs the collector. Safe to call while running.
+func (e *Engine) SetStateCollector(c StateCollector) { e.collector.Store(&c) }
+
+// Restore puts previously resting orders back on this engine's empty book. It
+// runs on the engine goroutine, before the symbol accepts any order.
+func (e *Engine) Restore(orders []*models.Order) error {
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqRestore, orders: orders, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.err
+}
+
+func (e *Engine) collectState(trades []*models.Trade) {
+	p := e.collector.Load()
+	if p == nil {
+		return
+	}
+	states := e.book.DrainDirty()
+	if len(states) == 0 && len(trades) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(trades))
+	for _, t := range trades {
+		ids = append(ids, t.ID)
+	}
+	(*p).Collect(e.symbol, e.market, states, ids)
+}
 
 type request struct {
 	kind      reqKind
@@ -146,8 +183,9 @@ type Engine struct {
 	// workspace root for the postmortem this fixed). Restoration happens in
 	// cmd/engine/main.go via matching.SeqLookup, backed by
 	// `SELECT COALESCE(MAX(sequence_number), 0) FROM events WHERE symbol = $1`.
-	seq    atomic.Uint64
-	halted atomic.Bool
+	seq       atomic.Uint64
+	halted    atomic.Bool
+	collector atomic.Pointer[StateCollector]
 
 	pub        EventPublisher
 	settlement SettlementHandler
@@ -577,6 +615,12 @@ func (e *Engine) handle(req request) {
 		for _, o := range res.accepted {
 			e.publishEvent(models.EventOrderOpen, o, nil)
 		}
+	case reqRestore:
+		res.err = e.book.Restore(req.orders)
+	}
+	switch req.kind {
+	case reqSubmit, reqCancel, reqModify, reqCheckMarkPriceTriggers, reqReplaceAccountOrders:
+		e.collectState(res.trades)
 	}
 	req.resultCh <- res
 }

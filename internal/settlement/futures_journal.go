@@ -94,8 +94,9 @@ func (f *FuturesSettlement) unblockAccounts(accounts []string) {
 // intentPayload is the exact fill intent persisted before settlement. Replay
 // sends these legs and fees under the stored effect ID, never recomputed ones.
 type intentPayload struct {
-	Legs []backendclient.FillLeg `json:"legs"`
-	Fees []backendclient.FillFee `json:"fees"`
+	Legs     []backendclient.FillLeg `json:"legs"`
+	Fees     []backendclient.FillFee `json:"fees"`
+	TradeIDs []string                `json:"trade_ids,omitempty"`
 }
 
 // batchEffectID derives a stable effect ID from the trade IDs of the batch, so
@@ -110,7 +111,13 @@ func batchEffectID(trades []*models.Trade) string {
 }
 
 func encodeIntent(legs []backendclient.FillLeg, fees []backendclient.FillFee) (payload, fingerprint string, err error) {
-	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees})
+	return encodeIntentWithTrades(legs, fees, nil)
+}
+
+// encodeIntentWithTrades also records the trade IDs the effect settles, so a
+// restart can prove that the restored order state includes every settled fill.
+func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.FillFee, tradeIDs []string) (payload, fingerprint string, err error) {
+	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees, TradeIDs: tradeIDs})
 	if err != nil {
 		return "", "", err
 	}
@@ -121,8 +128,8 @@ func encodeIntent(legs []backendclient.FillLeg, fees []backendclient.FillFee) (p
 // journalBegin durably records the intent. It is called after the in-memory
 // legs are built and before the ledger commit. An existing row for the effect
 // means this batch was already settled or is in progress, so it is refused.
-func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
-	payload, fp, err := encodeIntent(legs, fees)
+func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, tradeIDs []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
+	payload, fp, err := encodeIntentWithTrades(legs, fees, tradeIDs)
 	if err != nil {
 		return fmt.Errorf("futures journal encode: %w", err)
 	}

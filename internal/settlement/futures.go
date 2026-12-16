@@ -80,6 +80,8 @@ type FuturesSettlement struct {
 	mu        sync.RWMutex
 	settleMu  sync.Mutex           // serializes Settle, ApplyFunding and ClosePosition so position rollback is safe
 	positions map[string]*Position // key: accountID+":"+symbol
+	posDirty  map[string]uint64    // positions changed since DrainPositions; guarded by mu
+	posVer    uint64
 
 	journal    *settlejournal.Store // nil disables journaling (legacy per-effect path)
 	blockedMu  sync.Mutex
@@ -225,7 +227,11 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	effectID := ""
 	if journaled {
 		effectID = batchEffectID(trades)
-		if err := f.journalBegin(effectID, accounts, tx.legs, tx.fees); err != nil {
+		tradeIDs := make([]string, 0, len(trades))
+		for _, t := range trades {
+			tradeIDs = append(tradeIDs, t.ID)
+		}
+		if err := f.journalBegin(effectID, accounts, tradeIDs, tx.legs, tx.fees); err != nil {
 			snapshot.rollback(tx.txn)
 			return 0, err
 		}
@@ -363,10 +369,12 @@ func (s *settlementSnapshot) rollback(txn *risk.Txn) {
 	for key, pos := range s.positions {
 		if pos == nil {
 			delete(s.f.positions, key)
+			s.f.touchPosition(key)
 			continue
 		}
 		cp := *pos
 		s.f.positions[key] = &cp
+		s.f.touchPosition(key)
 	}
 }
 
@@ -493,6 +501,7 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 	if fullyClosed {
 		delete(f.positions, key)
 	}
+	f.touchPosition(key)
 	f.mu.Unlock()
 
 	if err := f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin); err != nil {
@@ -614,6 +623,7 @@ func (f *FuturesSettlement) updatePosition(accountID, symbol string, side models
 	pos.Margin = pos.Margin.Add(margin)
 	pos.Leverage = leverage
 	pos.UpdatedAt = time.Now()
+	f.touchPosition(key)
 }
 
 // AllPositions returns a snapshot of every open futures position, for the
@@ -659,6 +669,7 @@ func (f *FuturesSettlement) ApplyFunding(accountID, symbol string, payment fixed
 	}
 	pos.Margin = pos.Margin.Add(payment)
 	pos.UpdatedAt = time.Now()
+	f.touchPosition(key)
 	return nil
 }
 
@@ -689,6 +700,7 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 	margin := pos.Margin
 	crossMargin := pos.IsCrossMargin()
 	delete(f.positions, key)
+	f.touchPosition(key)
 	f.mu.Unlock()
 
 	if liquidationFee.IsPositive() {

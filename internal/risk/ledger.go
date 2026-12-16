@@ -39,6 +39,8 @@ type Ledger struct {
 	mu       sync.RWMutex
 	balances map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → total balance
 	reserved map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → soft-reserved amount
+	dirty    map[ReservedKey]uint64                                       // pools changed since DrainReserved
+	ver      uint64
 }
 
 // NewLedger creates an empty ledger.
@@ -95,6 +97,7 @@ func (l *Ledger) Reserve(accountID string, market models.MarketType, asset strin
 			asset, accountID, market, l.available(accountID, market, asset), amount)
 	}
 	l.reserved[accountID][market][asset] = l.reserved[accountID][market][asset].Add(amount)
+	l.touchReserved(accountID, market, asset)
 	return nil
 }
 
@@ -105,6 +108,7 @@ func (l *Ledger) Release(accountID string, market models.MarketType, asset strin
 	l.ensure(accountID, market)
 	cur := l.reserved[accountID][market][asset]
 	l.reserved[accountID][market][asset] = fixedpoint.Max(fixedpoint.Zero, cur.Sub(amount))
+	l.touchReserved(accountID, market, asset)
 }
 
 // ReplaceReservations sets the reservation totals for an account's given market
@@ -128,10 +132,12 @@ func (l *Ledger) ReplaceReservations(accountID string, market models.MarketType,
 	for asset := range l.reserved[accountID][market] {
 		if _, ok := targets[asset]; !ok {
 			l.reserved[accountID][market][asset] = fixedpoint.Zero
+			l.touchReserved(accountID, market, asset)
 		}
 	}
 	for asset, target := range targets {
 		l.reserved[accountID][market][asset] = target
+		l.touchReserved(accountID, market, asset)
 	}
 	return nil
 }
@@ -153,6 +159,7 @@ func (l *Ledger) Debit(accountID string, market models.MarketType, asset string,
 	// Release reservation up to the debited amount, within this pool only.
 	res := l.reserved[accountID][market][asset]
 	l.reserved[accountID][market][asset] = fixedpoint.Max(fixedpoint.Zero, res.Sub(amount))
+	l.touchReserved(accountID, market, asset)
 	return nil
 }
 
@@ -219,6 +226,7 @@ func (t *Txn) Debit(accountID string, market models.MarketType, asset string, am
 	newRes := fixedpoint.Max(fixedpoint.Zero, res.Sub(amount))
 	l.balances[accountID][market][asset] = bal.Sub(amount)
 	l.reserved[accountID][market][asset] = newRes
+	l.touchReserved(accountID, market, asset)
 	t.undo = append(t.undo, ledgerDelta{accountID, market, asset, amount.Neg(), newRes.Sub(res)})
 	return nil
 }
@@ -259,6 +267,7 @@ func (t *Txn) Rollback() error {
 		l.balances[d.accountID][d.market][d.asset] = newBal
 		l.reserved[d.accountID][d.market][d.asset] = fixedpoint.Max(fixedpoint.Zero,
 			l.reserved[d.accountID][d.market][d.asset].Sub(d.reserved))
+		l.touchReserved(d.accountID, d.market, d.asset)
 	}
 	t.undo = nil
 	l.mu.Unlock()
