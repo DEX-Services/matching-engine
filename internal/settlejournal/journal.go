@@ -151,6 +151,18 @@ type Entry struct {
 	State       string
 }
 
+// Get returns one journal row by effect ID, whatever its state.
+func (s *Store) Get(ctx context.Context, effectID string) (Entry, error) {
+	var e Entry
+	err := s.pool.QueryRow(ctx, `
+		SELECT effect_id, account_ids, fingerprint, payload, state FROM settlement_journal
+		 WHERE effect_id = $1`, effectID).Scan(&e.EffectID, &e.Accounts, &e.Fingerprint, &e.Payload, &e.State)
+	if err != nil {
+		return Entry{}, fmt.Errorf("settlejournal get %s: %w", effectID, err)
+	}
+	return e, nil
+}
+
 // ListUnresolved returns every effect that is pending or blocked, oldest
 // first. Recovery replays these with their stored payload and effect ID.
 func (s *Store) ListUnresolved(ctx context.Context) ([]Entry, error) {

@@ -537,6 +537,21 @@ func main() {
 	// need the same shared-secret gate as every other privileged endpoint —
 	// previously anyone with network access to the engine's port could halt
 	// any market at will.
+	// Operator reconciliation for an effect whose outcome could not be proven at
+	// startup. It replays the stored row under its original key, so it never
+	// resubmits an order and never changes the amount.
+	mux.HandleFunc("/admin/settlement/replay", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("effect_id")
+		if id == "" {
+			http.Error(w, "effect_id required", http.StatusBadRequest)
+			return
+		}
+		if err := futuresSettlement.ReplayEffect(r.Context(), id); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		fmt.Fprintf(w, "replayed %s\n", id)
+	}))
 	mux.HandleFunc("/admin/halt", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		sym, mkt := r.URL.Query().Get("symbol"), r.URL.Query().Get("market")
 		if err := haltReg.Halt(sym, mkt, risk_admin.HaltManual, "admin"); err != nil {

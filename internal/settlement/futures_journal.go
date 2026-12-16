@@ -226,6 +226,35 @@ func (f *FuturesSettlement) unblockAccountsIfResolved(accounts []string) {
 	f.unblockAccounts(clear)
 }
 
+// ReplayEffect re-sends one unresolved journal row under its original effect
+// ID and fingerprint, for operator-triggered reconciliation. The backend
+// treats the same key as a no-op if it already applied the effect, so this
+// cannot apply an amount twice. Applied rows are refused.
+func (f *FuturesSettlement) ReplayEffect(ctx context.Context, effectID string) error {
+	if f.journal == nil {
+		return fmt.Errorf("futures replay: no journal configured")
+	}
+	e, err := f.journal.Get(ctx, effectID)
+	if err != nil {
+		return err
+	}
+	if e.State == settlejournal.StateApplied {
+		return fmt.Errorf("futures replay: effect %s already applied", effectID)
+	}
+	var p intentPayload
+	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
+		f.blockAccounts(e.Accounts)
+		return fmt.Errorf("futures replay: decode %s: %w", effectID, err)
+	}
+	if err := f.sendFill(e.EffectID, p.Legs, p.Fees); err != nil {
+		f.blockAccounts(e.Accounts)
+		f.markBlocked(e.EffectID, err.Error())
+		return fmt.Errorf("futures replay: %s still unproven: %w", effectID, err)
+	}
+	f.markApplied(e.EffectID, e.Accounts)
+	return nil
+}
+
 // Recover replays every unresolved journal row with its stored payload and
 // effect ID, then rebuilds the blocked set from the rows that remain open. A
 // row that still cannot be applied stays blocked for operator reconciliation.

@@ -309,6 +309,44 @@ func TestJournaledRestartReplaysPendingRowWithStoredPayload(t *testing.T) {
 	}
 }
 
+func TestJournaledReplayEffectClearsBlockOnlyAfterProof(t *testing.T) {
+	pool := journalTestPool(t)
+	fb := newFakeFillBackend(t)
+	fb.alwaysErr = true
+	trades := []*models.Trade{batchTrade("t-replay-1", "buyer", "seller", 1)}
+	effectID := batchEffectID(trades)
+	payload, fp, err := encodeIntent(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := settlejournal.New(pool).Begin(context.Background(), effectID, []string{"buyer", "seller"}, fp, payload); err != nil {
+		t.Fatal(err)
+	}
+	_, restarted := journaledFixture(t, pool, "buyer", "seller")
+	if err := restarted.Recover(context.Background()); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if err := restarted.ReplayEffect(context.Background(), effectID); err == nil {
+		t.Fatal("replay while backend is failing must be refused")
+	}
+	if !restarted.AccountBlocked("buyer") {
+		t.Fatal("buyer must stay blocked while unproven")
+	}
+	fb.alwaysErr = false
+	if err := restarted.ReplayEffect(context.Background(), effectID); err != nil {
+		t.Fatalf("replay after backend recovers: %v", err)
+	}
+	if got := rowState(t, pool, effectID); got != settlejournal.StateApplied {
+		t.Errorf("state = %s, want applied", got)
+	}
+	if restarted.AccountBlocked("buyer") || restarted.AccountBlocked("seller") {
+		t.Error("accounts must unblock once the row is applied")
+	}
+	if err := restarted.ReplayEffect(context.Background(), effectID); err == nil {
+		t.Error("replay of an applied effect must be refused")
+	}
+}
+
 func TestJournaledRecoverKeepsUnprovableRowBlocked(t *testing.T) {
 	pool := journalTestPool(t)
 	fb := newFakeFillBackend(t)
