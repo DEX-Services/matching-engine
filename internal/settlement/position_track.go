@@ -81,3 +81,31 @@ func (f *FuturesSettlement) RestorePositions(snaps []PositionSnapshot) {
 		}
 	}
 }
+
+// ApplyRepairedPositions sets or removes positions that recovery rebuilt from
+// the settlement journal, and marks them changed so the next flush makes the
+// repair durable.
+func (f *FuturesSettlement) ApplyRepairedPositions(snaps []PositionSnapshot) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range snaps {
+		if s.Closed {
+			delete(f.positions, s.Key)
+		} else {
+			cp := s.Position
+			f.positions[s.Key] = &cp
+		}
+		f.touchPosition(s.Key)
+	}
+}
+
+// SetVersionFloor makes every later position change carry a version above
+// floor, so a restarted engine's writes are never rejected as older than
+// stored rows (including tombstones of closed positions).
+func (f *FuturesSettlement) SetVersionFloor(floor uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if floor > f.posVer {
+		f.posVer = floor
+	}
+}

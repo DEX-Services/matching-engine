@@ -16,6 +16,7 @@ import (
 	"github.com/dex/matching-engine/internal/backendclient"
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 	"github.com/dex/matching-engine/internal/recovery"
 	"github.com/dex/matching-engine/internal/risk"
 	"github.com/dex/matching-engine/internal/settlement"
@@ -116,6 +117,39 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		m.fail(meta, "cannot prove state covers settled fills: "+err.Error())
 		return
 	}
+	// A crash between a settlement's commit and the next durable flush leaves
+	// the store one or more effects behind. Bring it forward from the journal
+	// when every missing effect is proven applied and recorded its post-fill
+	// state; otherwise keep trading held.
+	var repair *recovery.Repair
+	symbolOf := map[string]recoverKey{}
+	for _, o := range snap.Orders {
+		symbolOf[o.ID] = recoverKey{o.Symbol, o.Market}
+	}
+	if len(missing) > 0 {
+		all, aerr := m.store.MissingFills(ctx, 100000)
+		if aerr != nil {
+			m.fail(meta, "cannot list unrecorded fills: "+aerr.Error())
+			return
+		}
+		effects, eerr := m.store.EffectsForTrades(ctx, all)
+		if eerr != nil {
+			m.fail(meta, "cannot read journal effects for unrecorded fills: "+eerr.Error())
+			return
+		}
+		conv := make([]recovery.Effect, 0, len(effects))
+		for _, e := range effects {
+			conv = append(conv, recovery.Effect{ID: e.ID, State: e.State, Payload: e.Payload})
+		}
+		r := recovery.RepairFromJournal(snap, all, conv)
+		if len(r.Issues) > 0 {
+			m.fail(meta, "state store is behind settlement and cannot be repaired: "+strings.Join(r.Issues, "; "))
+			return
+		}
+		repair = &r
+		snap = r.Snapshot
+		missing = nil
+	}
 	rows, err := m.store.JournalRows(ctx)
 	if err != nil {
 		m.fail(meta, "cannot read settlement journal: "+err.Error())
@@ -135,17 +169,6 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 	for _, l := range locks {
 		backendLocks[risk.ReservedKey{Account: l.UserID, Market: models.MarketType(l.Market), Asset: l.Asset}] = l.Locked
 	}
-	// The backend stores 6 decimals; compare the engine's amounts at that scale.
-	engineRes := map[risk.ReservedKey]fixedpoint.Fixed{}
-	for k, v := range snap.Reservations {
-		if t, terr := backendclient.FromRawUnits(backendclient.ToRawUnits(v)); terr == nil {
-			v = t
-		}
-		if v.IsPositive() {
-			engineRes[k] = v
-		}
-	}
-	snap.Reservations = engineRes
 
 	rep := recovery.Reconcile(recovery.Input{
 		Fresh: meta.Fresh, JournalRows: rows, MissingFills: missing,
@@ -155,6 +178,16 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 	// Positions are restored unless the store itself is proven stale; a global
 	// issue keeps trading closed either way.
 	m.fut.RestorePositions(snap.Positions)
+	if repair != nil {
+		// Make the repair durable on the next flush, together with the trades it
+		// accounts for, so a second crash does not repeat the repair differently.
+		m.fut.ApplyRepairedPositions(repair.Positions)
+		for _, st := range repair.Orders {
+			k := symbolOf[st.ID]
+			m.store.Collect(k.symbol, k.market, []orderbook.OrderState{st}, nil)
+		}
+		m.store.Collect("", "", nil, repair.TradeIDs)
+	}
 
 	byBook := map[recoverKey][]*models.Order{}
 	for _, o := range snap.Orders {
@@ -173,10 +206,9 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		}
 		restoredOrders += len(orders)
 	}
-	for rk, v := range snap.Reservations {
-		if !rep.Restorable[rk.Account] {
-			continue
-		}
+	// The reservation of a restored account is the backend's lock: the figure
+	// that was just proven to match what the restored orders hold.
+	for rk, v := range rep.RestoreLocks {
 		if err := m.led.RestoreReservation(rk.Account, rk.Market, rk.Asset, v); err != nil {
 			restoreErrs = append(restoreErrs, fmt.Sprintf("reservation %v: %v", rk, err))
 		}
@@ -194,15 +226,7 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		if !rep.Restorable[rk.Account] {
 			continue
 		}
-		if g, terr := backendclient.FromRawUnits(backendclient.ToRawUnits(got)); terr == nil {
-			got = g
-		}
-		want := backendLocks[rk]
-		diff := got.Sub(want)
-		if diff.IsNegative() {
-			diff = diff.Neg()
-		}
-		if diff.GreaterThan(m.tolerance) {
+		if want := backendLocks[rk]; got != want {
 			restoreErrs = append(restoreErrs, fmt.Sprintf("ledger reservation %v=%s differs from backend lock %s after restore", rk, got, want))
 		}
 	}
@@ -315,7 +339,7 @@ func (m *recoveryManager) persistAfter(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rec := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
 		next(rec, r)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := m.flush(ctx); err != nil {
 			http.Error(w, "order processed but state could not be made durable; trading is held; retry with the same clientOrderId", http.StatusServiceUnavailable)

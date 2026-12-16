@@ -231,7 +231,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		for _, t := range trades {
 			tradeIDs = append(tradeIDs, t.ID)
 		}
-		if err := f.journalBegin(effectID, accounts, tradeIDs, tx.legs, tx.fees); err != nil {
+		if err := f.journalBegin(effectID, accounts, tradeIDs, f.capturePost(trades, accounts, symbol), tx.legs, tx.fees); err != nil {
 			snapshot.rollback(tx.txn)
 			return 0, err
 		}

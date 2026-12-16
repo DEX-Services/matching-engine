@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -430,5 +431,81 @@ func TestFailedStateWriteHoldsTradingAndNeverReportsSuccess(t *testing.T) {
 	}
 	if w.Body.String() != `{"status":"filled"}` {
 		t.Fatalf("body = %q", w.Body.String())
+	}
+}
+
+// The engine settles a fill, then dies before the next durable flush: the
+// journal knows the fill, the state store does not. Recovery must bring the
+// store forward from the journal and end with exactly the state the dead
+// process held in memory.
+func TestStartupRepairsStoreBehindSettlementFromJournal(t *testing.T) {
+	pool := recPool(t)
+	p1 := newRecProc(t, pool, &fakeLocks{})
+	p1.fund(t, "mk", "10000")
+	p1.fund(t, "tk", "10000")
+	p1.limit(t, "ask1", "mk", models.Sell, "50000", "1", models.Limit)
+	if err := p1.store.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if trades := p1.limit(t, "buy1", "tk", models.Buy, "50000", "0.4", models.IOC); len(trades) != 1 {
+		t.Fatalf("trades = %d", len(trades))
+	}
+	p1.fut.WaitFinalized() // journal row applied; the state store was NOT flushed
+
+	wantBook, wantPos := p1.book(t), p1.positions()
+	locks := &fakeLocks{locks: map[risk.ReservedKey]fixedpoint.Fixed{
+		{Account: "mk", Market: models.Futures, Asset: "BI2XUSD"}: p1.led.Reserved("mk", models.Futures, "BI2XUSD"),
+	}}
+	wantMK := p1.acct(t, "mk")
+
+	p2 := newRecProc(t, pool, locks)
+	p2.backfill(t, map[string]string{"mk": wantMK[0], "tk": p1.acct(t, "tk")[0]})
+	p2.mgr.Run(context.Background(), p2.meta)
+
+	if !p2.gate.verified.Load() {
+		t.Fatalf("a recoverable gap must not hold trading: %+v", p2.gate.snapshot()["detail"])
+	}
+	if got := p2.book(t); len(got) != 1 || got[0] != wantBook[0] || got[0].Remaining != "0.6" {
+		t.Fatalf("book = %v, want %v", got, wantBook)
+	}
+	if got := p2.positions(); got["mk"] != wantPos["mk"] || got["tk"] != wantPos["tk"] {
+		t.Fatalf("positions = %v, want %v", got, wantPos)
+	}
+	if missing, err := p2.store.MissingFills(context.Background(), 10); err != nil || len(missing) != 0 {
+		t.Fatalf("repair was not made durable: missing=%v err=%v", missing, err)
+	}
+
+	// A second restart finds the repaired store complete and needs no repair.
+	p3 := newRecProc(t, pool, locks)
+	p3.backfill(t, map[string]string{"mk": wantMK[0], "tk": p1.acct(t, "tk")[0]})
+	p3.mgr.Run(context.Background(), p3.meta)
+	if !p3.gate.verified.Load() || len(p3.book(t)) != 1 || p3.positions()["tk"] != wantPos["tk"] {
+		t.Fatalf("second restart: verified=%v book=%v positions=%v", p3.gate.verified.Load(), p3.book(t), p3.positions())
+	}
+}
+
+func TestStartupHoldsWhenMissingEffectIsNotProvenApplied(t *testing.T) {
+	pool := recPool(t)
+	p1 := newRecProc(t, pool, &fakeLocks{})
+	locks := restingScenario(t, p1)
+
+	j := settlejournal.New(pool)
+	payload := `{"legs":[],"fees":[],"trade_ids":["trade-unproven"],"post":{"orders":[],"positions":[]}}`
+	if _, _, err := j.Begin(context.Background(), "settle-batch:unproven", []string{"mk", "tk"}, "fp", payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.MarkBlocked(context.Background(), "settle-batch:unproven", "backend outcome unknown"); err != nil {
+		t.Fatal(err)
+	}
+
+	p2 := newRecProc(t, pool, locks)
+	p2.backfill(t, map[string]string{"mk": "8000", "tk": "8000"})
+	p2.mgr.Run(context.Background(), p2.meta)
+	if p2.gate.tradingOpen() {
+		t.Fatal("an effect whose backend outcome is unproven must keep trading held")
+	}
+	issues := p2.gate.snapshot()["detail"].(gateStatus).GlobalIssues
+	if len(issues) == 0 || !strings.Contains(strings.Join(issues, ";"), "unproven") {
+		t.Fatalf("issues = %v", issues)
 	}
 }

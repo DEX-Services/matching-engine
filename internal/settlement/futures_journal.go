@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dex/matching-engine/internal/backendclient"
+	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/settlejournal"
 )
@@ -97,6 +98,30 @@ type intentPayload struct {
 	Legs     []backendclient.FillLeg `json:"legs"`
 	Fees     []backendclient.FillFee `json:"fees"`
 	TradeIDs []string                `json:"trade_ids,omitempty"`
+	// Post is the state of the orders and positions this effect leaves behind.
+	// Recovery applies it to a state store that is missing the effect, so an
+	// engine that died after the backend committed can be repaired from
+	// evidence instead of being held.
+	Post *PostState `json:"post,omitempty"`
+}
+
+// PostState is the order and position state after an effect.
+type PostState struct {
+	Orders    []PostOrder    `json:"orders"`
+	Positions []PostPosition `json:"positions"`
+}
+
+// PostOrder is an order's fill state after an effect.
+type PostOrder struct {
+	ID     string             `json:"id"`
+	Filled fixedpoint.Fixed   `json:"filled"`
+	Status models.OrderStatus `json:"status"`
+}
+
+// PostPosition is a position after an effect. Position is nil when closed.
+type PostPosition struct {
+	Key      string    `json:"key"`
+	Position *Position `json:"position,omitempty"`
 }
 
 // batchEffectID derives a stable effect ID from the trade IDs of the batch, so
@@ -111,13 +136,13 @@ func batchEffectID(trades []*models.Trade) string {
 }
 
 func encodeIntent(legs []backendclient.FillLeg, fees []backendclient.FillFee) (payload, fingerprint string, err error) {
-	return encodeIntentWithTrades(legs, fees, nil)
+	return encodeIntentWithTrades(legs, fees, nil, nil)
 }
 
 // encodeIntentWithTrades also records the trade IDs the effect settles, so a
 // restart can prove that the restored order state includes every settled fill.
-func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.FillFee, tradeIDs []string) (payload, fingerprint string, err error) {
-	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees, TradeIDs: tradeIDs})
+func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.FillFee, tradeIDs []string, post *PostState) (payload, fingerprint string, err error) {
+	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees, TradeIDs: tradeIDs, Post: post})
 	if err != nil {
 		return "", "", err
 	}
@@ -128,8 +153,8 @@ func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.F
 // journalBegin durably records the intent. It is called after the in-memory
 // legs are built and before the ledger commit. An existing row for the effect
 // means this batch was already settled or is in progress, so it is refused.
-func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, tradeIDs []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
-	payload, fp, err := encodeIntentWithTrades(legs, fees, tradeIDs)
+func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, tradeIDs []string, post *PostState, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
+	payload, fp, err := encodeIntentWithTrades(legs, fees, tradeIDs, post)
 	if err != nil {
 		return fmt.Errorf("futures journal encode: %w", err)
 	}
@@ -288,4 +313,60 @@ func (f *FuturesSettlement) Recover(ctx context.Context) error {
 		f.markApplied(e.EffectID, e.Accounts)
 	}
 	return nil
+}
+
+// DecodeIntent reads the trade IDs and post-effect state out of a journaled
+// intent. Rows written before post state was recorded return a nil PostState.
+func DecodeIntent(payload string) (tradeIDs []string, post *PostState, err error) {
+	var p intentPayload
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return nil, nil, fmt.Errorf("decode settlement intent: %w", err)
+	}
+	return p.TradeIDs, p.Post, nil
+}
+
+// capturePost records the state the batch leaves behind: each order's fill
+// after all the batch's trades, and each touched account's position. It runs
+// after the positions were updated in memory and before the ledger commit, with
+// settleMu held, so the positions are exactly the batch's result.
+func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []string, symbol string) *PostState {
+	filled := map[string]fixedpoint.Fixed{}
+	orders := map[string]*models.Order{}
+	var ids []string
+	for _, t := range trades {
+		for _, o := range []*models.Order{t.BuyOrder, t.SellOrder} {
+			if _, ok := orders[o.ID]; !ok {
+				orders[o.ID] = o
+				filled[o.ID] = o.Filled
+				ids = append(ids, o.ID)
+			}
+			filled[o.ID] = filled[o.ID].Add(t.Quantity)
+		}
+	}
+	post := &PostState{}
+	for _, id := range ids {
+		o := orders[id]
+		st := models.StatusPartiallyFilled
+		if !o.Quantity.GreaterThan(filled[id]) {
+			st = models.StatusFilled
+		}
+		post.Orders = append(post.Orders, PostOrder{ID: id, Filled: filled[id], Status: st})
+	}
+	seen := map[string]bool{}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for _, a := range accounts {
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		key := a + ":" + symbol
+		pp := PostPosition{Key: key}
+		if pos, ok := f.positions[key]; ok {
+			cp := *pos
+			pp.Position = &cp
+		}
+		post.Positions = append(post.Positions, pp)
+	}
+	return post
 }

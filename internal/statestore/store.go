@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
@@ -183,23 +184,21 @@ func (s *Store) requeue(orders map[string]pendingOrder, trades map[string]struct
 }
 
 func (s *Store) write(ctx context.Context, orders map[string]pendingOrder, trades map[string]struct{}, resv []risk.ReservedSnapshot, pos []settlement.PositionSnapshot) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("statestore begin: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
+	// Every statement is queued in one batch so a flush costs a constant number
+	// of round trips however many orders it carries.
+	batch := &pgx.Batch{}
 	for id, o := range orders {
 		var raw []byte
 		open := o.state.Order != nil
 		account := ""
 		if open {
+			var err error
 			if raw, err = json.Marshal(o.state.Order); err != nil {
 				return fmt.Errorf("statestore encode order %s: %w", id, err)
 			}
 			account = o.state.Order.AccountID
 		}
-		if _, err := tx.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO engine_state_orders (order_id, symbol, market, account_id, open, order_json, ver)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
 			ON CONFLICT (order_id) DO UPDATE
@@ -207,41 +206,48 @@ func (s *Store) write(ctx context.Context, orders map[string]pendingOrder, trade
 			       account_id = CASE WHEN EXCLUDED.open THEN EXCLUDED.account_id ELSE engine_state_orders.account_id END,
 			       ver = EXCLUDED.ver
 			 WHERE EXCLUDED.ver > engine_state_orders.ver`,
-			id, o.sym, string(o.mkt), account, open, nullable(raw), int64(o.ver)); err != nil {
-			return fmt.Errorf("statestore order %s: %w", id, err)
-		}
+			id, o.sym, string(o.mkt), account, open, nullable(raw), int64(o.ver))
 	}
 	for _, p := range pos {
 		var raw []byte
 		if !p.Closed {
+			var err error
 			if raw, err = json.Marshal(p.Position); err != nil {
 				return fmt.Errorf("statestore encode position %s: %w", p.Key, err)
 			}
 		}
-		if _, err := tx.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO engine_state_positions (pos_key, closed, pos_json, ver) VALUES ($1,$2,$3,$4)
 			ON CONFLICT (pos_key) DO UPDATE SET closed = EXCLUDED.closed, pos_json = EXCLUDED.pos_json, ver = EXCLUDED.ver
 			 WHERE EXCLUDED.ver > engine_state_positions.ver`,
-			p.Key, p.Closed, nullable(raw), int64(p.Ver)); err != nil {
-			return fmt.Errorf("statestore position %s: %w", p.Key, err)
-		}
+			p.Key, p.Closed, nullable(raw), int64(p.Ver))
 	}
 	for _, r := range resv {
-		if _, err := tx.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO engine_state_reservations (account_id, market, asset, amount, ver) VALUES ($1,$2,$3,$4,$5)
 			ON CONFLICT (account_id, market, asset) DO UPDATE SET amount = EXCLUDED.amount, ver = EXCLUDED.ver
 			 WHERE EXCLUDED.ver > engine_state_reservations.ver`,
-			r.Key.Account, string(r.Key.Market), r.Key.Asset, r.Amount.String(), int64(r.Ver)); err != nil {
-			return fmt.Errorf("statestore reservation: %w", err)
-		}
+			r.Key.Account, string(r.Key.Market), r.Key.Asset, r.Amount.String(), int64(r.Ver))
 	}
 	for id := range trades {
-		if _, err := tx.Exec(ctx, `INSERT INTO engine_state_fills (trade_id) VALUES ($1) ON CONFLICT DO NOTHING`, id); err != nil {
-			return fmt.Errorf("statestore fill %s: %w", id, err)
+		batch.Queue(`INSERT INTO engine_state_fills (trade_id) VALUES ($1) ON CONFLICT DO NOTHING`, id)
+	}
+	batch.Queue(`UPDATE engine_state_meta SET last_flush_at = now() WHERE id = 1`)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("statestore begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	br := tx.SendBatch(ctx, batch)
+	for i := 0; i < batch.Len(); i++ {
+		if _, err := br.Exec(); err != nil {
+			br.Close()
+			return fmt.Errorf("statestore write: %w", err)
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE engine_state_meta SET last_flush_at = now() WHERE id = 1`); err != nil {
-		return fmt.Errorf("statestore meta: %w", err)
+	if err := br.Close(); err != nil {
+		return fmt.Errorf("statestore write: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("statestore commit: %w", err)
@@ -275,6 +281,28 @@ func (s *Store) Begin(ctx context.Context) (Meta, error) {
 		RETURNING generation, (xmax = 0)`).Scan(&gen, &inserted)
 	if err != nil {
 		return Meta{}, fmt.Errorf("statestore begin generation: %w", err)
+	}
+	// Versions only increase across restarts. Without this a new process would
+	// start counting from zero and every write would be rejected as older than
+	// the row it replaces.
+	var floor int64
+	if err := s.pool.QueryRow(ctx, `
+		SELECT GREATEST(
+		  COALESCE((SELECT max(ver) FROM engine_state_orders), 0),
+		  COALESCE((SELECT max(ver) FROM engine_state_positions), 0),
+		  COALESCE((SELECT max(ver) FROM engine_state_reservations), 0))`).Scan(&floor); err != nil {
+		return Meta{}, fmt.Errorf("statestore version floor: %w", err)
+	}
+	s.mu.Lock()
+	if uint64(floor) > s.ver {
+		s.ver = uint64(floor)
+	}
+	s.mu.Unlock()
+	if s.led != nil {
+		s.led.SetVersionFloor(uint64(floor))
+	}
+	if s.fut != nil {
+		s.fut.SetVersionFloor(uint64(floor))
 	}
 	return Meta{Fresh: inserted, Generation: gen}, nil
 }

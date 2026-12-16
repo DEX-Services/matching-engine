@@ -97,3 +97,13 @@ func (l *Ledger) AllReserved() map[ReservedKey]fixedpoint.Fixed {
 	}
 	return out
 }
+
+// SetVersionFloor makes every later change carry a version above floor, so a
+// restarted engine's writes are never rejected as older than stored rows.
+func (l *Ledger) SetVersionFloor(floor uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if floor > l.ver {
+		l.ver = floor
+	}
+}

@@ -238,3 +238,66 @@ func TestCloseAccountClosesOnlyThatAccount(t *testing.T) {
 		t.Fatal("other account's reservation changed")
 	}
 }
+
+// A restarted process counts versions from zero. Its writes must still replace
+// the rows the previous process left, not be discarded as older.
+func TestVersionsContinueAcrossRestart(t *testing.T) {
+	pool := testpg.Open(t, settlejournal.Schema+Schema)
+	ctx := context.Background()
+
+	led1 := risk.NewLedger()
+	fut1 := settlement.NewFuturesSettlement(led1, nil, nil, nil)
+	s1 := New(pool, led1, fut1)
+	if _, err := s1.Begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := led1.Deposit("alice", models.Futures, "BI2XUSD", fx(t, "100")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ { // push every version counter well above zero
+		if err := led1.Reserve("alice", models.Futures, "BI2XUSD", fx(t, "1")); err != nil {
+			t.Fatal(err)
+		}
+		o := restingOrder(t, "o1", "alice")
+		s1.Collect("BTC-BI2XUSD", models.Futures, []orderbook.OrderState{{ID: "o1", Order: o}}, nil)
+		if err := s1.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// New process: empty counters, same database.
+	led2 := risk.NewLedger()
+	fut2 := settlement.NewFuturesSettlement(led2, nil, nil, nil)
+	s2 := New(pool, led2, fut2)
+	if _, err := s2.Begin(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newer := restingOrder(t, "o1", "alice")
+	newer.Filled = fx(t, "0.45")
+	s2.Collect("BTC-BI2XUSD", models.Futures, []orderbook.OrderState{{ID: "o1", Order: newer}}, nil)
+	if err := led2.Deposit("alice", models.Futures, "BI2XUSD", fx(t, "100")); err != nil {
+		t.Fatal(err)
+	}
+	if err := led2.Reserve("alice", models.Futures, "BI2XUSD", fx(t, "77")); err != nil {
+		t.Fatal(err)
+	}
+	fut2.ApplyRepairedPositions([]settlement.PositionSnapshot{{Key: "alice:BTC-BI2XUSD", Position: settlement.Position{
+		AccountID: "alice", Symbol: "BTC-BI2XUSD", Side: models.Buy, Size: fx(t, "1"), EntryPrice: fx(t, "1"), Margin: fx(t, "1"), Leverage: 10}}})
+	if err := s2.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := s2.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Orders) != 1 || snap.Orders[0].Filled != fx(t, "0.45") {
+		t.Fatalf("the restarted process's order write was discarded: %+v", snap.Orders)
+	}
+	if got := snap.Reservations[risk.ReservedKey{Account: "alice", Market: models.Futures, Asset: "BI2XUSD"}]; got != fx(t, "77") {
+		t.Fatalf("the restarted process's reservation write was discarded: %v", snap.Reservations)
+	}
+	if len(snap.Positions) != 1 {
+		t.Fatalf("the restarted process's position write was discarded: %+v", snap.Positions)
+	}
+}

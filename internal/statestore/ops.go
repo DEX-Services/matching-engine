@@ -55,3 +55,35 @@ func (s *Store) CloseAccount(ctx context.Context, account string) (orders int, e
 	}
 	return int(tag.RowsAffected()), nil
 }
+
+// JournalEffect is a settlement journal row, as read for recovery.
+type JournalEffect struct {
+	ID      string
+	State   string
+	Payload string
+}
+
+// EffectsForTrades returns, oldest first, every non-aborted journal effect that
+// settles at least one of the given trades.
+func (s *Store) EffectsForTrades(ctx context.Context, tradeIDs []string) ([]JournalEffect, error) {
+	if len(tradeIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT effect_id, state, payload FROM settlement_journal
+		 WHERE state <> 'aborted' AND COALESCE(payload::jsonb -> 'trade_ids', '[]'::jsonb) ?| $1::text[]
+		 ORDER BY created_at, effect_id`, tradeIDs)
+	if err != nil {
+		return nil, fmt.Errorf("statestore effects for trades: %w", err)
+	}
+	defer rows.Close()
+	var out []JournalEffect
+	for rows.Next() {
+		var e JournalEffect
+		if err := rows.Scan(&e.ID, &e.State, &e.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
