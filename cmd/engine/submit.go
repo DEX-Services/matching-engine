@@ -492,6 +492,12 @@ func validateClientOrderID(id string) error {
 }
 
 func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
+	// Admission gate: an account whose settlement outcome is uncertain may not
+	// reserve funds or match until reconciliation clears it. This runs before
+	// any reservation, so nothing is locked for a blocked account.
+	if d.futuresSettlement != nil && d.futuresSettlement.AccountBlocked(o.AccountID) {
+		return rejectPipeline(d, o, "account blocked pending settlement reconciliation", http.StatusConflict, settlement.ErrAccountBlocked)
+	}
 	// Market-order slippage protection: an optional slippageBps value caps
 	// how far a market order may walk the book from the best opposite quote
 	// at submission time. Without this, a market order against a thin book

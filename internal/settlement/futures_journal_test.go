@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/risk"
 	"github.com/dex/matching-engine/internal/settlejournal"
+	"github.com/dex/matching-engine/internal/testpg"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -87,26 +87,7 @@ func (fb *fakeFillBackend) snapshot() []fillRequestRecord {
 // refuse any DSN that points at the live dexdb database.
 func journalTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("DEX_TEMP_PG_URL")
-	if dsn == "" {
-		t.Skip("DEX_TEMP_PG_URL not set; skipping real-PostgreSQL settlement journal test")
-	}
-	if strings.Contains(dsn, "/dexdb") {
-		t.Fatal("DEX_TEMP_PG_URL points at live dexdb; refusing to run")
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS settlement_journal`); err != nil {
-		t.Fatalf("drop: %v", err)
-	}
-	if _, err := pool.Exec(ctx, settlejournal.Schema); err != nil {
-		t.Fatalf("schema: %v", err)
-	}
-	return pool
+	return testpg.Open(t, settlejournal.Schema)
 }
 
 func journaledFixture(t *testing.T, pool *pgxpool.Pool, funded ...string) (*risk.Ledger, *FuturesSettlement) {
@@ -228,6 +209,12 @@ func TestJournaledExhaustedRetriesBlockOnlyAffectedAccounts(t *testing.T) {
 	}
 	if _, err := f.SettleBatch([]*models.Trade{batchTrade("t-block-2", "buyer", "other-seller", 1)}); err == nil {
 		t.Error("settlement for a blocked account was accepted")
+	}
+	if !f.AccountBlocked("buyer") || !f.AccountBlocked("seller") {
+		t.Error("affected accounts must report AccountBlocked for admission")
+	}
+	if f.AccountBlocked("unrelated-trader") {
+		t.Error("unrelated account must not be blocked")
 	}
 	fb.mu.Lock()
 	fb.alwaysErr = false

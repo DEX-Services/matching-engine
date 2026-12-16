@@ -52,6 +52,15 @@ func (f *FuturesSettlement) BlockedAccounts() []string {
 	return out
 }
 
+// AccountBlocked reports whether the account is refused for new trading until
+// settlement reconciliation resolves its uncertain effect.
+func (f *FuturesSettlement) AccountBlocked(account string) bool {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	_, ok := f.blocked[account]
+	return ok
+}
+
 func (f *FuturesSettlement) checkNotBlocked(accounts []string) error {
 	f.blockedMu.Lock()
 	defer f.blockedMu.Unlock()

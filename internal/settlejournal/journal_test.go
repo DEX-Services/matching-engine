@@ -2,10 +2,9 @@ package settlejournal
 
 import (
 	"context"
-	"os"
-	"strings"
 	"testing"
 
+	"github.com/dex/matching-engine/internal/testpg"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -13,26 +12,7 @@ import (
 // It refuses the live database name so the tests can never touch dexdb.
 func openTempPG(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("DEX_TEMP_PG_URL")
-	if dsn == "" {
-		t.Skip("DEX_TEMP_PG_URL not set; skipping PostgreSQL journal tests")
-	}
-	if strings.Contains(dsn, "/dexdb") {
-		t.Fatal("refusing to run against live dexdb")
-	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	if _, err := pool.Exec(ctx, `DROP TABLE IF EXISTS settlement_journal`); err != nil {
-		t.Fatalf("drop: %v", err)
-	}
-	if _, err := pool.Exec(ctx, Schema); err != nil {
-		t.Fatalf("schema: %v", err)
-	}
-	return pool
+	return testpg.Open(t, Schema)
 }
 
 func TestJournalBeginIsIdempotentAndFingerprintChecked(t *testing.T) {
