@@ -36,8 +36,8 @@ import (
 	"github.com/dex/matching-engine/internal/pricing"
 	"github.com/dex/matching-engine/internal/risk"
 	"github.com/dex/matching-engine/internal/risk_admin"
-	"github.com/dex/matching-engine/internal/settlement"
 	"github.com/dex/matching-engine/internal/settlejournal"
+	"github.com/dex/matching-engine/internal/settlement"
 	"github.com/dex/matching-engine/internal/volsurface"
 	"github.com/dex/matching-engine/internal/ws"
 	"github.com/dex/matching-engine/internal/wsauth"
@@ -551,6 +551,27 @@ func main() {
 			return
 		}
 		fmt.Fprintf(w, "replayed %s\n", id)
+	}))
+	// Operator acknowledgement of restart reconciliation. Trading stays held
+	// after every restart (see recoveryGate). Refused while the journal still
+	// blocks any account, or before the balance backfill has completed.
+	mux.HandleFunc("/admin/recovery/ack", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
+		reason := r.URL.Query().Get("reason")
+		if reason == "" {
+			http.Error(w, "reason required", http.StatusBadRequest)
+			return
+		}
+		if !recoveryGateRef.ready.Load() {
+			http.Error(w, "balance recovery not complete", http.StatusConflict)
+			return
+		}
+		if blocked := futuresSettlement.BlockedAccounts(); len(blocked) > 0 {
+			http.Error(w, "accounts still blocked by unresolved settlement: "+strings.Join(blocked, ","), http.StatusConflict)
+			return
+		}
+		recoveryGateRef.acked.Store(true)
+		slog.Warn("recovery: trading acknowledged by operator", "reason", reason)
+		fmt.Fprintln(w, "trading acknowledged")
 	}))
 	mux.HandleFunc("/admin/halt", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		sym, mkt := r.URL.Query().Get("symbol"), r.URL.Query().Get("market")
@@ -1232,7 +1253,8 @@ func main() {
 	// a goroutine indefinitely. WriteTimeout is intentionally NOT set: /ws
 	// is a long-lived streaming connection that must not be cut off by a
 	// fixed write deadline.
-	recovery := &recoveryGate{next: mux}
+	recovery := &recoveryGate{next: mux, requireAck: backend.Enabled() || connectedPostgres}
+	recoveryGateRef = recovery
 	recovery.ready.Store(!backend.Enabled())
 	// ENGINE_HTTP_ADDR lets tests and isolated runs bind their own port;
 	// production keeps the default :8080.
