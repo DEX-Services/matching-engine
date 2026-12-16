@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+
+	"github.com/shopspring/decimal"
 	"sync"
 	"time"
 
@@ -225,6 +227,35 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	// The complete intent is persisted before the in-memory commit, so a crash
 	// after this point can be replayed under the same effect ID.
 	effectID := ""
+	taker := trades[0].BuyOrder
+	if taker.ID != trades[0].TakerOrderID {
+		taker = trades[0].SellOrder
+	}
+	journalRelease := journaled && taker.Type == models.FOK && taker.FOKReservation.IsPositive()
+	if journalRelease {
+		unused, err := decimal.NewFromString(backendclient.ToRawUnits(taker.FOKReservation))
+		if err != nil {
+			snapshot.rollback(tx.txn)
+			return 0, err
+		}
+		for _, leg := range tx.legs {
+			if leg.UserID == taker.AccountID && leg.Asset == taker.FOKReservationAsset && leg.Op == "settle_locked" {
+				amount, err := decimal.NewFromString(leg.Amount)
+				if err != nil {
+					snapshot.rollback(tx.txn)
+					return 0, err
+				}
+				unused = unused.Sub(amount)
+			}
+		}
+		if unused.IsNegative() {
+			snapshot.rollback(tx.txn)
+			return 0, fmt.Errorf("futures FOK settlement exceeds the taker reservation")
+		}
+		if unused.IsPositive() {
+			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: taker.AccountID, Market: string(models.Futures), Asset: taker.FOKReservationAsset, Op: "unlock", Amount: unused.String()})
+		}
+	}
 	if journaled {
 		effectID = batchEffectID(trades)
 		tradeIDs := make([]string, 0, len(trades))
@@ -248,6 +279,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		return len(trades) - 1, fmt.Errorf("futures: commit settlement: %w", err)
 	}
 	tx.commit()
+	taker.FOKReleaseJournaled = journalRelease
 	if journaled {
 		f.finalizeFill(effectID, accounts, tx.legs, tx.fees)
 	}

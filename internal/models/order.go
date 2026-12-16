@@ -170,6 +170,11 @@ type Order struct {
 	// such orders bypass pre-trade risk checks (the position is already open).
 	InternalLiquidation bool `json:"-"`
 
+	// Submission reservation carried into atomic FOK settlement.
+	FOKReservationAsset string           `json:"-"`
+	FOKReservation      fixedpoint.Fixed `json:"-"`
+	FOKReleaseJournaled bool             `json:"-"`
+
 	// GroupID links a take-profit or stop-loss order back to the attached
 	// order group it protects (see internal/attached). Empty for ordinary
 	// orders. GroupRole distinguishes which leg this order is, so the OCO

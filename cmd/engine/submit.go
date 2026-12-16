@@ -716,6 +716,10 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 	}
 
+	if o.Market == models.Futures && o.Type == models.FOK {
+		o.FOKReservationAsset, o.FOKReservation = resAsset, resAmount
+	}
+
 	// releaseOverReservation releases the difference between what was
 	// reserved (at the worst-case price) and what settlement actually
 	// debited (at fill prices), minus the reservation still needed for any
@@ -734,7 +738,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		overReserved := resAmount.Sub(filledDebit).Sub(restingReserved)
 		if overReserved.IsPositive() {
 			d.ledger.Release(o.AccountID, o.Market, resAsset, overReserved)
-			if d.backend.Enabled() {
+			if d.backend.Enabled() && !o.FOKReleaseJournaled {
 				// Idempotency key generated once here, outside Async's retry
 				// loop, and reused across every retry attempt of this one
 				// logical unlock (see UnlockIdempotent's doc comment).
