@@ -19,6 +19,9 @@ const (
 	StatePending = "pending"
 	StateApplied = "applied"
 	StateBlocked = "blocked"
+	// StateAborted means the intent was recorded but the in-memory settlement
+	// failed before any backend effect was sent, so it must never be replayed.
+	StateAborted = "aborted"
 )
 
 // ErrFingerprintMismatch means the same effect ID was journaled with different
@@ -36,7 +39,7 @@ CREATE TABLE IF NOT EXISTS settlement_journal (
     account_ids  TEXT[]      NOT NULL,
     fingerprint  TEXT        NOT NULL,
     payload      TEXT        NOT NULL,
-    state        TEXT        NOT NULL CHECK (state IN ('pending', 'applied', 'blocked')),
+    state        TEXT        NOT NULL CHECK (state IN ('pending', 'applied', 'blocked', 'aborted')),
     detail       TEXT,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -107,6 +110,12 @@ func (s *Store) MarkBlocked(ctx context.Context, effectID, detail string) error 
 	return s.transition(ctx, effectID, StateBlocked, detail)
 }
 
+// MarkAborted records that the settlement never committed in memory, so no
+// backend effect was sent and the entry must not be replayed.
+func (s *Store) MarkAborted(ctx context.Context, effectID, detail string) error {
+	return s.transition(ctx, effectID, StateAborted, detail)
+}
+
 func (s *Store) transition(ctx context.Context, effectID, state, detail string) error {
 	// An applied effect is terminal and must not be re-marked as blocked.
 	tag, err := s.pool.Exec(ctx, `
@@ -131,6 +140,36 @@ func (s *Store) transition(ctx context.Context, effectID, state, detail string) 
 		return nil
 	}
 	return fmt.Errorf("settlejournal: cannot move effect from %s to %s", cur, state)
+}
+
+// Entry is one journaled effect as stored.
+type Entry struct {
+	EffectID    string
+	Accounts    []string
+	Fingerprint string
+	Payload     string
+	State       string
+}
+
+// ListUnresolved returns every effect that is pending or blocked, oldest
+// first. Recovery replays these with their stored payload and effect ID.
+func (s *Store) ListUnresolved(ctx context.Context) ([]Entry, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT effect_id, account_ids, fingerprint, payload, state FROM settlement_journal
+		 WHERE state IN ('pending', 'blocked') ORDER BY created_at, effect_id`)
+	if err != nil {
+		return nil, fmt.Errorf("settlejournal list: %w", err)
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.EffectID, &e.Accounts, &e.Fingerprint, &e.Payload, &e.State); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // BlockedAccounts returns every account that appears in an unresolved

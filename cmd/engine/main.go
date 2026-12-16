@@ -37,6 +37,7 @@ import (
 	"github.com/dex/matching-engine/internal/risk"
 	"github.com/dex/matching-engine/internal/risk_admin"
 	"github.com/dex/matching-engine/internal/settlement"
+	"github.com/dex/matching-engine/internal/settlejournal"
 	"github.com/dex/matching-engine/internal/volsurface"
 	"github.com/dex/matching-engine/internal/ws"
 	"github.com/dex/matching-engine/internal/wsauth"
@@ -193,6 +194,23 @@ func main() {
 			}
 			if err := persistence.VerifySchema(ctx, pool); err != nil {
 				slog.Error("persistence schema verification failed; refusing to start", "err", err)
+				os.Exit(1)
+			}
+			if os.Getenv("ENGINE_APPLY_SCHEMA") == "1" {
+				if _, err := pool.Exec(ctx, settlejournal.Schema); err != nil {
+					slog.Error("settlement journal migration failed; refusing to start", "err", err)
+					os.Exit(1)
+				}
+			}
+			if err := settlejournal.VerifySchema(ctx, pool); err != nil {
+				slog.Error("settlement journal verification failed; refusing to start", "err", err)
+				os.Exit(1)
+			}
+			futuresSettlement.SetJournal(settlejournal.New(pool))
+			// Replay unresolved settlement effects before any order is accepted.
+			// Accounts whose outcome still cannot be proven stay blocked.
+			if err := futuresSettlement.Recover(ctx); err != nil {
+				slog.Error("settlement recovery failed; refusing to start", "err", err)
 				os.Exit(1)
 			}
 		}

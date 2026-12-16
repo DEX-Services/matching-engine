@@ -1,0 +1,246 @@
+package settlement
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/dex/matching-engine/internal/backendclient"
+	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/settlejournal"
+)
+
+// ErrAccountBlocked means a settlement touches an account whose earlier
+// backend outcome is uncertain. Trading for that account stays rejected until
+// recovery proves the outcome or an operator resolves the journal row.
+var ErrAccountBlocked = errors.New("futures settle: account blocked pending settlement reconciliation")
+
+// fillFinalizeAttempts bounds the in-process retries of the atomic fill call.
+// Every attempt reuses the same idempotency key, so a retry replays rather
+// than applies twice.
+const fillFinalizeAttempts = 5
+
+// SetJournal enables durable settlement journaling. Batches settled after this
+// call persist their complete intent before the in-memory commit and send one
+// atomic backend fill call under a stable effect ID.
+func (f *FuturesSettlement) SetJournal(j *settlejournal.Store) {
+	f.journal = j
+}
+
+// WaitFinalized blocks until every in-flight journaled finalization has
+// reached a durable outcome (applied or blocked). Tests and shutdown use it.
+func (f *FuturesSettlement) WaitFinalized() {
+	f.finalizers.Wait()
+}
+
+// BlockedAccounts returns the accounts currently refused for settlement.
+func (f *FuturesSettlement) BlockedAccounts() []string {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	out := make([]string, 0, len(f.blocked))
+	for a := range f.blocked {
+		out = append(out, a)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (f *FuturesSettlement) checkNotBlocked(accounts []string) error {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	for _, a := range accounts {
+		if _, ok := f.blocked[a]; ok {
+			return fmt.Errorf("%w: %s", ErrAccountBlocked, a)
+		}
+	}
+	return nil
+}
+
+func (f *FuturesSettlement) blockAccounts(accounts []string) {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	if f.blocked == nil {
+		f.blocked = make(map[string]struct{})
+	}
+	for _, a := range accounts {
+		f.blocked[a] = struct{}{}
+	}
+}
+
+func (f *FuturesSettlement) unblockAccounts(accounts []string) {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	for _, a := range accounts {
+		delete(f.blocked, a)
+	}
+}
+
+// intentPayload is the exact fill intent persisted before settlement. Replay
+// sends these legs and fees under the stored effect ID, never recomputed ones.
+type intentPayload struct {
+	Legs []backendclient.FillLeg `json:"legs"`
+	Fees []backendclient.FillFee `json:"fees"`
+}
+
+// batchEffectID derives a stable effect ID from the trade IDs of the batch, so
+// the same batch always maps to the same journal row and backend key.
+func batchEffectID(trades []*models.Trade) string {
+	ids := make([]string, 0, len(trades))
+	for _, t := range trades {
+		ids = append(ids, t.ID)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(ids, "|")))
+	return "settle-batch:" + hex.EncodeToString(sum[:])
+}
+
+func encodeIntent(legs []backendclient.FillLeg, fees []backendclient.FillFee) (payload, fingerprint string, err error) {
+	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees})
+	if err != nil {
+		return "", "", err
+	}
+	sum := sha256.Sum256(raw)
+	return string(raw), hex.EncodeToString(sum[:]), nil
+}
+
+// journalBegin durably records the intent. It is called after the in-memory
+// legs are built and before the ledger commit. An existing row for the effect
+// means this batch was already settled or is in progress, so it is refused.
+func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
+	payload, fp, err := encodeIntent(legs, fees)
+	if err != nil {
+		return fmt.Errorf("futures journal encode: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	inserted, state, err := f.journal.Begin(ctx, effectID, accounts, fp, payload)
+	if err != nil {
+		return fmt.Errorf("futures journal begin: %w", err)
+	}
+	if !inserted {
+		return fmt.Errorf("futures journal: effect %s already recorded in state %s", effectID, state)
+	}
+	return nil
+}
+
+// journalAbort records that the in-memory commit failed after the intent was
+// persisted. No backend effect was ever sent, so the row must not replay. If
+// the abort itself cannot be recorded, the accounts are blocked in memory and
+// the row stays pending for operator reconciliation.
+func (f *FuturesSettlement) journalAbort(effectID string, accounts []string, cause error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := f.journal.MarkAborted(ctx, effectID, cause.Error()); err != nil {
+		slog.Error("futures journal: abort not recorded; blocking accounts", "effect", effectID, "err", err)
+		f.blockAccounts(accounts)
+	}
+}
+
+// finalizeFill sends the atomic fill call in the background and records its
+// durable outcome. Exhausted retries block the affected accounts rather than
+// leaving the in-memory ledger and backend silently diverged.
+func (f *FuturesSettlement) finalizeFill(effectID string, accounts []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) {
+	f.finalizers.Add(1)
+	go func() {
+		defer f.finalizers.Done()
+		err := f.sendFill(effectID, legs, fees)
+		if err == nil {
+			f.markApplied(effectID, accounts)
+			return
+		}
+		slog.Error("futures settlement: outcome uncertain, blocking accounts", "effect", effectID, "err", err)
+		f.blockAccounts(accounts)
+		f.markBlocked(effectID, err.Error())
+	}()
+}
+
+func (f *FuturesSettlement) sendFill(effectID string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
+	var err error
+	for attempt := 0; attempt < fillFinalizeAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(100<<uint(attempt)) * time.Millisecond)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = f.backend.SettleFillIdempotent(ctx, legs, fees, effectID)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func (f *FuturesSettlement) markApplied(effectID string, accounts []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := f.journal.MarkApplied(ctx, effectID); err != nil {
+		// The backend already applied the effect, so the accounts stay blocked
+		// until the row is reconciled. Recovery re-sends the same key, which
+		// the backend replays as a no-op.
+		slog.Error("futures journal: applied not recorded; keeping accounts blocked", "effect", effectID, "err", err)
+		f.blockAccounts(accounts)
+		return
+	}
+	f.unblockAccountsIfResolved(accounts)
+}
+
+func (f *FuturesSettlement) markBlocked(effectID, detail string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := f.journal.MarkBlocked(ctx, effectID, detail); err != nil {
+		slog.Error("futures journal: blocked not recorded", "effect", effectID, "err", err)
+	}
+}
+
+// unblockAccountsIfResolved clears only accounts with no remaining unresolved
+// journal row. Journaled batches for the same account may still be pending.
+func (f *FuturesSettlement) unblockAccountsIfResolved(accounts []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	open, err := f.journal.BlockedAccounts(ctx)
+	if err != nil {
+		slog.Error("futures journal: cannot check open rows; keeping accounts blocked", "err", err)
+		return
+	}
+	var clear []string
+	for _, a := range accounts {
+		if _, stillOpen := open[a]; !stillOpen {
+			clear = append(clear, a)
+		}
+	}
+	f.unblockAccounts(clear)
+}
+
+// Recover replays every unresolved journal row with its stored payload and
+// effect ID, then rebuilds the blocked set from the rows that remain open. A
+// row that still cannot be applied stays blocked for operator reconciliation.
+// It never recomputes effects, so a replay cannot change the amounts.
+func (f *FuturesSettlement) Recover(ctx context.Context) error {
+	if f.journal == nil {
+		return nil
+	}
+	entries, err := f.journal.ListUnresolved(ctx)
+	if err != nil {
+		return fmt.Errorf("futures recover: list: %w", err)
+	}
+	for _, e := range entries {
+		var p intentPayload
+		if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
+			f.blockAccounts(e.Accounts)
+			return fmt.Errorf("futures recover: decode %s: %w", e.EffectID, err)
+		}
+		if err := f.sendFill(e.EffectID, p.Legs, p.Fees); err != nil {
+			f.blockAccounts(e.Accounts)
+			f.markBlocked(e.EffectID, err.Error())
+			continue
+		}
+		f.markApplied(e.EffectID, e.Accounts)
+	}
+	return nil
+}

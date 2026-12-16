@@ -12,6 +12,7 @@ import (
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/risk"
+	"github.com/dex/matching-engine/internal/settlejournal"
 )
 
 // defaultLeverage is used when an order does not specify one (e.g. legacy
@@ -79,6 +80,11 @@ type FuturesSettlement struct {
 	mu        sync.RWMutex
 	settleMu  sync.Mutex           // serializes Settle, ApplyFunding and ClosePosition so position rollback is safe
 	positions map[string]*Position // key: accountID+":"+symbol
+
+	journal    *settlejournal.Store // nil disables journaling (legacy per-effect path)
+	blockedMu  sync.Mutex
+	blocked    map[string]struct{} // accounts refused until their outcome is reconciled
+	finalizers sync.WaitGroup
 }
 
 // NewFuturesSettlement creates a FuturesSettlement backed by the given ledger.
@@ -190,8 +196,14 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	// positions restored, and no backend write or event is emitted.
 	f.settleMu.Lock()
 	defer f.settleMu.Unlock()
+	journaled := f.journal != nil
+	if journaled {
+		if err := f.checkNotBlocked(accounts); err != nil {
+			return 0, err
+		}
+	}
 	snapshot := f.snapshotPositions(symbol, accounts...)
-	tx := &settleTx{txn: f.ledger.Begin()}
+	tx := &settleTx{txn: f.ledger.Begin(), journaled: journaled}
 	for i, l := range legs {
 		t := l.trade
 		buyerID := t.BuyOrder.AccountID
@@ -208,15 +220,31 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, fmt.Errorf("futures: apply seller fill: %w", err)
 		}
 	}
+	// The complete intent is persisted before the in-memory commit, so a crash
+	// after this point can be replayed under the same effect ID.
+	effectID := ""
+	if journaled {
+		effectID = batchEffectID(trades)
+		if err := f.journalBegin(effectID, accounts, tx.legs, tx.fees); err != nil {
+			snapshot.rollback(tx.txn)
+			return 0, err
+		}
+	}
 	// Release the ledger lock before running backend effects, so an effect
 	// that reads the ledger cannot deadlock. A Commit error means the txn was
 	// already finished, which is a programming error; the ledger is left as
 	// it was and positions are restored so nothing half-applies.
 	if err := tx.txn.Commit(); err != nil {
 		snapshot.rollback(nil)
+		if journaled {
+			f.journalAbort(effectID, accounts, err)
+		}
 		return len(trades) - 1, fmt.Errorf("futures: commit settlement: %w", err)
 	}
 	tx.commit()
+	if journaled {
+		f.finalizeFill(effectID, accounts, tx.legs, tx.fees)
+	}
 
 	for _, l := range legs {
 		t := l.trade
@@ -237,7 +265,16 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 type settleTx struct {
 	effects []func()
 	txn     *risk.Txn
+
+	// journaled is set for batches that are persisted to the settlement
+	// journal before commit. Their backend effects are recorded here and sent
+	// as one atomic fill-settlement call instead of per-effect Async calls.
+	journaled bool
+	legs      []backendclient.FillLeg
+	fees      []backendclient.FillFee
 }
+
+func (t *settleTx) isJournaled() bool { return t != nil && t.journaled }
 
 // settleAfterBuyerHook is a test seam that runs between the buyer and seller
 // steps of Settle, so tests can inject concurrent ledger updates.
@@ -364,11 +401,15 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 		// this exact fee settlement dedupes correctly even across restarts.
 		feeKey := tradeID + ":" + accountID + ":fee"
 		feeAmount := backendclient.ToRawUnits(fee)
-		tx.add(func() {
-			backendclient.Async(backendclient.PendingSync{Op: "settleFee", AccountID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, IdempotencyKey: feeKey}, func(ctx context.Context) error {
-				return f.backend.SettleFeeIdempotent(ctx, accountID, quoteAsset, feeAmount, category, feeKey)
+		if tx.isJournaled() {
+			tx.fees = append(tx.fees, backendclient.FillFee{PayerUserID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, TradeRef: tradeID})
+		} else {
+			tx.add(func() {
+				backendclient.Async(backendclient.PendingSync{Op: "settleFee", AccountID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, IdempotencyKey: feeKey}, func(ctx context.Context) error {
+					return f.backend.SettleFeeIdempotent(ctx, accountID, quoteAsset, feeAmount, category, feeKey)
+				})
 			})
-		})
+		}
 	}
 
 	existing := f.position(accountID, symbol)
@@ -381,11 +422,15 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 		}
 		marginKey := tradeID + ":" + accountID + ":open-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		tx.add(func() {
-			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-				return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+		if tx.isJournaled() {
+			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: "settle_locked", Amount: marginAmount})
+		} else {
+			tx.add(func() {
+				backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+					return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+				})
 			})
-		})
+		}
 		f.updatePosition(accountID, symbol, side, qty, price, margin, leverage, marginMode)
 		return nil
 	}
@@ -409,11 +454,15 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, 
 		// for the same tradeID+accountID.
 		marginKey := tradeID + ":" + accountID + ":reopen-margin"
 		marginAmount := backendclient.ToRawUnits(margin)
-		tx.add(func() {
-			backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-				return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+		if tx.isJournaled() {
+			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: "settle_locked", Amount: marginAmount})
+		} else {
+			tx.add(func() {
+				backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
+					return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
+				})
 			})
-		})
+		}
 		f.updatePosition(accountID, symbol, side, openQty, price, margin, leverage, marginMode)
 	}
 	return nil
@@ -507,6 +556,16 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 	// this exact credit dedupes correctly even if the original attempt
 	// already landed on Dex-Backend before a lost/timed-out response.
 	creditKey := tradeID + ":" + accountID + ":credit"
+	if tx.isJournaled() {
+		// A negative settlement is a net loss: the ledger was debited above,
+		// so the backend leg is a debit of the same magnitude.
+		op, amount := "credit", backendclient.ToRawUnits(settlement)
+		if settlement.IsNegative() {
+			op, amount = "debit", backendclient.ToRawUnits(settlement.Neg())
+		}
+		tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: op, Amount: amount})
+		return nil
+	}
 	creditAmount := backendclient.ToRawUnits(settlement)
 	tx.add(func() {
 		backendclient.Async(backendclient.PendingSync{Op: "credit", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: creditAmount, IdempotencyKey: creditKey}, func(ctx context.Context) error {
