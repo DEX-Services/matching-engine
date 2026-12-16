@@ -440,8 +440,9 @@ func eventStmts(evt *models.Event) ([]eventStmt, error) {
 		})
 	}
 
-	// Insert funding payment if the event carries one.
-	if evt.Funding != nil {
+	// Only legacy events need derived history. Journaled batches write it
+	// atomically with completion, even if Kafka is down or replays later.
+	if evt.Funding != nil && evt.Funding.SettlementID == "" {
 		f := evt.Funding
 		stmts = append(stmts, eventStmt{
 			sql:  `INSERT INTO funding_payments (account_id, symbol, rate, amount) VALUES ($1, $2, $3, $4)`,

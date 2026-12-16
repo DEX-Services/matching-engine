@@ -36,11 +36,12 @@ import (
 //   - This matches the spec: ledger writes happen on the matching goroutine; reads
 //     are fast and use a shared read lock.
 type Ledger struct {
-	mu       sync.RWMutex
-	balances map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → total balance
-	reserved map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → soft-reserved amount
-	dirty    map[ReservedKey]uint64                                       // pools changed since DrainReserved
-	ver      uint64
+	fundingHeld map[ReservedKey]fixedpoint.Fixed // pending wallet charges; never order locks
+	mu          sync.RWMutex
+	balances    map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → total balance
+	reserved    map[string]map[models.MarketType]map[string]fixedpoint.Fixed // accountID → market → asset → soft-reserved amount
+	dirty       map[ReservedKey]uint64                                       // pools changed since DrainReserved
+	ver         uint64
 }
 
 // NewLedger creates an empty ledger.
@@ -125,7 +126,7 @@ func (l *Ledger) ReplaceReservations(accountID string, market models.MarketType,
 		if target.IsNegative() {
 			return fmt.Errorf("negative reservation for %s", asset)
 		}
-		if l.balances[accountID][market][asset].LessThan(target) {
+		if l.balances[accountID][market][asset].Sub(l.fundingHeld[ReservedKey{accountID, market, asset}]).LessThan(target) {
 			return fmt.Errorf("insufficient %s for %s in %s: balance=%s required=%s", asset, accountID, market, l.balances[accountID][market][asset], target)
 		}
 	}
@@ -151,7 +152,7 @@ func (l *Ledger) Debit(accountID string, market models.MarketType, asset string,
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	bal := l.balances[accountID][market][asset]
-	if bal.LessThan(amount) {
+	if bal.Sub(l.fundingHeld[ReservedKey{accountID, market, asset}]).LessThan(amount) {
 		return fmt.Errorf("debit exceeds balance: account=%s market=%s asset=%s balance=%s amount=%s",
 			accountID, market, asset, bal, amount)
 	}
@@ -217,7 +218,7 @@ func (t *Txn) Debit(accountID string, market models.MarketType, asset string, am
 	}
 	l := t.l
 	bal := l.balances[accountID][market][asset]
-	if bal.LessThan(amount) {
+	if bal.Sub(l.fundingHeld[ReservedKey{accountID, market, asset}]).LessThan(amount) {
 		return fmt.Errorf("debit exceeds balance: account=%s market=%s asset=%s balance=%s amount=%s",
 			accountID, market, asset, bal, amount)
 	}
@@ -312,7 +313,7 @@ func (l *Ledger) TransferBetweenPools(accountID string, fromMarket, toMarket mod
 func (l *Ledger) available(accountID string, market models.MarketType, asset string) fixedpoint.Fixed {
 	bal := l.balances[accountID][market][asset]
 	res := l.reserved[accountID][market][asset]
-	v := bal.Sub(res)
+	v := bal.Sub(res).Sub(l.fundingHeld[ReservedKey{accountID, market, asset}])
 	if v.IsNegative() {
 		return fixedpoint.Zero
 	}

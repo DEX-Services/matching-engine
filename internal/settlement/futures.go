@@ -80,7 +80,7 @@ type FuturesSettlement struct {
 	bus       *events.Bus
 	fees      FeeLookup // maker/taker fee rates, discount-adjusted per account; may be nil (no fees charged)
 	mu        sync.RWMutex
-	settleMu  sync.Mutex           // serializes Settle, ApplyFunding and ClosePosition so position rollback is safe
+	settleMu  sync.Mutex           // serializes Settle, funding snapshots and ClosePosition so position rollback is safe
 	positions map[string]*Position // key: accountID+":"+symbol
 	posDirty  map[string]uint64    // positions changed since DrainPositions; guarded by mu
 	posVer    uint64
@@ -299,7 +299,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 // They are only run by commit, so a settlement that fails part-way emits
 // nothing. Ledger steps go through txn so they can be reversed. A nil
 // *settleTx applies each step directly to the ledger, which is what single-step
-// callers like ClosePosition and ApplyFunding need.
+// callers like ClosePosition need.
 type settleTx struct {
 	effects []func()
 	txn     *risk.Txn
@@ -672,37 +672,6 @@ func (f *FuturesSettlement) AllPositions() []*Position {
 		out = append(out, &cp)
 	}
 	return out
-}
-
-// ApplyFunding credits/debits the ledger for a funding payment on an existing
-// position and records the new margin. Called by the funding scheduler.
-//
-// The position lock is held for the entire operation (including the ledger
-// debit/credit) so that a concurrent close cannot delete the position
-// between the lookup and the margin update, which would apply the funding
-// payment to a detached struct. The ledger has its own mutex; the lock order
-// is always FuturesSettlement.mu → Ledger.mu, which is deadlock-free.
-func (f *FuturesSettlement) ApplyFunding(accountID, symbol string, payment fixedpoint.Fixed, quoteAsset string) error {
-	f.settleMu.Lock()
-	defer f.settleMu.Unlock()
-	key := accountID + ":" + symbol
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	pos, ok := f.positions[key]
-	if !ok {
-		return nil
-	}
-	if payment.IsNegative() {
-		if err := f.ledger.Debit(accountID, models.Futures, quoteAsset, payment.Neg()); err != nil {
-			return err
-		}
-	} else if payment.IsPositive() {
-		f.ledger.Credit(accountID, models.Futures, quoteAsset, payment)
-	}
-	pos.Margin = pos.Margin.Add(payment)
-	pos.UpdatedAt = time.Now()
-	f.touchPosition(key)
-	return nil
 }
 
 // ClosePosition removes a position after it has been fully closed (e.g. by

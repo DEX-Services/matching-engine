@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -203,4 +204,28 @@ func (s *Store) BlockedAccounts(ctx context.Context) (map[string]struct{}, error
 		out[acct] = struct{}{}
 	}
 	return out, rows.Err()
+}
+
+// FinishFunding writes history from the immutable intent in the same statement
+// as the state transition. A replay of an acknowledged commit returns the same
+// clock without inserting a second set of history rows.
+func (s *Store) FinishFunding(ctx context.Context, id, fingerprint string) (time.Time, error) {
+	var at time.Time
+	err := s.pool.QueryRow(ctx, `
+      WITH completed AS (
+        UPDATE settlement_journal SET state='applied', updated_at=now(), detail=NULL
+        WHERE effect_id=$1 AND fingerprint=$2 AND state IN ('pending','blocked')
+        RETURNING payload::jsonb AS body, created_at
+      ), history AS (
+        INSERT INTO funding_payments(account_id,symbol,rate,amount,created_at)
+        SELECT p->>'accountId',body->>'symbol',(p->>'rate')::numeric,
+               (p->>'payment')::numeric,created_at
+        FROM completed CROSS JOIN LATERAL jsonb_array_elements(body->'payments') AS p
+      )
+      SELECT created_at FROM completed`, id, fingerprint).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = s.pool.QueryRow(ctx, `SELECT created_at FROM settlement_journal
+            WHERE effect_id=$1 AND fingerprint=$2 AND state='applied'`, id, fingerprint).Scan(&at)
+	}
+	return at, err
 }

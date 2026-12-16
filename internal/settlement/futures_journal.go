@@ -263,6 +263,9 @@ func (f *FuturesSettlement) unblockAccountsIfResolved(accounts []string) {
 // treats the same key as a no-op if it already applied the effect, so this
 // cannot apply an amount twice. Applied rows are refused.
 func (f *FuturesSettlement) ReplayEffect(ctx context.Context, effectID string) error {
+	if strings.HasPrefix(effectID, fundingPrefix) {
+		return fmt.Errorf("funding is retried by the scheduler or during startup before balance backfill")
+	}
 	if f.journal == nil {
 		return fmt.Errorf("futures replay: no journal configured")
 	}
@@ -300,6 +303,14 @@ func (f *FuturesSettlement) Recover(ctx context.Context) error {
 		return fmt.Errorf("futures recover: list: %w", err)
 	}
 	for _, e := range entries {
+		if strings.HasPrefix(e.EffectID, fundingPrefix) {
+			// No local posting here: the wallet backfill that follows this
+			// recovery already contains every committed funding transfer.
+			if _, err := f.finishFunding(ctx, e); err != nil {
+				return fmt.Errorf("cannot prove funding %s before wallet backfill: %w", e.EffectID, err)
+			}
+			continue
+		}
 		var p intentPayload
 		if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
 			f.blockAccounts(e.Accounts)

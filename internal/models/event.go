@@ -106,10 +106,11 @@ type Liquidation struct {
 
 // Funding describes a funding payment applied to a position.
 type Funding struct {
-	AccountID string           `json:"accountId"`
-	Symbol    string           `json:"symbol"`
-	Rate      fixedpoint.Fixed `json:"rate"`
-	Payment   fixedpoint.Fixed `json:"payment"`
+	SettlementID string           `json:"settlementId,omitempty"` // journaled payments already have durable history
+	AccountID    string           `json:"accountId"`
+	Symbol       string           `json:"symbol"`
+	Rate         fixedpoint.Fixed `json:"rate"`
+	Payment      fixedpoint.Fixed `json:"payment"`
 }
 
 // RealizedPnl describes one position-closing settlement (full or partial).

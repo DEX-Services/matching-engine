@@ -511,7 +511,9 @@ func main() {
 	go runMarkPriceTriggerSweep(ctx, reg, mdSvc, time.Second)
 
 	fundingScheduler := settlement.NewFundingScheduler(futuresSettlement, mdSvc, symbolRegistry, bus, pgPool)
-	go fundingScheduler.Run(ctx, time.Minute)
+	fundingScheduler.Ready = func() bool {
+		return recovery.ready.Load() && recovery.verified.Load() && recovery.tradingOpen() && len(holds.List()) == 0
+	}
 
 	expiryProcessor := settlement.NewExpiryProcessor(optionsSettlement, ledger, mdSvc, bus, backend)
 	go expiryProcessor.Run(ctx, time.Minute)
@@ -1361,6 +1363,13 @@ func main() {
 	}
 	if recoveryMgr != nil {
 		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)
+	}
+
+	// No funding snapshots before wallet backfill and position recovery.
+	if pgPool != nil && backend.Enabled() {
+		go fundingScheduler.Run(ctx, time.Minute)
+	} else {
+		slog.Warn("funding disabled: requires durable journal and backend wallet")
 	}
 
 	// The integration-test demo seeder injects fake orders (buy@99-100,
