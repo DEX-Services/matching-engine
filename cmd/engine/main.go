@@ -834,13 +834,7 @@ func main() {
 				if o.AccountID != account {
 					continue
 				}
-				out = append(out, OpenOrderDTO{
-					ID: o.ID, Symbol: o.Symbol, Market: string(o.Market),
-					Side: string(o.Side), Price: o.Price.String(),
-					Qty: o.Quantity.String(), Filled: o.Filled.String(),
-					Status:  string(o.Status),
-					GroupID: o.GroupID, GroupRole: o.GroupRole,
-				})
+				out = append(out, openOrderDTO(o))
 			}
 		}
 		writeJSON(w, http.StatusOK, OrdersResponse{Orders: out})

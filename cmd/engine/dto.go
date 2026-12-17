@@ -1,5 +1,7 @@
 package main
 
+import "github.com/dex/matching-engine/internal/models"
+
 // DepthLevel is one aggregated price level in an order book snapshot.
 type DepthLevel struct {
 	Price string `json:"price"`
@@ -57,20 +59,44 @@ type OrderStatusResponse struct {
 
 // OpenOrderDTO is one resting order in a GET /orders response.
 type OpenOrderDTO struct {
-	ID     string `json:"id"`
-	Symbol string `json:"symbol"`
-	Market string `json:"market"`
-	Side   string `json:"side"`
-	Price  string `json:"price"`
-	Qty    string `json:"qty"`
-	Filled string `json:"filled"`
-	Status string `json:"status"`
+	Type          string `json:"type"`
+	StopPrice     string `json:"stopPrice,omitempty"`
+	ReduceOnly    bool   `json:"reduceOnly"`
+	Leverage      int    `json:"leverage,omitempty"`
+	MarginMode    string `json:"marginMode,omitempty"`
+	HasProtection bool   `json:"hasProtection"`
+	ID            string `json:"id"`
+	Symbol        string `json:"symbol"`
+	Market        string `json:"market"`
+	Side          string `json:"side"`
+	Price         string `json:"price"`
+	Qty           string `json:"qty"`
+	Filled        string `json:"filled"`
+	Status        string `json:"status"`
 	// GroupID/GroupRole are set only for a take-profit or stop-loss leg
 	// belonging to an attached order group (see internal/attached), so the
 	// frontend can show its TP/SL lifecycle instead of listing it as an
 	// ordinary standalone order. Empty for regular orders.
 	GroupID   string `json:"groupId,omitempty"`
 	GroupRole string `json:"groupRole,omitempty"` // "TP" | "SL"
+}
+
+// The order-history projection does not contain these executable terms.
+// Surface only what the owner needs for a safe cancel-and-replace; never
+// expose the internal lock or position-generation fields.
+func openOrderDTO(o *models.Order) OpenOrderDTO {
+	dto := OpenOrderDTO{
+		ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side),
+		Type: string(o.Type), Price: o.Price.String(), Qty: o.Quantity.String(),
+		Filled: o.Filled.String(), Status: string(o.Status), ReduceOnly: o.ReduceOnly,
+		Leverage: o.Leverage, MarginMode: o.MarginMode,
+		GroupID: o.GroupID, GroupRole: o.GroupRole,
+		HasProtection: o.ProtectionPlan != nil || o.AttachedParentID != "" || o.GroupID != "",
+	}
+	if o.Type == models.Stop {
+		dto.StopPrice = o.StopPrice.String()
+	}
+	return dto
 }
 
 // OrdersResponse is the payload for GET /orders.

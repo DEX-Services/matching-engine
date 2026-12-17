@@ -157,11 +157,11 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 		respond := func(removed, accepted []*models.Order) {
 			out := make([]OpenOrderDTO, 0, len(accepted))
 			for _, o := range accepted {
-				out = append(out, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
+				out = append(out, openOrderDTO(o))
 			}
 			removedOut := make([]OpenOrderDTO, 0, len(removed))
 			for _, o := range removed {
-				removedOut = append(removedOut, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
+				removedOut = append(removedOut, openOrderDTO(o))
 			}
 			writeJSON(w, http.StatusOK, MMReplaceResponse{Status: "REPLACED", ReferencePrice: ref.String(), ReferenceTimestampMs: req.ReferenceTimestampMs, Orders: out, Removed: removedOut})
 		}
