@@ -32,6 +32,15 @@ type Trade struct {
 	// Transient: populated by the matching engine for settlement; not serialized.
 	BuyOrder  *Order `json:"-"`
 	SellOrder *Order `json:"-"`
+
+	// PeerReductions apply only if this fill commits. Futures settlement
+	// journals these sibling changes in the same settlement effect.
+	PeerReductions []PeerReduction `json:"-"`
+}
+
+type PeerReduction struct {
+	Order    *Order
+	Quantity fixedpoint.Fixed
 }
 
 // ReduceOnlyUnavailable identifies an ordinary race between matching's
@@ -54,5 +63,6 @@ func (t *Trade) Copy() *Trade {
 	c := *t
 	c.BuyOrder = t.BuyOrder.Copy()
 	c.SellOrder = t.SellOrder.Copy()
+	c.PeerReductions = nil // matching/journal only; don't publish live pointers
 	return &c
 }

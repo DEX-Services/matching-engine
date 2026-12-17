@@ -31,6 +31,7 @@ const (
 	reqReplaceAccountOrders
 	reqCheckMarkPriceTriggers
 	reqRestore
+	reqProtection
 )
 
 // StateCollector receives, from the engine goroutine, every resting-order
@@ -89,6 +90,7 @@ type result struct {
 	orders        []*models.Order
 	accepted      []*models.Order
 	trades        []*models.Trade
+	protection    []ProtectionOutcome
 	err           error
 	found         bool
 	bids          []orderbook.LevelSnapshot
@@ -605,11 +607,13 @@ func (e *Engine) handle(req request) {
 		for _, o := range res.accepted {
 			e.publishEvent(models.EventOrderOpen, o, nil)
 		}
+	case reqProtection:
+		res.protection, res.trades = e.placeProtection(req.orders)
 	case reqRestore:
 		res.err = e.book.Restore(req.orders)
 	}
 	switch req.kind {
-	case reqSubmit, reqCancel, reqModify, reqCheckMarkPriceTriggers, reqReplaceAccountOrders:
+	case reqSubmit, reqCancel, reqModify, reqCheckMarkPriceTriggers, reqReplaceAccountOrders, reqProtection:
 		e.collectState(res.trades)
 	}
 	req.resultCh <- res
@@ -703,6 +707,11 @@ func (e *Engine) publishBookEvents(trades []*models.Trade, cancelled []*models.O
 		}
 		trade := it.trade
 		e.publishEvent(models.EventTrade, nil, trade)
+		for _, adj := range trade.PeerReductions {
+			if !adj.Order.IsTerminal() {
+				e.publishEvent(models.EventOrderOpen, adj.Order, nil)
+			}
+		}
 		maker := trade.SellOrder
 		if trade.MakerSide == models.Buy {
 			maker = trade.BuyOrder

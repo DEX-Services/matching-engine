@@ -85,6 +85,9 @@ func RepairFromJournal(snap statestore.Snapshot, missing []string, effects []Eff
 				continue // a taker that never rested, or an order already gone
 			}
 			o.Filled, o.Status = po.Filled, po.Status
+			if po.Quantity != nil {
+				o.Quantity = *po.Quantity
+			}
 			changedOrders[po.ID] = true
 		}
 		for _, pp := range post.Positions {

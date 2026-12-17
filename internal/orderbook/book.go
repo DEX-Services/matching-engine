@@ -100,6 +100,7 @@ type Book struct {
 	fillErr   *SettlementFailedError
 
 	reduceOnlyCapacity func(*models.Order) (fixedpoint.Fixed, string)
+	protectiveLegs     map[string]map[string]*models.Order
 
 	// version increments on every mutation that could change what Depth()
 	// returns for either side: adding/removing a resting order (addToBook/
@@ -501,7 +502,7 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 		case s.reduceCancel:
 			cancelled = append(cancelled, b.cancelReduceOnlyMaker(s.maker))
 		default:
-			b.applyFill(order, s.maker, s.trade, s.qty, 0)
+			cancelled = append(cancelled, b.applyFill(order, s.maker, s.trade, s.qty, 0)...)
 			applied = append(applied, s.trade)
 			if b.reduceOnlyExhausted(s.maker) {
 				cancelled = append(cancelled, b.cancelReduceOnlyMaker(s.maker))
@@ -682,7 +683,7 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 			}
 		}
 
-		b.applyFill(aggressor, maker, trade, fillQty, cost)
+		cancelledMakers = append(cancelledMakers, b.applyFill(aggressor, maker, trade, fillQty, cost)...)
 		trades = append(trades, trade)
 		if b.reduceOnlyExhausted(maker) {
 			cancelledMakers = append(cancelledMakers, b.cancelReduceOnlyMaker(maker))
@@ -707,23 +708,24 @@ func (b *Book) buildTrade(aggressor, maker *models.Order, fillQty, fillPrice fix
 		buyOrder, sellOrder = maker, aggressor
 	}
 	return &models.Trade{
-		ID:           b.tradeIDFunc(),
-		Symbol:       b.symbol,
-		Market:       b.market,
-		MakerOrderID: maker.ID,
-		TakerOrderID: aggressor.ID,
-		MakerSide:    maker.Side,
-		Price:        fillPrice,
-		Quantity:     fillQty,
-		ExecutedAt:   time.Now(),
-		BuyOrder:     buyOrder,
-		SellOrder:    sellOrder,
+		ID:             b.tradeIDFunc(),
+		Symbol:         b.symbol,
+		Market:         b.market,
+		MakerOrderID:   maker.ID,
+		TakerOrderID:   aggressor.ID,
+		MakerSide:      maker.Side,
+		Price:          fillPrice,
+		Quantity:       fillQty,
+		ExecutedAt:     time.Now(),
+		BuyOrder:       buyOrder,
+		SellOrder:      sellOrder,
+		PeerReductions: b.peerReductions(aggressor, maker, fillQty),
 	}
 }
 
 // applyFill updates both orders and the book for a fill that has already been
 // settled (or needs no settlement). It cannot fail.
-func (b *Book) applyFill(aggressor, maker *models.Order, trade *models.Trade, fillQty, cost fixedpoint.Fixed) {
+func (b *Book) applyFill(aggressor, maker *models.Order, trade *models.Trade, fillQty, cost fixedpoint.Fixed) []*models.Order {
 	if aggressor.Budget.IsPositive() {
 		aggressor.BudgetSpent = aggressor.BudgetSpent.Add(cost)
 	}
@@ -746,6 +748,7 @@ func (b *Book) applyFill(aggressor, maker *models.Order, trade *models.Trade, fi
 	} else {
 		b.version++
 	}
+	return b.applyPeerReductions(trade.PeerReductions)
 }
 
 // cancelSelfMaker removes a resting maker from the same account as the
@@ -808,6 +811,7 @@ func (b *Book) restStopOrder(order *models.Order) error {
 // field doc comment for why two separate sorted indexes (one per side)
 // exist and which direction each is sorted.
 func (b *Book) addToStopIndex(order *models.Order) {
+	b.addProtectiveLeg(order)
 	b.markDirty(order.ID)
 	if order.IsBuy() {
 		if _, exists := b.buyStopLevels[order.StopPrice]; !exists {
@@ -825,6 +829,7 @@ func (b *Book) addToStopIndex(order *models.Order) {
 }
 
 func (b *Book) removeFromStopIndex(order *models.Order) {
+	b.removeProtectiveLeg(order)
 	b.markDirty(order.ID)
 	if order.IsBuy() {
 		if level, ok := b.buyStopLevels[order.StopPrice]; ok {
@@ -1040,6 +1045,7 @@ func (b *Book) addToBook(order *models.Order) {
 		b.asks[key].Add(order)
 	}
 	b.orderIndex[order.ID] = order
+	b.addProtectiveLeg(order)
 	b.markDirty(order.ID)
 	b.version++
 }
@@ -1064,6 +1070,7 @@ func (b *Book) removeFromBook(order *models.Order) {
 		}
 	}
 	delete(b.orderIndex, order.ID)
+	b.removeProtectiveLeg(order)
 	b.markDirty(order.ID)
 	b.version++
 }

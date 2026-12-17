@@ -308,20 +308,43 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			entrySnap = snap
 			return snap, nil
 		}
-		submitLeg := func(o *models.Order) (*models.Order, error) {
-			snap, fills, _, err := submitOrderPipeline(executionCtx, d, o, "")
-			if snap == nil {
-				// A later settlement failure can still leave earlier fills
-				// committed. Keep them out of the shared lock refund.
-				snap = o.Copy()
-				snap.Filled = 0
-				for _, fill := range fills {
-					if fill.MakerOrderID == o.ID || fill.TakerOrderID == o.ID {
-						snap.Filled = snap.Filled.Add(fill.Quantity)
-					}
+		placePair := func(orders []*models.Order) []attached.LegPlacement {
+			results := make([]attached.LegPlacement, len(orders))
+			eng, err := d.reg.Get(entry.Symbol, entry.Market)
+			if err != nil {
+				for i := range results {
+					results[i].Err = err
 				}
+				return results
 			}
-			return snap, err
+			var ready []*models.Order
+			var indices []int
+			for i, o := range orders {
+				if o.Market == models.Futures {
+					pos := d.futuresSettlement.GetPosition(o.AccountID, o.Symbol)
+					if pos == nil || pos.Side == o.Side || !pos.Size.IsPositive() {
+						results[i].Err = fmt.Errorf("entry has no position left to protect")
+						continue
+					}
+					o.Quantity = fixedpoint.Min(o.Quantity, pos.Size)
+					o.ReduceOnlyGeneration = pos.ReduceOnlyGeneration()
+					o.Leverage = pos.Leverage
+				}
+				if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
+					results[i].Err = err
+					continue
+				}
+				if err := d.checker.Check(o); err != nil {
+					results[i].Err = err
+					continue
+				}
+				indices = append(indices, i)
+				ready = append(ready, o)
+			}
+			for i, res := range eng.PlaceProtection(ready) {
+				results[indices[i]] = attached.LegPlacement{Order: res.Order, Err: res.Err}
+			}
+			return results
 		}
 		// SPOT only: take the single shared reservation backing both legs —
 		// see attached.ReserveGroup's doc comment for why a spot TP/SL pair
@@ -381,7 +404,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			return nil
 		}
 
-		result, activatedGroup, err := attached.Execute(attachedReg, attached.Command{Group: group, Entry: entry}, submit, submitLeg, reserveGroup, releaseGroup)
+		result, activatedGroup, err := attached.ExecutePair(attachedReg, attached.Command{Group: group, Entry: entry}, submit, placePair, reserveGroup, releaseGroup)
 		_ = result // entry itself is the authoritative record; entrySnap below carries its post-submit state
 
 		respStatus, respBody := attachedRender(entry, entrySnap, trades, activatedGroup, status, submitErr, err)

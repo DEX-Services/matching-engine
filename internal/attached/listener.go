@@ -83,6 +83,13 @@ func (l *Listener) handle(evt *models.Event) {
 			return
 		}
 		if evt.Order.GroupID != "" {
+			if evt.Order.AttachedParentID != "" {
+				// The book already resized/cancelled the actual sibling.
+				if evt.Type == models.EventOrderFilled {
+					l.reg.Resize(evt.Order.GroupID, fixedpoint.Zero)
+				}
+				return
+			}
 			// One of this group's own protective legs filled/partially
 			// filled: enforce OCO by cancelling its sibling immediately.
 			l.onLegFilled(evt.Order)
@@ -152,8 +159,10 @@ func (l *Listener) onExposureChanged(accountID, symbol string) {
 			}
 			continue
 		}
-		if resized.ProtectedQty.Equal(g.ProtectedQty) {
-			continue // no change, nothing to resubmit
+		if g.Native || resized.ProtectedQty.Equal(g.ProtectedQty) {
+			// Native legs are capped by settlement. An async cancel/replace
+			// here could re-enlarge a peer already shrunk by the book.
+			continue
 		}
 		l.resizeGroupLegs(resized)
 	}

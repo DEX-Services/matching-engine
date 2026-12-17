@@ -31,6 +31,7 @@ type Group struct {
 	ProtectedQty         fixedpoint.Fixed
 	TakeProfit, StopLoss *Leg
 	TriggeredLeg         string
+	Native               bool // the book enforces sibling sizing, not the listener
 }
 
 type Registry struct {
@@ -242,6 +243,9 @@ func BuildLegOrder(g Group, leg *Leg, role string, qty fixedpoint.Fixed) *models
 		ReduceOnly:  true,
 		GroupID:     g.ID,
 		GroupRole:   role,
+	}
+	if g.Native {
+		o.AttachedParentID = g.ParentOrderID
 	}
 	switch role {
 	case "TP":

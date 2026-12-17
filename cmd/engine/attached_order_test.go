@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -88,4 +89,55 @@ func TestAttachedShortProtectionTargetDirections(t *testing.T) {
 	require.NoError(t, validateProtectionTargets(models.Sell, n(100), n(90), n(110)))
 	require.ErrorContains(t, validateProtectionTargets(models.Sell, n(100), n(110), n(120)), "below")
 	require.ErrorContains(t, validateProtectionTargets(models.Sell, n(100), n(90), n(90)), "above")
+}
+
+func TestAttachedSpotPartialTakeProfitKeepsStopForRemainder(t *testing.T) {
+	d, token := fundedSpotBook(t, clientorder.NewMemoryStore(), 2, 100, 1000)
+	defer d.reg.StopAll()
+	taker := "taker-" + token
+	t.Setenv("DEX_BACKEND_ENGINE_SECRET", "fixture")
+	h := attachedOrderHandler(d, attached.NewRegistry())
+	q := takerQuery(taker, "partial-protection", "2", "MARKET")
+	q.Set("tpPrice", "110")
+	q.Set("slStopPrice", "90")
+	req := httptest.NewRequest(http.MethodPost, "/attached-order?"+q.Encode(), nil)
+	req.Header.Set("X-Engine-Secret", "fixture")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var res AttachedOrderResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+	require.NotEmpty(t, res.TakeProfitID)
+	require.NotEmpty(t, res.StopLossID)
+
+	n := fixedpoint.FromInt64
+	for _, bidder := range []string{"tp-buyer", "sl-buyer"} {
+		require.NoError(t, d.ledger.Deposit(bidder, models.Spot, "BI2XUSD", n(1000)))
+	}
+	placeBid := func(user string, price int64) {
+		t.Helper()
+		_, _, _, err := submitOrderPipeline(context.Background(), d, &models.Order{
+			ID: user, AccountID: user, Symbol: realFillSymbol, Market: models.Spot, Side: models.Buy,
+			Price: n(price), Quantity: n(1), Type: models.Limit,
+		}, "")
+		require.NoError(t, err)
+	}
+
+	placeBid("tp-buyer", 110)
+	stop, open, err := d.reg.OrderByID(realFillSymbol, models.Spot, res.StopLossID)
+	require.NoError(t, err)
+	require.True(t, open)
+	require.Equal(t, n(1), stop.RemainingQty())
+	require.Equal(t, n(1), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+	placeBid("sl-buyer", 90)
+	eng, err := d.reg.Get(realFillSymbol, models.Spot)
+	require.NoError(t, err)
+	trades := eng.CheckMarkPriceTriggers(n(90))
+	require.Len(t, trades, 1)
+	require.Equal(t, n(1), trades[0].Quantity)
+	_, exists := eng.OrderByID(res.TakeProfitID)
+	require.False(t, exists)
+	require.True(t, d.ledger.Balance(taker, models.Spot, "BI2X").IsZero())
+	require.True(t, d.ledger.Reserved(taker, models.Spot, "BI2X").IsZero())
+	require.False(t, eng.IsHalted())
 }

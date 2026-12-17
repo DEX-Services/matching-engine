@@ -189,6 +189,8 @@ type Order struct {
 	// listener knows which sibling to cancel when this one fills/triggers.
 	GroupID   string `json:"groupId,omitempty"`
 	GroupRole string `json:"groupRole,omitempty"` // "TP" | "SL"
+	// AttachedParentID identifies protection resized by the book itself.
+	AttachedParentID string `json:"attachedParentId,omitempty"`
 
 	// RejectReason explains why the order ended in StatusRejected or
 	// StatusCancelled (self-trade prevention, FOK not fillable, post-only

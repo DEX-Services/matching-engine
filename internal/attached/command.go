@@ -1,11 +1,13 @@
 package attached
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 )
 
 // Command is the engine-facing atomic unit: entry plus declarative exits.
@@ -54,7 +56,36 @@ type ReserveGroup func(Group) error
 // that motivated it.
 type ReleaseGroup func(Group) error
 
+type LegPlacement struct {
+	Order *models.Order
+	Err   error
+}
+
+type SubmitPair func([]*models.Order) []LegPlacement
+
+// ExecutePair uses one matching request for both legs and reports their
+// final book state. Execute remains available to callers with a single-leg
+// placer; its legacy contract stops placing siblings after a first fill.
+func ExecutePair(reg *Registry, cmd Command, submit Submit, place SubmitPair, reserveGroup ReserveGroup, releaseGroup ReleaseGroup) (*models.Order, *Group, error) {
+	cmd.Group.Native = true
+	return execute(reg, cmd, submit, place, reserveGroup, releaseGroup)
+}
+
 func Execute(reg *Registry, cmd Command, submit Submit, submitLeg SubmitLeg, reserveGroup ReserveGroup, releaseGroup ReleaseGroup) (*models.Order, *Group, error) {
+	return execute(reg, cmd, submit, func(orders []*models.Order) []LegPlacement {
+		results := make([]LegPlacement, len(orders))
+		for i, o := range orders {
+			snap, err := submitLeg(o)
+			results[i] = LegPlacement{Order: snap, Err: err}
+			if snap != nil && snap.Filled.IsPositive() {
+				break
+			}
+		}
+		return results
+	}, reserveGroup, releaseGroup)
+}
+
+func execute(reg *Registry, cmd Command, submit Submit, place SubmitPair, reserveGroup ReserveGroup, releaseGroup ReleaseGroup) (*models.Order, *Group, error) {
 	if cmd.Entry == nil || cmd.Group.ParentOrderID != cmd.Entry.ID {
 		return nil, nil, fmt.Errorf("attached entry/group mismatch")
 	}
@@ -91,44 +122,48 @@ func Execute(reg *Registry, cmd Command, submit Submit, submitLeg SubmitLeg, res
 		}
 	}
 
-	// Only a confirmed resting leg may be reported as active. A leg can
-	// execute immediately at its limit or as a triggered stop; account for
-	// those settled units before releasing any unneeded SPOT reservation.
-	var consumed fixedpoint.Fixed
-	placed := 0
+	// Only confirmed resting legs are active. Use settled units, not
+	// requested size, to calculate any unused SPOT reservation to return.
+	var orders []*models.Order
 	for _, candidate := range []struct {
 		leg  *Leg
 		role string
 	}{{group.TakeProfit, "TP"}, {group.StopLoss, "SL"}} {
 		leg := candidate.leg
-		if leg == nil || !leg.Active {
-			continue
-		}
-		resting := false
-		if !consumed.IsPositive() {
+		if leg != nil && leg.Active {
 			order := BuildLegOrder(*group, leg, candidate.role, group.ProtectedQty)
 			order.ID = leg.ID
-			snap, err := submitLeg(order)
-			if snap != nil {
-				consumed = consumed.Add(snap.Filled)
-				resting = err == nil && (snap.Status == models.StatusOpen || snap.Status == models.StatusPartiallyFilled)
-			}
-			if err != nil {
-				slog.Default().Warn("attached: failed to place protective leg", "group", group.ID, "role", candidate.role, "err", err)
+			orders = append(orders, order)
+		}
+	}
+	results := place(orders)
+	var consumed fixedpoint.Fixed
+	placed := 0
+	uncertain := false
+	for i, order := range orders {
+		var result LegPlacement
+		if i < len(results) {
+			result = results[i]
+		}
+		if result.Order != nil {
+			consumed = consumed.Add(result.Order.Filled)
+			if result.Err == nil && (result.Order.Status == models.StatusOpen || result.Order.Status == models.StatusPartiallyFilled) {
+				placed++
+				continue
 			}
 		}
-		if resting {
-			placed++
-		} else {
-			reg.DeactivateLeg(group.ID, leg.ID)
+		if result.Err != nil {
+			uncertain = uncertain || errors.Is(result.Err, orderbook.ErrSettlementFailed)
+			slog.Default().Warn("attached: failed to place protective leg", "group", group.ID, "role", order.GroupRole, "err", result.Err)
 		}
+		reg.DeactivateLeg(group.ID, order.ID)
 	}
 	if placed != 0 {
 		active, _ := reg.Get(group.ID)
 		return result, active, nil
 	}
 	reg.Resize(group.ID, fixedpoint.Zero)
-	if group.Market == models.Spot && reserveGroup != nil && releaseGroup != nil {
+	if !uncertain && group.Market == models.Spot && reserveGroup != nil && releaseGroup != nil {
 		group.ProtectedQty = group.ProtectedQty.Sub(consumed)
 		if group.ProtectedQty.IsPositive() {
 			if err := releaseGroup(*group); err != nil {

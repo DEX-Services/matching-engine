@@ -113,9 +113,10 @@ type PostState struct {
 
 // PostOrder is an order's fill state after an effect.
 type PostOrder struct {
-	ID     string             `json:"id"`
-	Filled fixedpoint.Fixed   `json:"filled"`
-	Status models.OrderStatus `json:"status"`
+	ID       string             `json:"id"`
+	Filled   fixedpoint.Fixed   `json:"filled"`
+	Status   models.OrderStatus `json:"status"`
+	Quantity *fixedpoint.Fixed  `json:"quantity,omitempty"`
 }
 
 // PostPosition is a position after an effect. Position is nil when closed.
@@ -343,21 +344,37 @@ func DecodeIntent(payload string) (tradeIDs []string, post *PostState, err error
 func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []string, symbol string) *PostState {
 	filled := map[string]fixedpoint.Fixed{}
 	orders := map[string]*models.Order{}
+	quantity := map[string]fixedpoint.Fixed{}
 	var ids []string
+	include := func(o *models.Order) {
+		if _, ok := orders[o.ID]; !ok {
+			orders[o.ID] = o
+			filled[o.ID] = o.Filled
+			ids = append(ids, o.ID)
+		}
+	}
 	for _, t := range trades {
 		for _, o := range []*models.Order{t.BuyOrder, t.SellOrder} {
-			if _, ok := orders[o.ID]; !ok {
-				orders[o.ID] = o
-				filled[o.ID] = o.Filled
-				ids = append(ids, o.ID)
-			}
+			include(o)
 			filled[o.ID] = filled[o.ID].Add(t.Quantity)
+		}
+		for _, adj := range t.PeerReductions {
+			include(adj.Order)
+			quantity[adj.Order.ID] = adj.Quantity
 		}
 	}
 	post := &PostState{}
 	for _, id := range ids {
 		o := orders[id]
 		st := models.StatusPartiallyFilled
+		if newQty, reduced := quantity[id]; reduced {
+			st = o.Status
+			if !newQty.GreaterThan(filled[id]) {
+				st = models.StatusCancelled
+			}
+			post.Orders = append(post.Orders, PostOrder{ID: id, Filled: filled[id], Status: st, Quantity: &newQty})
+			continue
+		}
 		if !o.Quantity.GreaterThan(filled[id]) {
 			st = models.StatusFilled
 		} else if o.ReduceOnly {
