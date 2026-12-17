@@ -379,6 +379,14 @@ func (f *FuturesSettlement) replayTradeEffect(e settlejournal.Entry) error {
 	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
 		return err
 	}
+	if strings.HasPrefix(e.EffectID, spotFOKRejectPrefix) {
+		if !f.backend.Enabled() {
+			return errors.New("cannot prove Spot FOK cleanup without the wallet")
+		}
+		if err := validateSpotFOKRejectUnlock(e, p); err != nil {
+			return err
+		}
+	}
 	if strings.HasPrefix(e.EffectID, atomicSpotPrefix) && (len(p.TradeIDs) == 0 || len(p.Legs) < 4*len(p.TradeIDs) || p.Post == nil) {
 		return errors.New("spot recovery: incomplete atomic payload")
 	}

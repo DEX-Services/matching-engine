@@ -883,7 +883,27 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 			releaseOverReservation(trades, snap)
 			return nil, trades, http.StatusInternalServerError, err
 		}
-		// Nothing filled in rejection paths (halt, FOK-not-filled,
+		// A rejected Spot FOK has no fills, but its exact wallet hold was
+		// already taken. Persist its cleanup before sending any unlock so
+		// a kill before the wallet receives it does not strand the hold.
+		if o.Market == models.Spot && o.Type == models.FOK && errors.Is(err, orderbook.ErrFOKNotFilled) &&
+			len(trades) == 0 && resAmount.IsPositive() && d.backend.Enabled() {
+			if d.futuresSettlement == nil {
+				return nil, nil, http.StatusServiceUnavailable, errors.New("Spot FOK wallet cleanup requires a settlement journal")
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			finish, cleanupErr := d.futuresSettlement.PrepareSpotFOKRejectUnlock(cleanupCtx, snap, resAsset, resAmount)
+			cancel()
+			if cleanupErr != nil {
+				d.futuresSettlement.HoldSpotWalletUntilRestart(o.AccountID)
+				slog.Error("Spot FOK cleanup intent was not proven; account held", "order", o.ID, "err", cleanupErr)
+				return nil, nil, http.StatusServiceUnavailable, errors.New("Spot FOK was rejected; wallet release needs reconciliation")
+			}
+			d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
+			finish()
+			return nil, nil, http.StatusBadRequest, err
+		}
+		// Nothing filled in the other rejection paths (halt,
 		// post-only-cross, invalid order) — release the full reservation.
 		if resAmount.IsPositive() {
 			d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
