@@ -128,7 +128,10 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 
 	// Also lose the response to a second rejection's asynchronous unlock
 	// after it commits. The kill must not strand or double-release the hold.
-	s.fault.dropAck = func(path string) bool { return path == "/internal/balance/unlock" }
+	s.fault.dropAck = nil
+	s.fault.dropAckPayload = func(path string, body []byte) bool {
+		return path == "/internal/settlement/fill" && bytes.Contains(body, []byte(`"op":"unlock"`))
+	}
 	s.fault.afterDrop = s.killEngine
 	code, body = buy("4", "spot-rejection-unlock-crash")
 	t.Logf("unfillable Spot FOK followed by a lost unlock acknowledgement: %d %s", code, body)
@@ -137,6 +140,7 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 	})
 	time.Sleep(time.Second)
 	s.clearFaults()
+	s.fault.dropAckPayload = nil
 	if s.spotRejectUnlockCount() != 2 || s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB {
 		t.Fatal("the second rejected FOK did not release exactly its own temporary hold")
 	}
@@ -394,7 +398,7 @@ func TestE2E_TradeSpotRejectedFOKCrashBeforeWalletUnlockCommits(t *testing.T) {
 	arrived := make(chan struct{})
 	var intercepted atomic.Bool
 	s.fault.stopBeforeForward = func(r *http.Request) bool {
-		if r.URL.Path != "/internal/balance/unlock" ||
+		if (r.URL.Path != "/internal/balance/unlock" && r.URL.Path != "/internal/settlement/fill") ||
 			!strings.HasSuffix(r.Header.Get("Idempotency-Key"), ":reject-unlock") ||
 			!intercepted.CompareAndSwap(false, true) {
 			return false
