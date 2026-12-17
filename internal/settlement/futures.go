@@ -136,14 +136,15 @@ func (f *FuturesSettlement) Settle(trade *models.Trade) error {
 // futuresLegs is the validated, fee-resolved form of one trade, computed
 // before any state is touched.
 type futuresLegs struct {
-	trade            *models.Trade
-	quote            string
-	buyerLeverage    int
-	sellerLeverage   int
-	buyerMarginMode  string
-	sellerMarginMode string
-	buyerFee         fixedpoint.Fixed
-	sellerFee        fixedpoint.Fixed
+	trade                             *models.Trade
+	quote                             string
+	buyerLeverage                     int
+	sellerLeverage                    int
+	buyerMarginMode                   string
+	sellerMarginMode                  string
+	buyerFee                          fixedpoint.Fixed
+	sellerFee                         fixedpoint.Fixed
+	buyerProtection, sellerProtection models.OpenedProtection
 }
 
 func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error) {
@@ -223,7 +224,8 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	}
 	snapshot := f.snapshotPositions(symbol, accounts...)
 	tx := &settleTx{txn: f.ledger.Begin(), journaled: journaled}
-	for i, l := range legs {
+	for i := range legs {
+		l := &legs[i]
 		t := l.trade
 		buyerID := t.BuyOrder.AccountID
 		sellerID := t.SellOrder.AccountID
@@ -231,9 +233,13 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			snapshot.rollback(tx.txn)
 			return i, err
 		}
+		l.buyerProtection.Quantity = f.openedProtectionQuantity(t.BuyOrder, symbol, models.Buy, t.Quantity)
 		if err := f.applyFill(tx, t.ID, buyerID, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, t.BuyOrder.InternalLiquidation, l.buyerFee); err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply buyer fill: %w", err)
+		}
+		if l.buyerProtection.Quantity.IsPositive() {
+			l.buyerProtection.Generation = f.position(buyerID, symbol).ReduceOnlyGeneration()
 		}
 		if settleAfterBuyerHook != nil {
 			settleAfterBuyerHook()
@@ -242,9 +248,13 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			snapshot.rollback(tx.txn)
 			return i, err
 		}
+		l.sellerProtection.Quantity = f.openedProtectionQuantity(t.SellOrder, symbol, models.Sell, t.Quantity)
 		if err := f.applyFill(tx, t.ID, sellerID, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, t.SellOrder.InternalLiquidation, l.sellerFee); err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply seller fill: %w", err)
+		}
+		if l.sellerProtection.Quantity.IsPositive() {
+			l.sellerProtection.Generation = f.position(sellerID, symbol).ReduceOnlyGeneration()
 		}
 	}
 	// The complete intent is persisted before the in-memory commit, so a crash
@@ -309,6 +319,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 
 	for _, l := range legs {
 		t := l.trade
+		t.BuyProtection, t.SellProtection = l.buyerProtection, l.sellerProtection
 		if t.MakerSide == models.Buy {
 			t.MakerFeePaid, t.TakerFeePaid = l.buyerFee, l.sellerFee
 		} else {
@@ -735,6 +746,16 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 	if err := f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin); err != nil {
 		slog.Error("ClosePosition: ledger settlement failed", "account", accountID, "symbol", symbol, "err", err)
 	}
+}
+
+func (f *FuturesSettlement) openedProtectionQuantity(o *models.Order, symbol string, side models.OrderSide, qty fixedpoint.Fixed) fixedpoint.Fixed {
+	if o.ProtectionPlan == nil {
+		return 0
+	}
+	if p := f.position(o.AccountID, symbol); p != nil && p.Side != side {
+		return qty.Sub(fixedpoint.Min(qty, p.Size))
+	}
+	return qty
 }
 
 // ReduceOnlyCapacity is matching's advisory snapshot. The authoritative

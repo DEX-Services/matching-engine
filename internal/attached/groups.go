@@ -32,6 +32,7 @@ type Group struct {
 	TakeProfit, StopLoss *Leg
 	TriggeredLeg         string
 	Native               bool // the book enforces sibling sizing, not the listener
+	PositionGeneration   string
 }
 
 type Registry struct {
@@ -53,6 +54,9 @@ func (r *Registry) Activate(g Group, filled fixedpoint.Fixed) error {
 	g.ProtectedQty = filled
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, exists := r.groups[g.ID]; exists {
+		return fmt.Errorf("attached group already active")
+	}
 	copy := *g.clone()
 	if copy.TakeProfit != nil {
 		copy.TakeProfit.Active = true
@@ -246,6 +250,7 @@ func BuildLegOrder(g Group, leg *Leg, role string, qty fixedpoint.Fixed) *models
 	}
 	if g.Native {
 		o.AttachedParentID = g.ParentOrderID
+		o.ReduceOnlyGeneration = g.PositionGeneration
 	}
 	switch role {
 	case "TP":

@@ -7,11 +7,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/dex/matching-engine/internal/attached"
 	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/settlement"
 	"github.com/stretchr/testify/require"
 )
 
@@ -172,4 +175,81 @@ func TestNativeSpotProtectionFinalCancelReleasesSharedLockOnce(t *testing.T) {
 	_, err = d.reg.Cancel(realFillSymbol, models.Spot, res.StopLossID)
 	require.Error(t, err)
 	require.Equal(t, n(3), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+}
+
+func TestAttachedRestingParentArmsEachLaterFillAfterRestore(t *testing.T) {
+	d, token := fundedSpotBook(t, clientorder.NewMemoryStore(), 1, 120, 1000)
+	defer d.bus.Close()
+	taker := "taker-" + token
+	t.Setenv("DEX_BACKEND_ENGINE_SECRET", "fixture")
+	groups := attached.NewRegistry()
+	q := takerQuery(taker, "resting-protection", "3", "LIMIT")
+	q.Set("price", "100")
+	q.Set("tpPrice", "110")
+	q.Set("slStopPrice", "90")
+	req := httptest.NewRequest(http.MethodPost, "/attached-order?"+q.Encode(), nil)
+	req.Header.Set("X-Engine-Secret", "fixture")
+	rec := httptest.NewRecorder()
+	attachedOrderHandler(d, groups).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var res AttachedOrderResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+	require.Equal(t, "0", res.Filled)
+	require.Empty(t, res.TakeProfitID)
+	require.Empty(t, res.StopLossID)
+	require.True(t, res.ProtectionPending)
+	require.Empty(t, groups.GroupsFor(taker, realFillSymbol))
+
+	// Reload the exact resting orders through the saved JSON shape, then
+	// keep the listener wired while transactions arrive on the new engine.
+	old, err := d.reg.Get(realFillSymbol, models.Spot)
+	require.NoError(t, err)
+	data, err := json.Marshal(old.AllOrders())
+	require.NoError(t, err)
+	d.reg.StopAll()
+	var saved []*models.Order
+	require.NoError(t, json.Unmarshal(data, &saved))
+	spot := settlement.NewSpotSettlement(d.ledger, d.backend, nil)
+	d.reg = matching.NewRegistry(d.bus, func(string, models.MarketType) matching.SettlementHandler { return spot }, d.checker.Release, nil)
+	defer d.reg.StopAll()
+	restored, err := d.reg.Register(realFillSymbol, models.Spot)
+	require.NoError(t, err)
+	require.NoError(t, restored.Restore(saved))
+	listener := attached.NewListener(groups, d.reg, d.reg, d.futuresSettlement, &spotPositionSizer{ledger: d.ledger})
+	listener.ParentFill = lateAttachedParentFill(d, groups)
+	ch := d.bus.Subscribe(100)
+	go listener.Run(ch)
+	n := fixedpoint.FromInt64
+	require.NoError(t, d.ledger.Deposit("later-seller", models.Spot, "BI2X", n(3)))
+	for i, size := range []int64{1, 2} {
+		_, trades, _, err := submitOrderPipeline(context.Background(), d, &models.Order{
+			ID: "late-" + n(int64(i)).String(), AccountID: "later-seller", Symbol: realFillSymbol,
+			Market: models.Spot, Side: models.Sell, Type: models.Market, Quantity: n(size),
+		}, "")
+		require.NoError(t, err)
+		require.Len(t, trades, 1)
+		require.Eventually(t, func() bool {
+			linked := 0
+			for _, o := range restored.AllOrders() {
+				if o.AttachedParentID == res.OrderID {
+					linked++
+				}
+			}
+			return linked == (i+1)*2
+		}, 2*time.Second, 10*time.Millisecond)
+	}
+	require.Equal(t, n(3), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+	var tpTotal, slTotal fixedpoint.Fixed
+	for _, o := range restored.AllOrders() {
+		if o.AttachedParentID != res.OrderID {
+			continue
+		}
+		if o.GroupRole == "TP" {
+			tpTotal = tpTotal.Add(o.RemainingQty())
+		} else {
+			slTotal = slTotal.Add(o.RemainingQty())
+		}
+	}
+	require.Equal(t, n(3), tpTotal)
+	require.Equal(t, n(3), slTotal)
 }

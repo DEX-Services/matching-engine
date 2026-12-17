@@ -52,6 +52,8 @@ type Listener struct {
 	pos     PositionSizer // FUTURES
 	spotPos PositionSizer // SPOT; nil-safe, same as pos
 	log     *slog.Logger
+	// ParentFill is called only for already-settled trade events.
+	ParentFill func(*models.Trade)
 }
 
 func NewListener(reg *Registry, cancel Canceller, submit Submitter, pos, spotPos PositionSizer) *Listener {
@@ -78,6 +80,10 @@ func (l *Listener) Run(ch <-chan *models.Event) {
 
 func (l *Listener) handle(evt *models.Event) {
 	switch evt.Type {
+	case models.EventTrade:
+		if l.ParentFill != nil && evt.Trade != nil {
+			l.ParentFill(evt.Trade)
+		}
 	case models.EventOrderFilled, models.EventOrderPartial:
 		if evt.Order == nil {
 			return

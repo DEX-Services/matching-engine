@@ -36,6 +36,15 @@ type Trade struct {
 	// PeerReductions apply only if this fill commits. Futures settlement
 	// journals these sibling changes in the same settlement effect.
 	PeerReductions []PeerReduction `json:"-"`
+
+	// Exposure opened by a futures attached parent, set after settlement.
+	// A net close or offset must not arm protection for unrelated exposure.
+	BuyProtection, SellProtection OpenedProtection `json:"-"`
+}
+
+type OpenedProtection struct {
+	Quantity   fixedpoint.Fixed
+	Generation string
 }
 
 type PeerReduction struct {

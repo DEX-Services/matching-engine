@@ -98,6 +98,7 @@ func execute(reg *Registry, cmd Command, submit Submit, place SubmitPair, reserv
 	}
 	cmd.Group.AccountID, cmd.Group.Symbol = result.AccountID, result.Symbol
 	cmd.Group.EntrySide = result.Side
+	cmd.Group.PositionGeneration = result.ReduceOnlyGeneration
 	if err := reg.Activate(cmd.Group, result.Filled); err != nil {
 		return result, nil, err
 	}

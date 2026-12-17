@@ -56,3 +56,17 @@ func TestReduceOnlyPostStateRecordsCancelledSurplus(t *testing.T) {
 	}, post.Orders)
 	require.Nil(t, s.GetPosition("owner", close.Symbol))
 }
+
+func TestAttachedFuturesProtectionCountsOnlyNewExposure(t *testing.T) {
+	_, f := batchFixture(t, "owner", "first", "second")
+	require.NoError(t, f.Settle(batchTrade("open-short", "first", "owner", 2)))
+	reverse := batchTrade("entry", "owner", "second", 3)
+	reverse.BuyOrder.ProtectionPlan = &models.ProtectionPlan{TakeProfit: fixedpoint.FromInt64(52000)}
+	require.NoError(t, f.Settle(reverse))
+	p := f.GetPosition("owner", reverse.Symbol)
+	require.Equal(t, models.Buy, p.Side)
+	require.Equal(t, fixedpoint.FromInt64(1), p.Size)
+	require.Equal(t, p.Size, reverse.BuyProtection.Quantity)
+	require.Equal(t, p.ReduceOnlyGeneration(), reverse.BuyProtection.Generation)
+	require.True(t, reverse.SellProtection.Quantity.IsZero())
+}

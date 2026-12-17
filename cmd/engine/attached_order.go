@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/dex/matching-engine/internal/attached"
-	"github.com/dex/matching-engine/internal/backendclient"
 	"github.com/dex/matching-engine/internal/clientorder"
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
@@ -46,14 +45,15 @@ func (s *spotPositionSizer) CurrentSize(accountID, symbol string) fixedpoint.Fix
 
 // AttachedOrderResponse is the payload for POST /attached-order.
 type AttachedOrderResponse struct {
-	OrderID      string   `json:"orderId"`
-	Status       string   `json:"status"`
-	Filled       string   `json:"filled"`
-	Trades       int      `json:"trades"`
-	GroupID      string   `json:"groupId,omitempty"`
-	TakeProfitID string   `json:"takeProfitId,omitempty"`
-	StopLossID   string   `json:"stopLossId,omitempty"`
-	TradeIDs     []string `json:"tradeIds,omitempty"`
+	OrderID           string   `json:"orderId"`
+	Status            string   `json:"status"`
+	Filled            string   `json:"filled"`
+	Trades            int      `json:"trades"`
+	GroupID           string   `json:"groupId,omitempty"`
+	TakeProfitID      string   `json:"takeProfitId,omitempty"`
+	StopLossID        string   `json:"stopLossId,omitempty"`
+	TradeIDs          []string `json:"tradeIds,omitempty"`
+	ProtectionPending bool     `json:"protectionPending,omitempty"`
 }
 
 // readProtectionPrice distinguishes omission from an invalid supplied
@@ -286,6 +286,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			writeStored(w, st, body)
 			return
 		}
+		entry.ProtectionPlan = &models.ProtectionPlan{TakeProfit: tp, StopLoss: sl, StopEntry: entry.Type == models.Stop}
 		// Once submission is admitted, a lost response must not cancel
 		// the protective work for an entry that may already have filled.
 		executionCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
@@ -306,105 +307,27 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 				return nil, err
 			}
 			entrySnap = snap
-			return snap, nil
-		}
-		placePair := func(orders []*models.Order) []attached.LegPlacement {
-			results := make([]attached.LegPlacement, len(orders))
-			eng, err := d.reg.Get(entry.Symbol, entry.Market)
-			if err != nil {
-				for i := range results {
-					results[i].Err = err
-				}
-				return results
-			}
-			var ready []*models.Order
-			var indices []int
-			for i, o := range orders {
-				if o.Market == models.Futures {
-					pos := d.futuresSettlement.GetPosition(o.AccountID, o.Symbol)
-					if pos == nil || pos.Side == o.Side || !pos.Size.IsPositive() {
-						results[i].Err = fmt.Errorf("entry has no position left to protect")
-						continue
+			protect := snap.Copy()
+			switch {
+			case entry.ProtectionPlan.StopEntry:
+				// The trade listener owns all fills from a stop entry,
+				// including an immediate trigger, so no fill is armed twice.
+				protect.Filled = 0
+			case entry.Market == models.Futures:
+				protect.Filled = 0
+				for _, trade := range tr {
+					opened := openedAttachedExposure(entry, trade)
+					if opened.Quantity.IsPositive() {
+						protect.Filled = protect.Filled.Add(opened.Quantity)
+						protect.ReduceOnlyGeneration = opened.Generation
 					}
-					o.Quantity = fixedpoint.Min(o.Quantity, pos.Size)
-					o.ReduceOnlyGeneration = pos.ReduceOnlyGeneration()
-					o.Leverage = pos.Leverage
 				}
-				if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
-					results[i].Err = err
-					continue
-				}
-				if err := d.checker.Check(o); err != nil {
-					results[i].Err = err
-					continue
-				}
-				indices = append(indices, i)
-				ready = append(ready, o)
 			}
-			for i, res := range eng.PlaceProtection(ready) {
-				results[indices[i]] = attached.LegPlacement{Order: res.Order, Err: res.Err}
-			}
-			return results
+			return protect, nil
 		}
-		// SPOT only: take the single shared reservation backing both legs —
-		// see attached.ReserveGroup's doc comment for why a spot TP/SL pair
-		// cannot let each leg reserve independently the way futures does.
-		// Scoped to BUY entries only (checked above), so the closing side is
-		// always SELL and risk.RequiredFor's spot-SELL case (notionalFor's
-		// default branch) reserves exactly ProtectedQty of the base asset,
-		// independent of price — no placeholder price needed. Reserves
-		// through the exact same ledger.Reserve + backend.Lock sequence
-		// submitOrderPipeline itself uses, so this shared lock is durably
-		// mirrored in Postgres exactly like every other reservation on this
-		// platform, not a special, less-safe path.
-		reserveGroup := func(g attached.Group) error {
-			synthetic := &models.Order{
-				AccountID: g.AccountID, Symbol: g.Symbol, Market: g.Market,
-				Side: models.Sell, Type: models.Limit, Quantity: g.ProtectedQty,
-			}
-			resAsset, resAmount := risk.RequiredFor(synthetic)
-			if !resAmount.IsPositive() {
-				return nil
-			}
-			if err := d.ledger.Reserve(g.AccountID, g.Market, resAsset, resAmount); err != nil {
-				return err
-			}
-			if d.backend.Enabled() {
-				if err := d.backend.LockMarketIdempotent(context.Background(), g.AccountID, string(g.Market), resAsset, backendclient.ToRawUnits(resAmount), g.ID); err != nil {
-					d.ledger.Release(g.AccountID, g.Market, resAsset, resAmount)
-					return err
-				}
-			}
-			return nil
-		}
-		// releaseGroup undoes reserveGroup's lock — called by attached.Execute
-		// ONLY when every leg failed to place after a successful reservation
-		// (see Execute's doc comment on the incident this fixes: without this,
-		// funds locked by reserveGroup had no leg left anywhere to eventually
-		// release them, leaving them stuck with no user-facing recovery).
-		// Recomputes the exact same asset/amount reserveGroup used, via the
-		// same risk.RequiredFor call on the same synthetic order shape, so
-		// this can never accidentally release a different amount than what
-		// was actually locked.
-		releaseGroup := func(g attached.Group) error {
-			synthetic := &models.Order{
-				AccountID: g.AccountID, Symbol: g.Symbol, Market: g.Market,
-				Side: models.Sell, Type: models.Limit, Quantity: g.ProtectedQty,
-			}
-			resAsset, resAmount := risk.RequiredFor(synthetic)
-			if !resAmount.IsPositive() {
-				return nil
-			}
-			d.ledger.Release(g.AccountID, g.Market, resAsset, resAmount)
-			if d.backend.Enabled() {
-				if err := d.backend.UnlockMarketIdempotent(context.Background(), g.AccountID, string(g.Market), resAsset, backendclient.ToRawUnits(resAmount), g.ID+":release"); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-
-		result, activatedGroup, err := attached.ExecutePair(attachedReg, attached.Command{Group: group, Entry: entry}, submit, placePair, reserveGroup, releaseGroup)
+		placer := attachedPlacer{deps: d}
+		result, activatedGroup, err := attached.ExecutePair(attachedReg, attached.Command{Group: group, Entry: entry}, submit,
+			placer.place, placer.reserve, placer.release)
 		_ = result // entry itself is the authoritative record; entrySnap below carries its post-submit state
 
 		respStatus, respBody := attachedRender(entry, entrySnap, trades, activatedGroup, status, submitErr, err)
@@ -451,6 +374,9 @@ func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*mode
 	resp.Filled = filled.String()
 	resp.Trades = len(trades)
 	resp.TradeIDs = tradeIDs(trades)
+	if entrySnap != nil && entrySnap.ProtectionPlan != nil {
+		resp.ProtectionPending = entrySnap.Status == models.StatusOpen || entrySnap.Status == models.StatusPartiallyFilled
+	}
 	if activatedGroup != nil {
 		if tp := activatedGroup.TakeProfit; tp != nil && tp.Active {
 			resp.TakeProfitID = tp.ID

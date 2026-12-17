@@ -88,6 +88,14 @@ type ComboLeg struct {
 // restored from pre-upgrade state may close.
 const LegacyReduceOnlyGeneration = "legacy"
 
+// ProtectionPlan is the immutable instruction saved on an attached
+// parent. It creates no child order until a parent fill actually settles.
+type ProtectionPlan struct {
+	TakeProfit fixedpoint.Fixed `json:"takeProfit,omitempty"`
+	StopLoss   fixedpoint.Fixed `json:"stopLoss,omitempty"`
+	StopEntry  bool             `json:"stopEntry,omitempty"`
+}
+
 // Order is the core struct shared by all asset classes.
 // Futures/Options-specific fields live in their settlement handlers, not here.
 type Order struct {
@@ -190,7 +198,8 @@ type Order struct {
 	GroupID   string `json:"groupId,omitempty"`
 	GroupRole string `json:"groupRole,omitempty"` // "TP" | "SL"
 	// AttachedParentID identifies protection resized by the book itself.
-	AttachedParentID string `json:"attachedParentId,omitempty"`
+	AttachedParentID string          `json:"attachedParentId,omitempty"`
+	ProtectionPlan   *ProtectionPlan `json:"protectionPlan,omitempty"`
 	// SharedProtectionRelease is populated only when removing the last
 	// active Spot leg, so its unused shared hold is released once.
 	SharedProtectionRelease fixedpoint.Fixed `json:"-"`
@@ -241,5 +250,9 @@ func (o *Order) Copy() *Order {
 		return nil
 	}
 	c := *o
+	if o.ProtectionPlan != nil {
+		plan := *o.ProtectionPlan
+		c.ProtectionPlan = &plan
+	}
 	return &c
 }

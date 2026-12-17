@@ -486,17 +486,17 @@ func main() {
 	comboAdapter := &comboSettlementAdapter{pool: pgPool, mdSvc: mdSvc}
 	comboSettlementRef.Store(settlement.NewComboSettlement(optionsSettlement, comboAdapter, comboAdapter))
 
-	// Attached (TP/SL) order groups: OCO cancel-sibling-on-fill and
-	// fill/exposure-aware resize live outside the matching goroutine, as an
-	// event-bus subscriber - the same pattern as the ws hub and trade
-	// history writer above - so the matching core stays untouched.
+	// Native OCO runs in the book. The event listener arms new protection
+	// tranches for previously resting entries after their fills settle.
 	attachedReg := attached.NewRegistry()
+	attachedDeps := submitDeps{
+		reg: reg, ledger: ledger, backend: backend, checker: checker,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
+		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
+	}
 	attachedCh := bus.Subscribe(10_000)
-	// spotPositionSizer (added 2026-09-16 for SPOT TP/SL support) reports the
-	// account's remaining base-asset wallet balance as its "exposure" — see
-	// that type's doc comment for why spot needs its own sizer distinct from
-	// futuresSettlement's margined-position one.
 	attachedListener := attached.NewListener(attachedReg, reg, reg, futuresSettlement, &spotPositionSizer{ledger: ledger})
+	attachedListener.ParentFill = lateAttachedParentFill(attachedDeps, attachedReg)
 	go attachedListener.Run(attachedCh)
 
 	// Futures liquidation, funding, and options expiry background loops.
@@ -673,11 +673,7 @@ func main() {
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 	}))))
 
-	mux.HandleFunc("/attached-order", withPersist(attachedOrderHandler(submitDeps{
-		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
-	}, attachedReg)))
+	mux.HandleFunc("/attached-order", withPersist(attachedOrderHandler(attachedDeps, attachedReg)))
 
 	// Options/combo trading is DISABLED (product decision: crypto spot/futures
 	// only for now). The route itself is commented out — not registered, not
