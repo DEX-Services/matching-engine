@@ -125,7 +125,8 @@ type faultProxy struct {
 	// dropAck, when it returns true for a request path, makes the proxy forward
 	// the request, wait for the backend's complete response, and then close the
 	// connection to the caller without writing it.
-	dropAck func(path string) bool
+	dropAck        func(path string) bool
+	dropAckPayload func(path string, body []byte) bool
 	// afterDrop runs once the response was discarded.
 	afterDrop func()
 	drops     atomic.Int32
@@ -144,7 +145,8 @@ func (f *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
 	f.forwarded.Add(1)
-	if fn := f.dropAck; fn != nil && fn(r.URL.Path) {
+	if (f.dropAck != nil && f.dropAck(r.URL.Path)) ||
+		(f.dropAckPayload != nil && f.dropAckPayload(r.URL.Path, body)) {
 		f.drops.Add(1)
 		if hj, ok := w.(http.Hijacker); ok {
 			if c, _, herr := hj.Hijack(); herr == nil {

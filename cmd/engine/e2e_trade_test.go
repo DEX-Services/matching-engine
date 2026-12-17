@@ -4,6 +4,7 @@ package main
 // e2e_harness_test.go. All orders and funding history are synthetic.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -102,7 +103,7 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 	beforeA, beforeB := s.spotRow("u-a"), s.spotRow("u-b")
 	code, body := buy("4", "spot-no-liquidity")
 	t.Logf("insufficient Spot FOK: %d %s", code, body)
-	if s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB || s.fillKeyCount() != 0 {
+	if s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB || s.spotFillKeyCount() != 0 {
 		t.Fatal("unfillable Spot FOK changed the wallet")
 	}
 	s.dropFillAckThenKill()
@@ -115,8 +116,8 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 		return s.spotRow("u-a")[2] == "7000000" && s.spotRow("u-b")[2] == "13000000"
 	})
 	appliedA, appliedB := s.spotRow("u-a"), s.spotRow("u-b")
-	if s.fillKeyCount() != 1 || s.journalCount("pending") != 1 {
-		t.Fatal("Spot fills were not committed as one wallet operation with one pending journal effect")
+	if keys, pending := s.spotFillKeyCount(), s.journalCount("pending"); keys != 1 || pending != 1 {
+		t.Fatalf("Spot FOK wallet transaction keys=%d, pending=%d; expected one of each", keys, pending)
 	}
 	if st := s.startEngineVerified(); !st.Verified {
 		t.Fatalf("Spot lost-ack recovery: %+v", st.Detail)
@@ -124,7 +125,7 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 	s.waitFor(t, "Spot effect applied in journal", 30*time.Second, func() bool { return s.journalCount("pending") == 0 })
 	code, body = buy("3", "spot-atomic")
 	t.Logf("repeat Spot FOK client ID: %d %s", code, body)
-	if s.fillKeyCount() != 1 || s.spotRow("u-a") != appliedA || s.spotRow("u-b") != appliedB {
+	if s.spotFillKeyCount() != 1 || s.spotRow("u-a") != appliedA || s.spotRow("u-b") != appliedB {
 		t.Fatal("Spot replay repeated a debit or credit")
 	}
 	if appliedA[3] != "0" || appliedB[1] != "0" {
@@ -239,7 +240,81 @@ func TestE2E_TradeAttachedStopRecoversAfterEntryCommitBeforeReply(t *testing.T) 
 	before := s.spotRow("u-b")
 	code, body = s.engineDo(http.MethodPost, "/attached-order?"+q.Encode())
 	t.Logf("protected entry retry uses the same client ID: %d %s", code, body)
-	if s.fillKeyCount() != 1 || len(s.engineOrders("u-b")) != 2 || s.spotRow("u-b") != before {
-		t.Fatal("protected entry replay changed the wallet or duplicated an exit")
+	if code != http.StatusOK && code != http.StatusConflict {
+		t.Fatalf("protected entry retry unexpectedly returned %d: %s", code, body)
 	}
+	if keys, exits, after := s.spotFillKeyCount(), len(s.engineOrders("u-b")), s.spotRow("u-b"); keys != 1 || exits != 2 || after != before {
+		t.Fatalf("protected replay keys=%d exits=%d wallet=%v, before=%v", keys, exits, after, before)
+	}
+}
+
+func (s *e2eStack) spotFillKeyCount() int {
+	s.t.Helper()
+	var n int
+	// Spot batches share the atomic backend endpoint but the wallet
+	// idempotency keys are prefixed with "spot:" rather than "settle-batch:".
+	if err := s.direct.QueryRow(context.Background(),
+		`SELECT count(*) FROM internal_idempotency_keys WHERE key LIKE 'spot:%'`).Scan(&n); err != nil {
+		s.t.Fatal(err)
+	}
+	return n
+}
+
+func TestE2E_TradeLiquidationLostAcknowledgementDoesNotChargeTwice(t *testing.T) {
+	s := newE2EStack(t)
+	s.startBackend()
+	for _, id := range []string{"u-a", "u-b", "u-c", "u-d"} {
+		s.addUser(id, "100000000000")
+	}
+	s.migrateClientOrders()
+	// A synthetic fee rate that fits within this isolated position's
+	// remaining margin makes this a successful liquidation fixture.
+	if _, err := s.direct.Exec(context.Background(),
+		`INSERT INTO fee_config (key, rate) VALUES ('liquidation', 0.001)
+		 ON CONFLICT (key) DO UPDATE SET rate = EXCLUDED.rate`); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("fresh start: %+v", st.Detail)
+	}
+	place := func(acct, side, kind, price, qty, id string) {
+		q := tradeFixtureQuery(acct, "BTC-BI2XUSD", "FUTURES", side, kind, price, qty, id)
+		code, body := s.engineDo(http.MethodPost, "/order?"+q.Encode())
+		mustOK(t, id, code, body)
+	}
+	place("u-a", "SELL", "LIMIT", "50000", "1", "liq-entry-maker")
+	place("u-b", "BUY", "IOC", "50000", "1", "liq-entry-owner")
+	s.waitJournalApplied(t, 1)
+	place("u-c", "BUY", "LIMIT", "45125", "2", "liq-lower-bid")
+	s.fault.dropAckPayload = func(path string, body []byte) bool {
+		return path == "/internal/settlement/fill" && bytes.Contains(body, []byte(`"category":"liquidation"`))
+	}
+	s.fault.afterDrop = s.killEngine
+	// A small confirmed trade provides a fresh lower mark and leaves a
+	// resting bid that can execute the genuinely scheduled liquidation IOC.
+	place("u-d", "SELL", "IOC", "45125", "0.1", "liq-fresh-mark")
+	s.waitFor(t, "scheduled liquidation wallet acknowledgement to be lost", 35*time.Second, func() bool {
+		return s.fault.drops.Load() == 1
+	})
+	time.Sleep(time.Second)
+	s.fault.dropAckPayload = nil
+	s.clearFaults()
+	if keys := s.fillKeyCount(); keys != 3 {
+		t.Fatalf("expected exactly 3 wallet effects (entry, new mark trade, liquidation), got %d", keys)
+	}
+	total, locked := s.backendRow("u-b")
+	if locked != "0" {
+		t.Fatalf("liquidated owner's wallet retained lock %s", locked)
+	}
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("liquidation lost-ack restart: %+v", st.Detail)
+	}
+	s.waitJournalApplied(t, 3)
+	if pos := s.enginePositions("u-b"); len(pos) != 0 {
+		t.Fatalf("proven liquidation was not restored: %+v", pos)
+	}
+	if afterTotal, afterLocked := s.backendRow("u-b"); afterTotal != total || afterLocked != locked || s.fillKeyCount() != 3 {
+		t.Fatalf("liquidation replay charged again: before %s/%s; after %s/%s", total, locked, afterTotal, afterLocked)
+	}
+	s.requireConsistent("u-b")
 }
