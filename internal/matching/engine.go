@@ -71,17 +71,18 @@ func (e *Engine) collectState(trades []*models.Trade) {
 }
 
 type request struct {
-	kind      reqKind
-	order     *models.Order    // reqSubmit
-	orderID   string           // reqCancel / reqModify
-	newPrice  fixedpoint.Fixed // reqModify
-	newQty    fixedpoint.Fixed // reqModify
-	levels    int              // reqDepth
-	account   string           // reqReplaceAccountOrders
-	orders    []*models.Order  // reqReplaceAccountOrders
-	snapshot  bool             // reqSubmit: also populate result.orderSnapshot
-	markPrice fixedpoint.Fixed // reqCheckMarkPriceTriggers
-	resultCh  chan<- result
+	kind        reqKind
+	order       *models.Order    // reqSubmit
+	orderID     string           // reqCancel / reqModify
+	newPrice    fixedpoint.Fixed // reqModify
+	newQty      fixedpoint.Fixed // reqModify
+	levels      int              // reqDepth
+	account     string           // reqReplaceAccountOrders
+	orders      []*models.Order  // reqReplaceAccountOrders
+	snapshot    bool             // reqSubmit: also populate result.orderSnapshot
+	markPrice   fixedpoint.Fixed // reqCheckMarkPriceTriggers
+	confirmSpot func([]*models.Order) error
+	resultCh    chan<- result
 }
 
 type result struct {
@@ -337,6 +338,19 @@ func (e *Engine) ReplaceAccountOrders(account string, orders []*models.Order) (r
 	return r.orders, r.accepted, r.err
 }
 
+// ReplaceSpotLadder serializes admission with matching. confirm must not
+// call back into this engine; it receives a snapshot of the old desk orders.
+func (e *Engine) ReplaceSpotLadder(account string, orders []*models.Order, confirm func([]*models.Order) error) (removed, accepted []*models.Order, err error) {
+	if e.market != models.Spot || confirm == nil {
+		return nil, nil, fmt.Errorf("missing Spot ladder admission")
+	}
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqReplaceAccountOrders, account: account, orders: orders, confirmSpot: confirm, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.orders, r.accepted, r.err
+}
+
 // OrderByID returns a copy of a resting order by ID and whether it was found in
 // the live book. A terminal order (FILLED/CANCELLED) has already been removed
 // from the book, so found=false means "not currently resting" — callers must
@@ -564,6 +578,18 @@ func (e *Engine) handle(req request) {
 	case reqReplaceAccountOrders:
 		if e.halted.Load() {
 			res.err = fmt.Errorf("symbol %s/%s is halted", e.symbol, e.market)
+			break
+		}
+		if req.confirmSpot != nil {
+			res.orders, res.accepted, res.err = e.book.ReplaceSpotLadder(req.account, req.orders, req.confirmSpot)
+			if res.err == nil {
+				for _, o := range res.orders {
+					e.publishEvent(models.EventOrderCancelled, o, nil)
+				}
+				for _, o := range res.accepted {
+					e.publishEvent(models.EventOrderOpen, o, nil)
+				}
+			}
 			break
 		}
 		// Validate the complete target before touching the current ladder. The

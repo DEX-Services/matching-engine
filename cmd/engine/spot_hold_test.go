@@ -1,7 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+
+	"github.com/dex/matching-engine/internal/backendclient"
 	"testing"
 	"time"
 
@@ -131,4 +138,78 @@ func TestSpotFOKAcrossPricesAndFailedRetry(t *testing.T) {
 	require.Equal(t, fx("814.1675"), d.ledger.Balance("buyer", models.Spot, "BI2XUSD"))
 	require.Zero(t, d.ledger.Reserved("seller", models.Spot, "BI2X"))
 	require.False(t, eng.IsHalted())
+}
+
+func TestSpotLadderConfirmsBeforePublishing(t *testing.T) {
+	for _, tc := range []string{"success", "insufficient", "crossing", "unproven wallet", "unrelated lock"} {
+		t.Run(tc, func(t *testing.T) {
+			d, eng := spotHoldFixture(t)
+			d.mmAcctLocks = newMMAccountLocks()
+			n := fixedpoint.FromInt64
+			fx := fixedpoint.MustFromString
+			const desk = "mm:BI2X:spot"
+			require.NoError(t, d.ledger.Deposit(desk, models.Spot, "BI2XUSD", n(1000)))
+			require.NoError(t, d.ledger.Deposit(desk, models.Spot, "BI2X", n(5)))
+			replace := func(qty int, clear bool) *httptest.ResponseRecorder {
+				replacement := MMReplaceRequest{Account: desk, Symbol: realFillSymbol, Market: "SPOT", ReferencePrice: "100", ReferenceTimestampMs: time.Now().UnixMilli()}
+				if !clear {
+					for i := 1; i <= 5; i++ {
+						replacement.Orders = append(replacement.Orders, MMQuoteDTO{Side: "BUY", Price: strconv.Itoa(100 - i), Qty: "1"}, MMQuoteDTO{Side: "SELL", Price: strconv.Itoa(100 + i), Qty: strconv.Itoa(qty)})
+					}
+				}
+				raw, err := json.Marshal(replacement)
+				require.NoError(t, err)
+				rec := httptest.NewRecorder()
+				marketMakerReplaceHandler(d)(rec, httptest.NewRequest(http.MethodPost, "/market-maker/replace", bytes.NewReader(raw)))
+				return rec
+			}
+			require.Equal(t, 200, replace(1, false).Code)
+			require.Len(t, eng.AllOrders(), 10)
+			require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+			require.Equal(t, n(5), d.ledger.Reserved(desk, models.Spot, "BI2X"))
+			old := eng.AllOrders()[0]
+			switch tc {
+			case "success":
+				submitHeld(t, d, heldSpotOrder("sell", models.Sell, models.Limit, 99, 1, 0))
+				require.Equal(t, fx("387.737"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Equal(t, 200, replace(1, false).Code)
+				require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Equal(t, 200, replace(0, true).Code)
+				require.Empty(t, eng.AllOrders())
+				require.Zero(t, d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Zero(t, d.ledger.Reserved(desk, models.Spot, "BI2X"))
+				return
+			case "insufficient":
+				require.Equal(t, 409, replace(2, false).Code)
+			case "crossing":
+				// Leave an external passive ask below a replacement bid.
+				require.Equal(t, 200, replace(0, true).Code)
+				submitHeld(t, d, heldSpotOrder("other", models.Sell, models.Limit, 97, 1, 0))
+				require.Equal(t, 409, replace(1, false).Code)
+				require.Len(t, eng.AllOrders(), 1)
+				require.Zero(t, d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				return
+			case "unproven wallet":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "unacknowledged", 502) }))
+				defer srv.Close()
+				t.Setenv("DEX_BACKEND_URL", srv.URL)
+				t.Setenv("DEX_BACKEND_ENGINE_SECRET", "synthetic-loopback")
+				d.backend = backendclient.New()
+				require.Equal(t, 409, replace(0, true).Code)
+				require.True(t, d.futuresSettlement.AccountBlocked(desk))
+				_, err := eng.Cancel(old.ID)
+				require.Error(t, err)
+			case "unrelated lock":
+				require.NoError(t, d.ledger.Reserve(desk, models.Spot, "BI2XUSD", n(1)))
+				require.Equal(t, 409, replace(0, true).Code)
+				require.Equal(t, fx("488.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				return
+			}
+			_, found := eng.OrderByID(old.ID)
+			require.True(t, found)
+			require.Len(t, eng.AllOrders(), 10)
+			require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+			require.Equal(t, n(5), d.ledger.Reserved(desk, models.Spot, "BI2X"))
+		})
+	}
 }

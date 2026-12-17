@@ -154,6 +154,36 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			return
 		}
 
+		respond := func(removed, accepted []*models.Order) {
+			out := make([]OpenOrderDTO, 0, len(accepted))
+			for _, o := range accepted {
+				out = append(out, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
+			}
+			removedOut := make([]OpenOrderDTO, 0, len(removed))
+			for _, o := range removed {
+				removedOut = append(removedOut, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
+			}
+			writeJSON(w, http.StatusOK, MMReplaceResponse{Status: "REPLACED", ReferencePrice: ref.String(), ReferenceTimestampMs: req.ReferenceTimestampMs, Orders: out, Removed: removedOut})
+		}
+		if market == models.Spot {
+			eng, err := d.reg.Get(req.Symbol, market)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			// Do not publish new fee-bearing Spot orders against the old wallet
+			// lock, or replace that lock while its old quotes can still trade.
+			removed, accepted, err := eng.ReplaceSpotLadder(req.Account, orders, func(previous []*models.Order) error {
+				return d.swapSpotHolds(r, req, previous, targets)
+			})
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			respond(removed, accepted)
+			return
+		}
+
 		// Fetch existing account reservations before replacing them. Dedicated MM
 		// wallets have no unrelated orders, so these are their exact old totals.
 		eng, _ := d.reg.Get(req.Symbol, market)
@@ -243,14 +273,52 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 				return
 			}
 		}
-		out := make([]OpenOrderDTO, 0, len(accepted))
-		for _, o := range accepted {
-			out = append(out, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
-		}
-		removedOut := make([]OpenOrderDTO, 0, len(removed))
-		for _, o := range removed {
-			removedOut = append(removedOut, OpenOrderDTO{ID: o.ID, Symbol: o.Symbol, Market: string(o.Market), Side: string(o.Side), Price: o.Price.String(), Qty: o.Quantity.String(), Filled: o.Filled.String(), Status: string(o.Status)})
-		}
-		writeJSON(w, http.StatusOK, MMReplaceResponse{Status: "REPLACED", ReferencePrice: ref.String(), ReferenceTimestampMs: req.ReferenceTimestampMs, Orders: out, Removed: removedOut})
+		respond(removed, accepted)
 	}
+}
+
+// swapSpotHolds runs on the symbol goroutine, while its previous quotes
+// are still intact. Stage only increases, then free decreases after proof.
+// No network call is made under the shared ledger mutex.
+func (d submitDeps) swapSpotHolds(r *http.Request, req MMReplaceRequest, previous []*models.Order, targets map[string]fixedpoint.Fixed) error {
+	parts := strings.SplitN(req.Symbol, "-", 2)
+	if len(parts) != 2 {
+		return fmt.Errorf("invalid Spot ladder symbol")
+	}
+	old := map[string]fixedpoint.Fixed{}
+	for _, o := range previous {
+		asset, amount := risk.ReleaseAmountFor(o)
+		old[asset] = old[asset].Add(amount)
+	}
+	raw := map[string]string{}
+	for _, asset := range parts {
+		if d.ledger.Reserved(req.Account, models.Spot, asset) != old[asset] {
+			return fmt.Errorf("Spot ladder cannot replace unrelated %s locks", asset)
+		}
+		raw[asset] = backendclient.ToRawUnits(targets[asset])
+	}
+	staged := map[string]fixedpoint.Fixed{}
+	for _, asset := range parts {
+		if inc := targets[asset].Sub(old[asset]); inc.IsPositive() {
+			if err := d.ledger.Reserve(req.Account, models.Spot, asset, inc); err != nil {
+				for a, n := range staged {
+					d.ledger.Release(req.Account, models.Spot, a, n)
+				}
+				return err
+			}
+			staged[asset] = inc
+		}
+	}
+	if err := d.backend.ReplaceLocksMarket(r.Context(), req.Account, string(models.Spot), raw); err != nil {
+		// A lost response may mean the replacement committed. Keep the
+		// larger holds until restart rather than guessing which is correct.
+		d.futuresSettlement.HoldSpotWalletUntilRestart(req.Account)
+		return fmt.Errorf("Spot ladder lock outcome unproven: %w", err)
+	}
+	for _, asset := range parts {
+		if dec := old[asset].Sub(targets[asset]); dec.IsPositive() {
+			d.ledger.Release(req.Account, models.Spot, asset, dec)
+		}
+	}
+	return nil
 }

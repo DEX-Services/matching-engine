@@ -55,6 +55,12 @@ func (s *SpotSettlement) SpotAccountHeld(id string) bool {
 	return s.guard != nil && s.guard.AccountBlocked(id)
 }
 
+// HoldSpotWalletUntilRestart is the shared reconciliation fence for an
+// unacknowledged replacement of a dedicated Spot desk's wallet locks.
+func (f *FuturesSettlement) HoldSpotWalletUntilRestart(account string) {
+	f.holdUntilRestart([]string{account})
+}
+
 type spotJournal interface {
 	BeginWithProtection(context.Context, string, []string, string, string, []models.ProtectionIntent) (bool, string, error)
 	MarkApplied(context.Context, string) error
