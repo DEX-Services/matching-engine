@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/shopspring/decimal"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
 
 	"github.com/dex/matching-engine/internal/backendclient"
 	"github.com/dex/matching-engine/internal/events"
@@ -32,6 +34,19 @@ type Position struct {
 	Leverage   int
 	MarginMode string // models.MarginIsolated | models.MarginCross
 	UpdatedAt  time.Time
+
+	// Generation changes only when the position is opened anew. The same
+	// value survives partial closes, additional entries and restart.
+	Generation string `json:"generation,omitempty"`
+}
+
+// ReduceOnlyGeneration gives pre-upgrade positions a stable binding too.
+// An unbound pre-upgrade resting order uses only this legacy generation.
+func (p *Position) ReduceOnlyGeneration() string {
+	if p.Generation == "" {
+		return models.LegacyReduceOnlyGeneration
+	}
+	return p.Generation
 }
 
 // IsCrossMargin reports whether the position uses cross margin.
@@ -212,12 +227,20 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		t := l.trade
 		buyerID := t.BuyOrder.AccountID
 		sellerID := t.SellOrder.AccountID
+		if err := f.checkReduceOnlyFill(t.BuyOrder, symbol, models.Buy, t.Quantity); err != nil {
+			snapshot.rollback(tx.txn)
+			return i, err
+		}
 		if err := f.applyFill(tx, t.ID, buyerID, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, t.BuyOrder.InternalLiquidation, l.buyerFee); err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply buyer fill: %w", err)
 		}
 		if settleAfterBuyerHook != nil {
 			settleAfterBuyerHook()
+		}
+		if err := f.checkReduceOnlyFill(t.SellOrder, symbol, models.Sell, t.Quantity); err != nil {
+			snapshot.rollback(tx.txn)
+			return i, err
 		}
 		if err := f.applyFill(tx, t.ID, sellerID, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, t.SellOrder.InternalLiquidation, l.sellerFee); err != nil {
 			snapshot.rollback(tx.txn)
@@ -640,7 +663,7 @@ func (f *FuturesSettlement) updatePosition(accountID, symbol string, side models
 
 	pos, ok := f.positions[key]
 	if !ok {
-		pos = &Position{AccountID: accountID, Symbol: symbol, Side: side, MarginMode: marginMode}
+		pos = &Position{AccountID: accountID, Symbol: symbol, Side: side, MarginMode: marginMode, Generation: uuid.NewString()}
 		f.positions[key] = pos
 	}
 
@@ -712,6 +735,36 @@ func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quote
 	if err := f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin); err != nil {
 		slog.Error("ClosePosition: ledger settlement failed", "account", accountID, "symbol", symbol, "err", err)
 	}
+}
+
+// ReduceOnlyCapacity is matching's advisory snapshot. The authoritative
+// check runs just before each leg, under the settlement transaction lock.
+func (f *FuturesSettlement) ReduceOnlyCapacity(o *models.Order) (fixedpoint.Fixed, string) {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
+	return f.reduceOnlyCapacity(o, o.Symbol, o.Side)
+}
+
+func (f *FuturesSettlement) reduceOnlyCapacity(o *models.Order, symbol string, side models.OrderSide) (fixedpoint.Fixed, string) {
+	pos := f.position(o.AccountID, symbol)
+	if pos == nil || !pos.Size.IsPositive() || pos.Side == side {
+		return 0, ""
+	}
+	generation := pos.ReduceOnlyGeneration()
+	if o.ReduceOnlyGeneration != "" && o.ReduceOnlyGeneration != generation {
+		return 0, ""
+	}
+	return pos.Size, generation
+}
+
+func (f *FuturesSettlement) checkReduceOnlyFill(o *models.Order, symbol string, side models.OrderSide, qty fixedpoint.Fixed) error {
+	if o.ReduceOnly {
+		available, _ := f.reduceOnlyCapacity(o, symbol, side)
+		if !qty.IsPositive() || qty.GreaterThan(available) {
+			return &models.ReduceOnlyUnavailable{OrderID: o.ID}
+		}
+	}
+	return nil
 }
 
 // GetPosition returns a copy of the current position for an account/symbol,

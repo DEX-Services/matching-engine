@@ -34,6 +34,17 @@ type Trade struct {
 	SellOrder *Order `json:"-"`
 }
 
+// ReduceOnlyUnavailable identifies an ordinary race between matching's
+// quantity check and settlement, e.g. a liquidation closed the position.
+// No part of the refused fill (or FOK batch) was applied.
+type ReduceOnlyUnavailable struct {
+	OrderID string
+}
+
+func (*ReduceOnlyUnavailable) Error() string {
+	return "reduce-only position is no longer available for this fill"
+}
+
 // Copy returns a deep copy, including nil-safe copies of BuyOrder/SellOrder,
 // safe for handing to callers outside the engine goroutine.
 func (t *Trade) Copy() *Trade {

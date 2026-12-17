@@ -98,7 +98,7 @@ type result struct {
 }
 
 // ReleaseFunc returns an order's reserved funds to the risk ledger. Invoked
-// for any resting maker order cancelled by self-trade prevention.
+// for resting orders removed by user or automatic cancellation.
 type ReleaseFunc func(order *models.Order)
 
 // resultChanPool recycles the buffered `chan result` every blocking public
@@ -151,6 +151,12 @@ func (NoopSettlement) Settle(_ *models.Trade) error { return nil }
 // require it; SettleBatch returns the index of the failing trade.
 type BatchSettlementHandler interface {
 	SettleBatch(trades []*models.Trade) (int, error)
+}
+
+// ReduceOnlySizer is implemented by futures settlement. Its answer is
+// advisory; the same condition is validated again during settlement.
+type ReduceOnlySizer interface {
+	ReduceOnlyCapacity(*models.Order) (fixedpoint.Fixed, string)
 }
 
 // ── Engine ────────────────────────────────────────────────────────────────────
@@ -231,6 +237,9 @@ func NewEngine(symbol string, market models.MarketType, pub EventPublisher, sh S
 	}
 	e.seq.Store(startSeq)
 	e.book.SetFillGate(sh.Settle)
+	if ps, ok := sh.(ReduceOnlySizer); ok && market == models.Futures {
+		e.book.SetReduceOnlyCapacity(ps.ReduceOnlyCapacity)
+	}
 	if bs, ok := sh.(BatchSettlementHandler); ok {
 		e.book.SetBatchGate(bs.SettleBatch)
 	}
@@ -505,31 +514,12 @@ func (e *Engine) handle(req request) {
 		// has always instead watched the continuous mark price on a timer;
 		// TP/SL stop-loss legs (internal/attached's BuildLegOrder) had no
 		// equivalent, so a mark price drifting past a user's SL level in a
-		// quiet/thin book would not fire it until the next real trade
-		// happened to occur there. cmd/engine wires a periodic sweep (see
-		// that package's mark-price trigger loop, mirroring
-		// liquidation.Engine.Run) that calls this for every FUTURES symbol.
-		// No incoming "taker" order exists here (unlike reqSubmit/reqModify),
-		// so this publishes only the activated stops' own resulting state and
-		// releases whatever the triggering cancelled (e.g. an OCO sibling via
-		// internal/attached's listener reacting to the activation event) —
-		// there is deliberately no postProcess(order, ...) call to skip here.
+		// quiet book would not fire it until the next real trade. Publish
+		// both the activated stops and the maker outcomes of any fills.
 		trades, cancelled := e.book.CheckMarkPriceTriggers(req.markPrice)
 		res.trades = trades
-		for _, activated := range e.book.DrainActivated() {
-			switch activated.Status {
-			case models.StatusOpen:
-				e.publishEvent(models.EventOrderOpen, activated, nil)
-			case models.StatusPartiallyFilled:
-				e.publishEvent(models.EventOrderPartial, activated, nil)
-			case models.StatusFilled:
-				e.publishEvent(models.EventOrderFilled, activated, nil)
-			case models.StatusCancelled:
-				e.publishEvent(models.EventOrderCancelled, activated, nil)
-			case models.StatusRejected:
-				e.publishEvent(models.EventOrderRejected, activated, nil)
-			}
-		}
+		e.publishBookEvents(trades, cancelled)
+		e.publishActivated(trades)
 		for _, c := range cancelled {
 			e.release(c)
 		}
@@ -625,39 +615,43 @@ func (e *Engine) handle(req request) {
 	req.resultCh <- res
 }
 
-// postProcessAndCancel runs the taker/trade event pipeline and releases +
-// publishes cancellation events for any self-trade-cancelled maker orders,
-// interleaving all events in chronological (UpdatedAt/ExecutedAt) order.
+// postProcessAndCancel publishes taker, trade, stop activation and maker
+// outcomes; any cancelled maker also goes through the ordinary release path.
 func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trade, cancelled []*models.Order, failed *orderbook.SettlementFailedError) {
-	e.postProcess(order, trades, cancelled, failed)
-	// Stop orders triggered by these trades became live market/limit orders;
-	// publish their resulting state so clients see the activation.
-	for _, activated := range e.book.DrainActivated() {
-		switch activated.Status {
-		case models.StatusOpen:
-			e.publishEvent(models.EventOrderOpen, activated, nil)
-		case models.StatusPartiallyFilled:
-			e.publishEvent(models.EventOrderPartial, activated, nil)
-		case models.StatusFilled:
-			e.publishEvent(models.EventOrderFilled, activated, nil)
-		case models.StatusCancelled:
-			e.publishEvent(models.EventOrderCancelled, activated, nil)
-		case models.StatusRejected:
-			e.publishEvent(models.EventOrderRejected, activated, nil)
+	e.publishTakerResult(order, trades)
+	e.publishBookEvents(trades, cancelled)
+	if failed != nil {
+		slog.Error("settlement failed; halting symbol, fill NOT applied or published",
+			"tradeId", failed.Trade.ID, "symbol", failed.Trade.Symbol, "price", failed.Trade.Price, "qty", failed.Trade.Quantity, "err", failed.Err)
+		e.publishEvent(models.EventTradeSettlementFailed, nil, failed.Trade)
+		e.halted.Store(true)
+		if e.onAutoHalt != nil {
+			e.onAutoHalt("CIRCUIT_BREAK", fmt.Sprintf("settlement failed for trade %s: %v", failed.Trade.ID, failed.Err))
 		}
 	}
+	e.publishActivated(trades)
 	for _, c := range cancelled {
 		e.release(c)
 	}
 }
 
-// postProcess publishes the results of a matching run. Every trade in trades
-// was settled by the book's fill gate before it was applied, so it is
-// published as a successful trade. If failed is set, the fill it names was
-// refused and never applied. That failure is published and the symbol halts.
-func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancelled []*models.Order, failed *orderbook.SettlementFailedError) {
-	// Publish order state event for the incoming (taker) order. Its status
-	// reflects only applied fills: a refused fill cancels the remainder.
+func (e *Engine) publishActivated(trades []*models.Trade) {
+	for _, activated := range e.book.DrainActivated() {
+		e.publishTakerResult(activated, trades)
+	}
+}
+
+func (e *Engine) publishTakerResult(order *models.Order, trades []*models.Trade) {
+	// An order that filled before its reduce-only remainder was cancelled
+	// still needs a partial-fill event (for example, for attached orders).
+	if order.Status == models.StatusCancelled && order.RejectReason == orderbook.ReduceOnlyCancellationReason {
+		for _, t := range trades {
+			if t.TakerOrderID == order.ID {
+				e.publishReduceOnlyPartial(order)
+				break
+			}
+		}
+	}
 	switch order.Status {
 	case models.StatusOpen:
 		e.publishEvent(models.EventOrderOpen, order, nil)
@@ -667,26 +661,34 @@ func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancel
 		e.publishEvent(models.EventOrderFilled, order, nil)
 	case models.StatusCancelled:
 		e.publishEvent(models.EventOrderCancelled, order, nil)
+	case models.StatusRejected:
+		e.publishEvent(models.EventOrderRejected, order, nil)
 	}
+}
 
-	// Interleave trade and self-trade-cancellation events in the chronological
-	// order they actually occurred inside matchAggressively (by ExecutedAt /
-	// UpdatedAt, both stamped via time.Now() in that single-goroutine loop),
-	// rather than always publishing all trades before all cancellations.
+func (e *Engine) publishReduceOnlyPartial(order *models.Order) {
+	partial := order.Copy()
+	partial.Status = models.StatusPartiallyFilled
+	partial.RejectReason = ""
+	e.publishEvent(models.EventOrderPartial, partial, nil)
+}
+
+func (e *Engine) publishBookEvents(trades []*models.Trade, cancelled []*models.Order) {
+	// Use each trade's actual maker (including trades created by stop
+	// activations) and keep cancellations in chronological order.
 	type postItem struct {
-		isTrade bool
-		trade   *models.Trade
-		maker   *models.Order
+		trade *models.Trade
+		maker *models.Order
 	}
 	items := make([]postItem, 0, len(trades)+len(cancelled))
 	for _, t := range trades {
-		items = append(items, postItem{isTrade: true, trade: t})
+		items = append(items, postItem{trade: t})
 	}
 	for _, c := range cancelled {
-		items = append(items, postItem{isTrade: false, maker: c})
+		items = append(items, postItem{maker: c})
 	}
 	timestamp := func(it postItem) time.Time {
-		if it.isTrade {
+		if it.trade != nil {
 			return it.trade.ExecutedAt
 		}
 		return it.maker.UpdatedAt
@@ -694,34 +696,26 @@ func (e *Engine) postProcess(order *models.Order, trades []*models.Trade, cancel
 	sort.SliceStable(items, func(i, j int) bool {
 		return timestamp(items[i]).Before(timestamp(items[j]))
 	})
-
 	for _, it := range items {
-		if !it.isTrade {
+		if it.trade == nil {
 			e.publishEvent(models.EventOrderCancelled, it.maker, nil)
 			continue
 		}
 		trade := it.trade
 		e.publishEvent(models.EventTrade, nil, trade)
-
-		maker := trade.BuyOrder
-		if maker.ID == order.ID {
-			maker = trade.SellOrder
+		maker := trade.SellOrder
+		if trade.MakerSide == models.Buy {
+			maker = trade.BuyOrder
 		}
 		switch maker.Status {
 		case models.StatusPartiallyFilled:
 			e.publishEvent(models.EventOrderPartial, maker, nil)
 		case models.StatusFilled:
 			e.publishEvent(models.EventOrderFilled, maker, nil)
-		}
-	}
-
-	if failed != nil {
-		slog.Error("settlement failed; halting symbol, fill NOT applied or published",
-			"tradeId", failed.Trade.ID, "symbol", failed.Trade.Symbol, "price", failed.Trade.Price, "qty", failed.Trade.Quantity, "err", failed.Err)
-		e.publishEvent(models.EventTradeSettlementFailed, nil, failed.Trade)
-		e.halted.Store(true)
-		if e.onAutoHalt != nil {
-			e.onAutoHalt("CIRCUIT_BREAK", fmt.Sprintf("settlement failed for trade %s: %v", failed.Trade.ID, failed.Err))
+		case models.StatusCancelled:
+			if maker.RejectReason == orderbook.ReduceOnlyCancellationReason {
+				e.publishReduceOnlyPartial(maker)
+			}
 		}
 	}
 }

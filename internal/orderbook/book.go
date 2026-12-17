@@ -99,6 +99,8 @@ type Book struct {
 	batchGate func([]*models.Trade) (int, error)
 	fillErr   *SettlementFailedError
 
+	reduceOnlyCapacity func(*models.Order) (fixedpoint.Fixed, string)
+
 	// version increments on every mutation that could change what Depth()
 	// returns for either side: adding/removing a resting order (addToBook/
 	// removeFromBook) AND partial fills, which mutate a resting maker's
@@ -143,7 +145,8 @@ func New(symbol string, market models.MarketType) *Book {
 // ─── Public interface ────────────────────────────────────────────────────────
 
 // Submit processes an incoming order against the book and returns generated
-// trades plus any resting maker orders cancelled by self-trade prevention.
+// trades plus any resting makers cancelled by self-trade prevention or
+// because a reduce-only order can no longer close its original position.
 // Trades executed by the incoming order may trigger resting stop orders;
 // their executions are appended to the returned slices, and the activated
 // stop orders themselves are retrievable via DrainActivated.
@@ -170,7 +173,8 @@ func (b *Book) Submit(order *models.Order) ([]*models.Trade, []*models.Order, er
 // SetFillGate installs a function that is called for every fill, before the
 // fill is applied to the book. Returning an error refuses the fill: nothing
 // changes for that fill and matching stops. The engine uses this to settle
-// each fill before the book reflects it.
+// each fill before the book reflects it. A typed reduce-only refusal is
+// an exception: it cancels the stale order, not the symbol.
 func (b *Book) SetFillGate(gate func(*models.Trade) error) {
 	b.fillGate = gate
 }
@@ -211,6 +215,14 @@ func (b *Book) submitCore(order *models.Order) ([]*models.Trade, []*models.Order
 	}
 
 	order.UpdatedAt = time.Now()
+
+	if b.isReduceOnly(order) && !b.bindReduceOnly(order) {
+		b.cancelReduceOnly(order)
+		if order.Type == models.FOK {
+			return nil, nil, ErrFOKNotFilled
+		}
+		return nil, nil, nil
+	}
 
 	switch order.Type {
 	case models.Market:
@@ -388,7 +400,7 @@ func (b *Book) processMarket(order *models.Order) ([]*models.Trade, []*models.Or
 		if order.Filled.IsZero() {
 			order.RejectReason = "no fill affordable within budget, slippage or available liquidity"
 		}
-	} else if order.RemainingQty().IsPositive() {
+	} else if order.Status != models.StatusCancelled && order.RemainingQty().IsPositive() {
 		// Market orders cannot rest; cancel any unfilled remainder.
 		order.Status = models.StatusCancelled
 		order.RejectReason = "insufficient opposing liquidity to fill remainder"
@@ -402,7 +414,7 @@ func (b *Book) processLimit(order *models.Order) ([]*models.Trade, []*models.Ord
 	if err != nil {
 		return trades, cancelled, err
 	}
-	if order.RemainingQty().IsPositive() {
+	if order.Status != models.StatusCancelled && order.RemainingQty().IsPositive() {
 		// Rest the unfilled remainder.
 		if _, err := b.restOrder(order); err != nil {
 			return trades, cancelled, err
@@ -416,7 +428,7 @@ func (b *Book) processIOC(order *models.Order) ([]*models.Trade, []*models.Order
 	if err != nil {
 		return trades, cancelled, err
 	}
-	if order.RemainingQty().IsPositive() {
+	if order.Status != models.StatusCancelled && order.RemainingQty().IsPositive() {
 		// IOC: cancel remainder immediately; never rests.
 		order.Status = models.StatusCancelled
 		order.RejectReason = "IOC remainder cancelled: insufficient opposing liquidity"
@@ -436,7 +448,12 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 	// Plan every fill without mutating the book. If the plan needs more than
 	// one settlement, all fills must settle as one unit: a partial FOK fill
 	// is never allowed. Reject before any change when that cannot be done.
-	steps := b.planFOK(order)
+	steps, fillable := b.planFOK(order)
+	if !fillable {
+		order.Status = models.StatusCancelled
+		order.RejectReason = ErrFOKNotFilled.Error()
+		return nil, nil, ErrFOKNotFilled
+	}
 	var trades []*models.Trade
 	for _, s := range steps {
 		if s.trade != nil {
@@ -450,6 +467,10 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 			return nil, nil, ErrFOKNotAtomic
 		}
 		if idx, err := b.batchGate(trades); err != nil {
+			if isReduceOnlyRefusal(err) {
+				b.cancelReduceOnly(order)
+				return nil, nil, ErrFOKNotFilled
+			}
 			if idx < 0 || idx >= len(trades) {
 				idx = 0
 			}
@@ -459,6 +480,10 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 		}
 	} else if b.fillGate != nil && len(trades) == 1 {
 		if err := b.fillGate(trades[0]); err != nil {
+			if isReduceOnlyRefusal(err) {
+				b.cancelReduceOnly(order)
+				return nil, nil, ErrFOKNotFilled
+			}
 			b.failAggressor(order, err)
 			b.fillErr = &SettlementFailedError{Trade: trades[0], Err: err}
 			return nil, nil, b.fillErr
@@ -470,12 +495,18 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 	var cancelled []*models.Order
 	var applied []*models.Trade
 	for _, s := range steps {
-		if s.selfCancel {
+		switch {
+		case s.selfCancel:
 			cancelled = append(cancelled, b.cancelSelfMaker(s.maker))
-			continue
+		case s.reduceCancel:
+			cancelled = append(cancelled, b.cancelReduceOnlyMaker(s.maker))
+		default:
+			b.applyFill(order, s.maker, s.trade, s.qty, 0)
+			applied = append(applied, s.trade)
+			if b.reduceOnlyExhausted(s.maker) {
+				cancelled = append(cancelled, b.cancelReduceOnlyMaker(s.maker))
+			}
 		}
-		b.applyFill(order, s.maker, s.trade, s.qty, 0)
-		applied = append(applied, s.trade)
 	}
 	if order.RemainingQty().IsZero() {
 		order.Status = models.StatusFilled
@@ -483,20 +514,32 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 	return applied, cancelled, nil
 }
 
-// fokStep is one planned action of a FOK order: either a self-trade
-// cancellation of a same-account maker, or a fill with its trade.
+// fokStep is a planned action: cancel a same-account or stale reduce-only
+// maker, or execute a fill.
 type fokStep struct {
-	maker      *models.Order
-	selfCancel bool
-	trade      *models.Trade
-	qty        fixedpoint.Fixed
+	maker        *models.Order
+	selfCancel   bool
+	reduceCancel bool
+	trade        *models.Trade
+	qty          fixedpoint.Fixed
 }
 
-// planFOK lists, in matching order, the fills and self-trade cancellations the
-// order would produce against the current book. It reads the book only.
-func (b *Book) planFOK(aggressor *models.Order) []fokStep {
+// planFOK lists the fills and cancellations in matching order without
+// changing the book.
+func (b *Book) planFOK(aggressor *models.Order) ([]fokStep, bool) {
 	var steps []fokStep
 	remaining := aggressor.RemainingQty()
+	if b.isReduceOnly(aggressor) && remaining.GreaterThan(b.reduceOnlyRemaining(aggressor)) {
+		return nil, false
+	}
+	// FOK is only a plan here: its fills haven't updated positions yet.
+	// All makers trade in the same direction; subtract their earlier
+	// planned fills (including non-reduce-only orders) from today's cap.
+	// Settlement still checks for any changes outside this book.
+	var planned map[string]fixedpoint.Fixed
+	if b.market == models.Futures {
+		planned = make(map[string]fixedpoint.Fixed)
+	}
 	for _, level := range b.oppositeLevels(aggressor) {
 		if !remaining.IsPositive() || !b.priceAcceptable(aggressor, level.Price) {
 			break
@@ -510,6 +553,17 @@ func (b *Book) planFOK(aggressor *models.Order) []fokStep {
 				continue
 			}
 			qty := fixedpoint.Min(remaining, maker.RemainingQty())
+			if b.isReduceOnly(maker) {
+				available := b.reduceOnlyRemaining(maker).Sub(planned[maker.AccountID])
+				if !available.IsPositive() {
+					steps = append(steps, fokStep{maker: maker, reduceCancel: true})
+					continue
+				}
+				qty = fixedpoint.Min(qty, available)
+			}
+			if planned != nil {
+				planned[maker.AccountID] = planned[maker.AccountID].Add(qty)
+			}
 			steps = append(steps, fokStep{
 				maker: maker,
 				trade: b.buildTrade(aggressor, maker, qty, maker.Price),
@@ -518,7 +572,7 @@ func (b *Book) planFOK(aggressor *models.Order) []fokStep {
 			remaining = remaining.Sub(qty)
 		}
 	}
-	return steps
+	return steps, remaining.IsZero()
 }
 
 func (b *Book) processPostOnly(order *models.Order) ([]*models.Trade, error) {
@@ -536,12 +590,19 @@ func (b *Book) processPostOnly(order *models.Order) ([]*models.Trade, error) {
 // matchAggressively walks the opposite side of the book and generates trades
 // until the incoming order is fully filled or no more matching levels exist.
 // The second return value lists resting maker orders that were cancelled by
-// self-trade prevention (see selfTradeCancelled) rather than matched.
+// self-trade prevention or exhausted reduce-only capacity rather than matched.
 func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*models.Order, error) {
 	var trades []*models.Trade
 	var cancelledMakers []*models.Order
 
-	for aggressorCapacity(aggressor).IsPositive() {
+	for capacity := aggressorCapacity(aggressor); capacity.IsPositive(); capacity = aggressorCapacity(aggressor) {
+		if b.isReduceOnly(aggressor) {
+			capacity = fixedpoint.Min(capacity, b.reduceOnlyRemaining(aggressor))
+			if !capacity.IsPositive() {
+				b.cancelReduceOnly(aggressor)
+				break
+			}
+		}
 		level := b.bestOppositeLevel(aggressor)
 		if level == nil {
 			break
@@ -568,8 +629,16 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 			continue
 		}
 
-		// Determine fill quantity: minimum of remaining on both sides.
-		fillQty := fixedpoint.Min(aggressorCapacity(aggressor), maker.RemainingQty())
+		// Limit the trade to the live position size of either reduce-only
+		// side. A stale maker is removed without consuming taker quantity.
+		fillQty := fixedpoint.Min(capacity, maker.RemainingQty())
+		if b.isReduceOnly(maker) {
+			fillQty = fixedpoint.Min(fillQty, b.reduceOnlyRemaining(maker))
+			if !fillQty.IsPositive() {
+				cancelledMakers = append(cancelledMakers, b.cancelReduceOnlyMaker(maker))
+				continue
+			}
+		}
 		fillPrice := maker.Price // price-time priority: maker sets the price
 		var cost fixedpoint.Fixed
 		if aggressor.Budget.IsPositive() {
@@ -596,6 +665,17 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// and matching stops here. Fills already applied stay applied.
 		if b.fillGate != nil {
 			if err := b.fillGate(trade); err != nil {
+				var stale *models.ReduceOnlyUnavailable
+				if errors.As(err, &stale) {
+					switch stale.OrderID {
+					case maker.ID:
+						cancelledMakers = append(cancelledMakers, b.cancelReduceOnlyMaker(maker))
+						continue
+					case aggressor.ID:
+						b.cancelReduceOnly(aggressor)
+						return trades, cancelledMakers, nil
+					}
+				}
 				b.failAggressor(aggressor, err)
 				b.fillErr = &SettlementFailedError{Trade: trade, Err: err}
 				return trades, cancelledMakers, b.fillErr
@@ -604,6 +684,9 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 
 		b.applyFill(aggressor, maker, trade, fillQty, cost)
 		trades = append(trades, trade)
+		if b.reduceOnlyExhausted(maker) {
+			cancelledMakers = append(cancelledMakers, b.cancelReduceOnlyMaker(maker))
+		}
 	}
 
 	if aggressor.RemainingQty().IsZero() {

@@ -84,6 +84,10 @@ type ComboLeg struct {
 	Ratio  int    `json:"ratio"`
 }
 
+// LegacyReduceOnlyGeneration is the only generation an unbound order
+// restored from pre-upgrade state may close.
+const LegacyReduceOnlyGeneration = "legacy"
+
 // Order is the core struct shared by all asset classes.
 // Futures/Options-specific fields live in their settlement handlers, not here.
 type Order struct {
@@ -115,6 +119,10 @@ type Order struct {
 
 	// ReduceOnly applies to futures; ignored by spot settlement.
 	ReduceOnly bool `json:"reduceOnly,omitempty"`
+
+	// ReduceOnlyGeneration binds a futures close to one position lifetime.
+	// Persisted with resting orders; not accepted as order-entry input.
+	ReduceOnlyGeneration string `json:"reduceOnlyGeneration,omitempty"`
 
 	// AccountID is required for risk/balance checks (Phase 3+).
 	AccountID string `json:"accountId"`

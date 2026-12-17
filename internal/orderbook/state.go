@@ -77,6 +77,11 @@ func (b *Book) Restore(orders []*models.Order) error {
 			return fmt.Errorf("restore: order %s has no remaining quantity", o.ID)
 		}
 		cp := o.Copy()
+		if b.isReduceOnly(cp) && cp.ReduceOnlyGeneration == "" {
+			// Never rebind an old close to a post-upgrade position, even
+			// if that position reopened on the same side.
+			cp.ReduceOnlyGeneration = models.LegacyReduceOnlyGeneration
+		}
 		if cp.Type == models.Stop {
 			b.stopOrders[cp.ID] = cp
 			b.addToStopIndex(cp)

@@ -550,9 +550,8 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 
 	// Reduce-only enforcement (futures only): reject an order that would
 	// increase or flip the account's position instead of only shrinking it.
-	// Checked against the position as it stands at order-entry time; this is
-	// a pre-trade guard, not a per-fill clamp, consistent with how the
-	// reservation sizing below is also computed at entry time.
+	// Reject invalid quantities at entry, then bind the order so matching
+	// and settlement can recheck the same position while it is live.
 	if o.Budget.IsPositive() {
 		if err := prepareBudgetOrder(d, o); err != nil {
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
@@ -563,6 +562,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		if err := checkReduceOnly(o, pos); err != nil {
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
 		}
+		o.ReduceOnlyGeneration = pos.ReduceOnlyGeneration()
 	}
 
 	// Options AND combos are DISABLED (see markets.go's optionsEnabled for the

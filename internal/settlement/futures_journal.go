@@ -360,6 +360,12 @@ func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []strin
 		st := models.StatusPartiallyFilled
 		if !o.Quantity.GreaterThan(filled[id]) {
 			st = models.StatusFilled
+		} else if o.ReduceOnly {
+			// A fill that exhausts the position also cancels this order's
+			// surplus. Record the tombstone intent if state flush lags.
+			if available, _ := f.reduceOnlyCapacity(o, symbol, o.Side); !available.IsPositive() {
+				st = models.StatusCancelled
+			}
 		}
 		post.Orders = append(post.Orders, PostOrder{ID: id, Filled: filled[id], Status: st})
 	}

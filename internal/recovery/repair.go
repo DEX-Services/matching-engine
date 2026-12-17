@@ -108,7 +108,7 @@ func RepairFromJournal(snap statestore.Snapshot, missing []string, effects []Eff
 
 	for _, id := range order {
 		o := orders[id]
-		if o.RemainingQty().Sign() <= 0 {
+		if o.IsTerminal() || o.RemainingQty().Sign() <= 0 {
 			if changedOrders[id] {
 				out.Orders = append(out.Orders, orderbook.OrderState{ID: id})
 			}
