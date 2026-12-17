@@ -100,12 +100,51 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 		mustOK(t, "Spot maker", code, body)
 	}
 	s.waitFor(t, "all Spot maker holds", 30*time.Second, func() bool { return s.spotRow("u-a")[3] == "3000000" })
+	// Keep an unrelated reservation on the same account and quote asset.
+	// No rejection or restart may consume it by unlocking a generic amount.
+	resting := tradeFixtureQuery("u-b", e2eSpotSymbol, "SPOT", "BUY", "LIMIT", "90", "1", "spot-unrelated-hold")
+	code, body := s.engineDo(http.MethodPost, "/order?"+resting.Encode())
+	mustOK(t, "unrelated Spot bid", code, body)
+	s.waitFor(t, "unrelated Spot quote hold", 15*time.Second, func() bool { return s.spotRow("u-b")[1] != "0" })
 	beforeA, beforeB := s.spotRow("u-a"), s.spotRow("u-b")
-	code, body := buy("4", "spot-no-liquidity")
+	code, body = buy("4", "spot-no-liquidity")
 	t.Logf("insufficient Spot FOK: %d %s", code, body)
-	if s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB || s.spotFillKeyCount() != 0 {
-		t.Fatal("unfillable Spot FOK changed the wallet")
+	if code != http.StatusBadRequest {
+		t.Fatalf("unfillable Spot FOK was not rejected: %d %s", code, body)
 	}
+	// The rejection can precede the backend's asynchronous unlock of
+	// the taker's reservation. No wallet assets may have settled, and
+	// the temporary lock must clear before we submit the next order.
+	if maker, taker, keys := s.spotRow("u-a"), s.spotRow("u-b"), s.spotFillKeyCount(); maker != beforeA ||
+		taker[0] != beforeB[0] || taker[2] != beforeB[2] || taker[3] != beforeB[3] || keys != 0 {
+		t.Fatalf("unfillable Spot FOK changed assets: maker=%v (was %v), taker=%v (was %v), fill keys=%d",
+			maker, beforeA, taker, beforeB, keys)
+	}
+	s.waitFor(t, "unfilled Spot FOK to release its temporary wallet hold", 20*time.Second, func() bool {
+		return s.spotRow("u-b") == beforeB && s.spotRejectUnlockCount() == 1
+	})
+
+	// Also lose the response to a second rejection's asynchronous unlock
+	// after it commits. The kill must not strand or double-release the hold.
+	s.fault.dropAck = func(path string) bool { return path == "/internal/balance/unlock" }
+	s.fault.afterDrop = s.killEngine
+	code, body = buy("4", "spot-rejection-unlock-crash")
+	t.Logf("unfillable Spot FOK followed by a lost unlock acknowledgement: %d %s", code, body)
+	s.waitFor(t, "Spot rejection unlock committed before crash", 20*time.Second, func() bool {
+		return s.fault.drops.Load() == 1
+	})
+	time.Sleep(time.Second)
+	s.clearFaults()
+	if s.spotRejectUnlockCount() != 2 || s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB {
+		t.Fatal("the second rejected FOK did not release exactly its own temporary hold")
+	}
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("Spot rejection unlock recovery: %+v", st.Detail)
+	}
+	if s.spotRejectUnlockCount() != 2 || s.spotFillKeyCount() != 0 || s.spotRow("u-b") != beforeB {
+		t.Fatal("restarting after a rejection unlock changed wallet funds or unrelated reserves")
+	}
+	s.fault.drops.Store(0)
 	s.dropFillAckThenKill()
 	code, body = buy("3", "spot-atomic")
 	t.Logf("Spot FOK with lost acknowledgement: %d %s", code, body)
@@ -128,8 +167,9 @@ func TestE2E_TradeSpotFOKAndRestartDoNotLeavePartialWalletEffects(t *testing.T) 
 	if s.spotFillKeyCount() != 1 || s.spotRow("u-a") != appliedA || s.spotRow("u-b") != appliedB {
 		t.Fatal("Spot replay repeated a debit or credit")
 	}
-	if appliedA[3] != "0" || appliedB[1] != "0" {
-		t.Fatal("fully filled Spot FOK left assets locked")
+	if appliedA[3] != "0" || appliedB[1] != beforeB[1] {
+		t.Fatalf("Spot FOK retained its own excess or consumed unrelated holds: maker=%v taker=%v (before: %v)",
+			appliedA, appliedB, beforeB)
 	}
 }
 
@@ -248,13 +288,23 @@ func TestE2E_TradeAttachedStopRecoversAfterEntryCommitBeforeReply(t *testing.T) 
 	}
 }
 
+func (s *e2eStack) spotRejectUnlockCount() int {
+	s.t.Helper()
+	var n int
+	if err := s.direct.QueryRow(context.Background(),
+		`SELECT count(*) FROM internal_idempotency_keys WHERE key LIKE '%:reject-unlock'`).Scan(&n); err != nil {
+		s.t.Fatal(err)
+	}
+	return n
+}
+
 func (s *e2eStack) spotFillKeyCount() int {
 	s.t.Helper()
 	var n int
 	// Spot batches share the atomic backend endpoint but the wallet
 	// idempotency keys are prefixed with "spot:" rather than "settle-batch:".
 	if err := s.direct.QueryRow(context.Background(),
-		`SELECT count(*) FROM internal_idempotency_keys WHERE key LIKE 'spot:%'`).Scan(&n); err != nil {
+		`SELECT count(*) FROM internal_idempotency_keys WHERE key LIKE 'spot:settle-batch:%'`).Scan(&n); err != nil {
 		s.t.Fatal(err)
 	}
 	return n
