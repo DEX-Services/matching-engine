@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -146,6 +147,11 @@ func (s *PendingSyncSweeper) replay(ctx context.Context, r pendingSyncRow) error
 		return s.backend.LockMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "unlock":
 		return s.backend.UnlockMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
+	case "spotFOKUnlock":
+		if r.category == nil || *r.category == "" {
+			return errors.New("pending Spot FOK release is missing its order ID")
+		}
+		return s.backend.ReleaseSpotFOKReservation(replayCtx, r.accountID, r.asset, r.amount, *r.category, r.idempotencyKey)
 	case "settle":
 		return s.backend.SettleMarketIdempotent(replayCtx, r.accountID, r.market, r.asset, r.amount, r.idempotencyKey)
 	case "credit":

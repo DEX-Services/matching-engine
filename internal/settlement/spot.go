@@ -257,15 +257,19 @@ func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs
 		if work, ok := models.NewProtectionIntent(t.BuyOrder, t.ID, models.OpenedProtection{Quantity: t.Quantity}); ok {
 			p.Protection = append(p.Protection, work)
 		}
-		add := func(account, asset, op string, value fixedpoint.Fixed) {
-			p.Legs = append(p.Legs, backendclient.FillLeg{UserID: account, Market: string(models.Spot), Asset: asset, Op: op, Amount: backendclient.ToRawUnits(value)})
+		add := func(order *models.Order, asset, op string, value fixedpoint.Fixed) {
+			leg := backendclient.FillLeg{UserID: order.AccountID, Market: string(models.Spot), Asset: asset, Op: op, Amount: backendclient.ToRawUnits(value)}
+			if order.Type == models.FOK && (op == "settle_locked" || op == "unlock") {
+				leg.SpotFOKOrderID = order.ID
+			}
+			p.Legs = append(p.Legs, leg)
 		}
-		add(l.buyerID, l.quote, "settle_locked", l.notional.Add(l.buyerFee))
-		add(l.sellerID, l.base, "settle_locked", t.Quantity)
-		add(l.buyerID, l.base, "credit", t.Quantity)
-		add(l.sellerID, l.quote, "credit", l.notional.Sub(l.sellerFee))
+		add(t.BuyOrder, l.quote, "settle_locked", l.notional.Add(l.buyerFee))
+		add(t.SellOrder, l.base, "settle_locked", t.Quantity)
+		add(t.BuyOrder, l.base, "credit", t.Quantity)
+		add(t.SellOrder, l.quote, "credit", l.notional.Sub(l.sellerFee))
 		if l.buyerUnlock.IsPositive() {
-			add(l.buyerID, l.quote, "unlock", l.buyerUnlock)
+			add(t.BuyOrder, l.quote, "unlock", l.buyerUnlock)
 		}
 		// Spot fees were already deducted from the quote flows above. Route
 		// them (without another debit) in the same transaction as the fills.

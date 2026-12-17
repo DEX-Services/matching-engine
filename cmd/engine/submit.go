@@ -753,7 +753,13 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		// in-memory ledger and Postgres must not diverge, so roll back the
 		// local reservation and reject the order.
 		if d.backend.Enabled() {
-			if err := d.backend.LockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, backendclient.ToRawUnits(resAmount), o.ID); err != nil {
+			var err error
+			if o.Market == models.Spot && o.Type == models.FOK {
+				err = d.backend.LockSpotFOKReservation(ctx, o.AccountID, resAsset, backendclient.ToRawUnits(resAmount), o.ID)
+			} else {
+				err = d.backend.LockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, backendclient.ToRawUnits(resAmount), o.ID)
+			}
+			if err != nil {
 				d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
 				return rejectPipeline(d, o, "balance lock failed: "+err.Error(), http.StatusBadRequest, fmt.Errorf("risk: balance lock failed: %w", err))
 			}
@@ -767,6 +773,24 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		o.FuturesHold.Price, o.FuturesHold.Remaining = reservePrice, resAmount
 	} else if o.Market == models.Futures && o.Type == models.FOK {
 		o.FOKReservationAsset, o.FOKReservation = resAsset, resAmount
+	}
+
+	// Keep every non-journaled terminal Spot FOK release order scoped too.
+	// Other order types keep their established pending-sync protocol.
+	queueRelease := func(order *models.Order, amount fixedpoint.Fixed, suffix string) {
+		key := order.ID + suffix
+		raw := backendclient.ToRawUnits(amount)
+		job := backendclient.PendingSync{Op: "unlock", AccountID: order.AccountID, Market: string(order.Market), Asset: resAsset, Amount: raw, IdempotencyKey: key}
+		if order.Market == models.Spot && order.Type == models.FOK {
+			job.Op, job.Category = "spotFOKUnlock", order.ID
+			backendclient.Async(job, func(ctx context.Context) error {
+				return d.backend.ReleaseSpotFOKReservation(ctx, order.AccountID, resAsset, raw, order.ID, key)
+			})
+			return
+		}
+		backendclient.Async(job, func(ctx context.Context) error {
+			return d.backend.UnlockMarketIdempotent(ctx, order.AccountID, string(order.Market), resAsset, raw, key)
+		})
 	}
 
 	// releaseOverReservation releases the difference between what was
@@ -801,11 +825,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		if amount.IsPositive() {
 			d.ledger.Release(snap.AccountID, snap.Market, resAsset, amount)
 			if d.backend.Enabled() && !snap.FOKReleaseJournaled {
-				key := snap.ID + ":release"
-				raw := backendclient.ToRawUnits(amount)
-				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: snap.AccountID, Market: string(snap.Market), Asset: resAsset, Amount: raw, IdempotencyKey: key}, func(ctx context.Context) error {
-					return d.backend.UnlockMarketIdempotent(ctx, snap.AccountID, string(snap.Market), resAsset, raw, key)
-				})
+				queueRelease(snap, amount, ":release")
 			}
 		}
 	}
@@ -908,11 +928,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		if resAmount.IsPositive() {
 			d.ledger.Release(o.AccountID, o.Market, resAsset, resAmount)
 			if d.backend.Enabled() {
-				key := o.ID + ":reject-unlock"
-				amount := backendclient.ToRawUnits(resAmount)
-				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Market: string(o.Market), Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-					return d.backend.UnlockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, amount, key)
-				})
+				queueRelease(o, resAmount, ":reject-unlock")
 			}
 		}
 		return nil, nil, http.StatusBadRequest, err

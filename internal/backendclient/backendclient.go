@@ -142,6 +142,23 @@ func (c *Client) LockMarketIdempotent(ctx context.Context, userID, market, asset
 	return c.call(ctx, "/internal/balance/lock", userID, market, asset, amount, idempotencyKey)
 }
 
+// LockSpotFOKReservation acquires and attributes a durable hold. A distinct
+// route makes an older wallet fail closed rather than silently taking a pooled lock.
+func (c *Client) LockSpotFOKReservation(ctx context.Context, userID, asset, amount, orderID string) error {
+	return c.call(ctx, "/internal/balance/spot-fok-lock", userID, "SPOT", asset, amount, orderID)
+}
+
+// ReleaseSpotFOKReservation cleans up an unused remainder outside the
+// specific journaled FOK rejection path. Never falls back to a pooled release.
+func (c *Client) ReleaseSpotFOKReservation(ctx context.Context, userID, asset, amount, orderID, key string) error {
+	if orderID == "" {
+		return fmt.Errorf("Spot FOK release requires an order ID")
+	}
+	return c.SettleFillIdempotent(ctx, []FillLeg{{
+		UserID: userID, Market: "SPOT", Asset: asset, Op: "unlock", Amount: amount, SpotFOKOrderID: orderID,
+	}}, nil, key)
+}
+
 // Unlock calls POST /internal/balance/unlock against the Spot pool.
 // Best-effort: callers should log failures but generally should not fail the
 // in-memory release over it. See UnlockMarket for a non-Spot pool.
@@ -261,11 +278,12 @@ func (c *Client) CreditMarketIdempotent(ctx context.Context, userID, market, ass
 
 // FillLeg and FillFee mirror Dex-Backend's repo.FillLeg and repo.FillFee.
 type FillLeg struct {
-	UserID string `json:"userId"`
-	Market string `json:"market"`
-	Asset  string `json:"asset"`
-	Op     string `json:"op"`
-	Amount string `json:"amount"`
+	UserID         string `json:"userId"`
+	Market         string `json:"market"`
+	Asset          string `json:"asset"`
+	Op             string `json:"op"`
+	Amount         string `json:"amount"`
+	SpotFOKOrderID string `json:"spotFokOrderId,omitempty"`
 }
 
 type FillFee struct {
@@ -474,8 +492,8 @@ func (c *Client) call(ctx context.Context, path, userID, market, asset, amount, 
 // PendingSync describes one balance-sync call that exhausted Async's
 // retries, in enough detail to replay it later: op is the backendclient
 // method name ("lock", "unlock", "settle", "credit", "settleFee"),
-// accountID/asset/amount are the call's own parameters, category is only
-// used by settleFee, and idempotencyKey is the SAME key the original call
+// accountID/asset/amount are the call's own parameters, category carries
+// the fee category or the owned order ID for spotFOKUnlock, and idempotencyKey is the SAME key the original call
 // already used — replaying with it is always safe (see Dex-Backend's
 // internal_idempotency_keys dedup) even if the original attempt actually
 // landed before the failure that produced this record.
