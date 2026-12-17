@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,29 +56,83 @@ type AttachedOrderResponse struct {
 	TradeIDs     []string `json:"tradeIds,omitempty"`
 }
 
-// legSpec is the query-string shape for one protective leg, prefixed "tp" or
-// "sl" (e.g. tpPrice, slStopPrice) to keep the existing query-param style
-// used by /order instead of introducing a JSON-body request shape.
-type legSpec struct {
-	price     fixedpoint.Fixed
-	stopPrice fixedpoint.Fixed
-	present   bool
+// readProtectionPrice distinguishes omission from an invalid supplied
+// target; a malformed or zero target must never become a missing leg.
+func readProtectionPrice(q map[string][]string, key string) (fixedpoint.Fixed, error) {
+	values, present := q[key]
+	if !present {
+		return 0, nil
+	}
+	if len(values) != 1 {
+		return 0, fmt.Errorf("%s needs one positive price", key)
+	}
+	price, err := fixedpoint.FromString(values[0])
+	if err != nil || !price.IsPositive() {
+		return 0, fmt.Errorf("%s needs one positive price", key)
+	}
+	return price, nil
 }
 
-func parseLegSpec(q map[string][]string, prefix string) legSpec {
-	get := func(name string) string {
-		if v, ok := q[prefix+name]; ok && len(v) > 0 {
-			return v[0]
+func validateProtectionTargets(side models.OrderSide, reference, tp, sl fixedpoint.Fixed) error {
+	if !reference.IsPositive() {
+		return fmt.Errorf("no executable entry reference price for the attached order")
+	}
+	if side == models.Buy {
+		if tp.IsPositive() && !tp.GreaterThan(reference) {
+			return fmt.Errorf("take-profit price must be above the buy entry reference")
 		}
-		return ""
+		if sl.IsPositive() && !sl.LessThan(reference) {
+			return fmt.Errorf("stop-loss price must be below the buy entry reference")
+		}
+	} else {
+		if tp.IsPositive() && !tp.LessThan(reference) {
+			return fmt.Errorf("take-profit price must be below the sell entry reference")
+		}
+		if sl.IsPositive() && !sl.GreaterThan(reference) {
+			return fmt.Errorf("stop-loss price must be above the sell entry reference")
+		}
 	}
-	priceStr, stopStr := get("Price"), get("StopPrice")
-	if priceStr == "" && stopStr == "" {
-		return legSpec{}
+	return nil
+}
+
+func validateAttachedEntry(d submitDeps, entry *models.Order, tp, sl fixedpoint.Fixed) error {
+	if entry.ReduceOnly {
+		return fmt.Errorf("attached TP/SL are for entry orders, not reduce-only closes")
 	}
-	price, _ := fixedpoint.FromString(priceStr)
-	stop, _ := fixedpoint.FromString(stopStr)
-	return legSpec{price: price, stopPrice: stop, present: true}
+	reference := entry.Price
+	if entry.Type == models.Market {
+		eng, err := d.reg.Get(entry.Symbol, entry.Market)
+		if err != nil {
+			return err
+		}
+		if entry.IsBuy() {
+			reference = eng.BestAsk()
+		} else {
+			reference = eng.BestBid()
+		}
+	} else if entry.Type == models.Stop && !reference.IsPositive() {
+		reference = entry.StopPrice
+	}
+	if err := validateProtectionTargets(entry.Side, reference, tp, sl); err != nil {
+		return err
+	}
+	if cfg, err := d.symbolRegistry.Get(entry.Symbol, entry.Market); err == nil {
+		for _, leg := range []struct {
+			label string
+			price fixedpoint.Fixed
+		}{{"take-profit", tp}, {"stop-loss", sl}} {
+			if !leg.price.IsPositive() {
+				continue
+			}
+			if cfg.TickSize.IsPositive() && !leg.price.Mod(cfg.TickSize).IsZero() {
+				return fmt.Errorf("%s price must be a multiple of tick size %s", leg.label, cfg.TickSize)
+			}
+			if cfg.MaxPrice.IsPositive() && leg.price.GreaterThan(cfg.MaxPrice) {
+				return fmt.Errorf("%s exceeds maximum price %s", leg.label, cfg.MaxPrice)
+			}
+		}
+	}
+	return nil
 }
 
 // attachedOrderHandler builds POST /attached-order: submits the entry order
@@ -95,12 +150,14 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			return
 		}
 		q := r.URL.Query()
-		side := models.Buy
-		if q.Get("side") == "SELL" {
-			side = models.Sell
+		side := models.OrderSide(q.Get("side"))
+		if side != models.Buy && side != models.Sell {
+			http.Error(w, "invalid order: side must be BUY or SELL", http.StatusBadRequest)
+			return
 		}
 		orderType := models.Limit
 		switch q.Get("type") {
+		case "", "LIMIT":
 		case "MARKET":
 			orderType = models.Market
 		case "IOC":
@@ -111,8 +168,16 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			orderType = models.PostOnly
 		case "STOP":
 			orderType = models.Stop
+		default:
+			http.Error(w, "invalid order: unsupported attached entry type", http.StatusBadRequest)
+			return
 		}
 		price, _ := fixedpoint.FromString(q.Get("price"))
+		stopPrice, _ := fixedpoint.FromString(q.Get("stopPrice"))
+		if orderType == models.Stop && !stopPrice.IsPositive() {
+			http.Error(w, "invalid order: stop entry requires a positive stopPrice", http.StatusBadRequest)
+			return
+		}
 		qty, _ := fixedpoint.FromString(q.Get("qty"))
 		leverage, _ := strconv.Atoi(q.Get("leverage"))
 		reduceOnly := q.Get("reduceOnly") == "true"
@@ -120,7 +185,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 		entry := &models.Order{
 			ID: uuid.NewString(), AccountID: q.Get("account"),
 			Symbol: q.Get("symbol"), Market: models.MarketType(q.Get("market")),
-			Side: side, Type: orderType, Price: price, Quantity: qty,
+			Side: side, Type: orderType, Price: price, StopPrice: stopPrice, Quantity: qty,
 			TimeInForce: models.GTC, Status: models.StatusPending, CreatedAt: time.Now(),
 			Leverage: leverage, MarginMode: q.Get("marginMode"), ReduceOnly: reduceOnly,
 			IsMarketMaker: models.IsMarketMakerAccount(q.Get("account")),
@@ -150,9 +215,17 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			return
 		}
 
-		tp := parseLegSpec(q, "tp")
-		sl := parseLegSpec(q, "sl")
-		if !tp.present && !sl.present {
+		tp, err := readProtectionPrice(q, "tpPrice")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sl, err := readProtectionPrice(q, "slStopPrice")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !tp.IsPositive() && !sl.IsPositive() {
 			http.Error(w, "invalid order: at least one of tpPrice or slStopPrice is required", http.StatusBadRequest)
 			return
 		}
@@ -162,11 +235,11 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			ParentOrderID: entry.ID,
 			Market:        entry.Market,
 		}
-		if tp.present {
-			group.TakeProfit = &attached.Leg{ID: uuid.NewString(), LimitPrice: tp.price}
+		if tp.IsPositive() {
+			group.TakeProfit = &attached.Leg{ID: uuid.NewString(), LimitPrice: tp}
 		}
-		if sl.present {
-			group.StopLoss = &attached.Leg{ID: uuid.NewString(), StopPrice: sl.stopPrice}
+		if sl.IsPositive() {
+			group.StopLoss = &attached.Leg{ID: uuid.NewString(), StopPrice: sl}
 		}
 
 		var (
@@ -184,8 +257,8 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			ex := clientorder.Extras{
 				Attached:          true,
 				Slippage:          q.Get("slippageBps"),
-				TakeProfitPresent: tp.present, TakeProfitPrice: tp.price,
-				StopLossPresent: sl.present, StopLossPrice: sl.stopPrice,
+				TakeProfitPresent: tp.IsPositive(), TakeProfitPrice: tp,
+				StopLossPresent: sl.IsPositive(), StopLossPrice: sl,
 			}
 			claimed, prior, rst, rerr := reserveClientOrder(r.Context(), d, entry, ex)
 			if rerr != nil {
@@ -198,6 +271,25 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 				return
 			}
 		}
+		// Validate the targets only for a newly claimed request. A retry
+		// replays its original outcome even if the live quote has changed.
+		if err := validateAttachedEntry(d, entry, tp, sl); err != nil {
+			st := http.StatusBadRequest
+			body := errorBody(err)
+			if reserved {
+				body = clientOrderErrorBody(CodeOrderRejected, err.Error())
+				if fst, ferr := finishClientOrder(r.Context(), d, entry, nil, st, err, body); fst != st {
+					writeStored(w, fst, errorBody(ferr))
+					return
+				}
+			}
+			writeStored(w, st, body)
+			return
+		}
+		// Once submission is admitted, a lost response must not cancel
+		// the protective work for an entry that may already have filled.
+		executionCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 20*time.Second)
+		defer cancel()
 		submit := func(o *models.Order) (*models.Order, error) {
 			submitted = true
 			var snap *models.Order
@@ -205,9 +297,9 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			var st int
 			var err error
 			if reserved {
-				snap, tr, st, err = submitOrderPipelineUnchecked(r.Context(), d, o, q.Get("slippageBps"))
+				snap, tr, st, err = submitOrderPipelineUnchecked(executionCtx, d, o, q.Get("slippageBps"))
 			} else {
-				snap, tr, st, err = submitOrderPipeline(r.Context(), d, o, q.Get("slippageBps"))
+				snap, tr, st, err = submitOrderPipeline(executionCtx, d, o, q.Get("slippageBps"))
 			}
 			trades, status, submitErr = tr, st, err
 			if err != nil {
@@ -217,7 +309,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			return snap, nil
 		}
 		submitLeg := func(o *models.Order) (*models.Order, error) {
-			snap, fills, _, err := submitOrderPipeline(r.Context(), d, o, "")
+			snap, fills, _, err := submitOrderPipeline(executionCtx, d, o, "")
 			if snap == nil {
 				// A later settlement failure can still leave earlier fills
 				// committed. Keep them out of the shared lock refund.
@@ -314,9 +406,16 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*models.Trade, activatedGroup *attached.Group, status int, submitErr, execErr error) (int, []byte) {
 	if execErr != nil {
 		if submitErr != nil {
-			return status, []byte(submitErr.Error() + "\n")
+			if entry.ClientOrderID != "" && status >= 400 && status < 500 && len(trades) == 0 {
+				return status, clientOrderErrorBody(CodeOrderRejected, submitErr.Error())
+			}
+			return status, errorBody(submitErr)
 		}
-		return http.StatusBadRequest, []byte(execErr.Error() + "\n")
+		if entrySnap == nil {
+			return http.StatusBadRequest, errorBody(execErr)
+		}
+		// The entry is already accepted. A protection error is represented
+		// by missing leg IDs, never by saying the entry was rejected.
 	}
 	resp := AttachedOrderResponse{OrderID: entry.ID}
 	filled := entry.Filled
