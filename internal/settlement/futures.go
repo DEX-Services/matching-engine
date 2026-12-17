@@ -477,6 +477,9 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 	qty, price fixedpoint.Fixed, leverage int, marginMode string, fee fixedpoint.Fixed) error {
 	accountID := order.AccountID
 	existing := f.position(accountID, symbol)
+	if existing != nil && existing.Side == side && !sameOpeningTerms(existing, marginMode, leverage) {
+		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures position uses different margin mode or leverage; close it before changing those terms"}
+	}
 	closeQty := fixedpoint.Zero
 	if existing != nil && existing.Side != side {
 		closeQty = fixedpoint.Min(qty, existing.Size)
@@ -668,7 +671,7 @@ func (f *FuturesSettlement) updatePosition(accountID, symbol string, side models
 
 	pos, ok := f.positions[key]
 	if !ok {
-		pos = &Position{AccountID: accountID, Symbol: symbol, Side: side, MarginMode: marginMode, Generation: uuid.NewString()}
+		pos = &Position{AccountID: accountID, Symbol: symbol, Side: side, MarginMode: marginMode, Leverage: leverage, Generation: uuid.NewString()}
 		f.positions[key] = pos
 	}
 
@@ -681,7 +684,6 @@ func (f *FuturesSettlement) updatePosition(accountID, symbol string, side models
 	}
 	pos.Size = pos.Size.Add(qty)
 	pos.Margin = pos.Margin.Add(margin)
-	pos.Leverage = leverage
 	pos.UpdatedAt = time.Now()
 	f.touchPosition(key)
 }

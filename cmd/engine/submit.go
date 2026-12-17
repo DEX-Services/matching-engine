@@ -564,6 +564,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
 		}
 		o.ReduceOnlyGeneration = pos.ReduceOnlyGeneration()
+		o.Leverage, o.MarginMode = pos.Leverage, pos.EffectiveMarginMode()
 	}
 
 	// Options AND combos are DISABLED (see markets.go's optionsEnabled for the
@@ -623,8 +624,8 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	}
 
 	if o.Market == models.Futures && !o.ReduceOnly && !o.InternalLiquidation {
-		if o.Leverage < 1 {
-			o.Leverage = 10 // use settlement's default in admission too
+		if err := d.futuresSettlement.ResolveOpeningTerms(o); err != nil {
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
 		}
 		o.FuturesHold = &models.FuturesOrderHold{FeeRate: d.futuresSettlement.MaxFeeRate(o.Symbol, o.AccountID)}
 	}

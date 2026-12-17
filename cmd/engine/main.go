@@ -1220,7 +1220,7 @@ func main() {
 			out.Futures = append(out.Futures, FuturesPositionDTO{
 				Symbol: p.Symbol, Side: string(p.Side), Size: p.Size.String(),
 				EntryPrice: p.EntryPrice.String(), MarkPrice: mark.String(),
-				Margin: p.Margin.String(), Leverage: p.Leverage,
+				Margin: p.Margin.String(), Leverage: p.Leverage, MarginMode: p.EffectiveMarginMode(),
 				UnrealizedPnl: p.PnL(mark).String(),
 			})
 		}
@@ -1646,7 +1646,7 @@ func validateOrderConfig(reg *config.Registry, o *models.Order) error {
 }
 
 func validateConfiguredLeverage(cfg *config.SymbolConfig, o *models.Order) error {
-	if o.Market != models.Futures || cfg.MaxLeverage <= 0 {
+	if o.Market != models.Futures || o.ReduceOnly || o.InternalLiquidation || cfg.MaxLeverage <= 0 {
 		return nil
 	}
 	leverage := o.Leverage

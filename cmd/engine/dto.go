@@ -141,6 +141,7 @@ type FuturesPositionDTO struct {
 	MarkPrice     string `json:"markPrice"`
 	Margin        string `json:"margin"`
 	Leverage      int    `json:"leverage"`
+	MarginMode    string `json:"marginMode"`
 	UnrealizedPnl string `json:"unrealizedPnl"`
 }
 

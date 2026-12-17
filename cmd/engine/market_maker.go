@@ -121,7 +121,10 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 			// just accounts happening to match the "mm:" prefix.
 			o := &models.Order{ID: uuid.NewString(), AccountID: req.Account, Symbol: req.Symbol, Market: market, Side: side, Type: models.Limit, Price: price, Quantity: qty, TimeInForce: models.GTC, Status: models.StatusPending, CreatedAt: time.Now(), IsMarketMaker: true}
 			if market == models.Futures {
-				o.Leverage = 10
+				if err := d.futuresSettlement.ResolveOpeningTerms(o); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
 				o.FuturesHold = &models.FuturesOrderHold{Price: o.Price, FeeRate: d.futuresSettlement.MaxFeeRate(o.Symbol, o.AccountID)}
 			}
 			if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
