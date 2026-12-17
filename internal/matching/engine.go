@@ -32,6 +32,7 @@ const (
 	reqCheckMarkPriceTriggers
 	reqRestore
 	reqProtection
+	reqSpotBudgetPreview
 )
 
 // StateCollector receives, from the engine goroutine, every resting-order
@@ -86,6 +87,8 @@ type request struct {
 }
 
 type result struct {
+	spotBudgetPreview orderbook.SpotBudgetPreview
+
 	order         *models.Order
 	orderSnapshot *models.Order
 	orders        []*models.Order
@@ -313,6 +316,15 @@ func (e *Engine) CheckMarkPriceTriggers(markPrice fixedpoint.Fixed) []*models.Tr
 	r := <-ch
 	releaseResultCh(ch)
 	return r.trades
+}
+
+// PreviewSpotBudgetBuy walks the same serialized order book as execution.
+func (e *Engine) PreviewSpotBudgetBuy(order *models.Order) (orderbook.SpotBudgetPreview, error) {
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqSpotBudgetPreview, order: order, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.spotBudgetPreview, r.err
 }
 
 // AllOrders returns every resting order in this engine's book. Blocks until
@@ -560,6 +572,13 @@ func (e *Engine) handle(req request) {
 		e.publishActivated(trades, "")
 		for _, c := range cancelled {
 			e.release(c)
+		}
+
+	case reqSpotBudgetPreview:
+		if e.halted.Load() {
+			res.err = fmt.Errorf("symbol %s/%s is halted", e.symbol, e.market)
+		} else {
+			res.spotBudgetPreview, res.err = e.book.PreviewSpotBudgetBuy(req.order)
 		}
 
 	case reqAllOrders:

@@ -31,9 +31,10 @@ const (
 type TimeInForce string
 
 const (
-	GTC TimeInForce = "GTC" // Good-Till-Cancelled
-	GTD TimeInForce = "GTD" // Good-Till-Date
-	GFD TimeInForce = "GFD" // Good-For-Day
+	IOCInForce TimeInForce = "IOC" // Immediate-Or-Cancel, no resting remainder
+	GTC        TimeInForce = "GTC" // Good-Till-Cancelled
+	GTD        TimeInForce = "GTD" // Good-Till-Date
+	GFD        TimeInForce = "GFD" // Good-For-Day
 )
 
 // Margin mode constants for futures positions.
@@ -127,7 +128,8 @@ type Order struct {
 	Quantity fixedpoint.Fixed `json:"quantity"`
 	Filled   fixedpoint.Fixed `json:"filled"`
 
-	// Budget is the maximum margin plus opening fees for a budget market order.
+	// Budget is the maximum spend including fees for a budget market order
+	// (opening margin for futures, executed notional for Spot).
 	// Zero leaves the existing quantity-based matching path unchanged.
 	// The Spot ticket sends both caps when submitting a priced market buy.
 	// These request terms are not durable resting-order state (it is IOC).
@@ -137,6 +139,11 @@ type Order struct {
 	BudgetFeeRate fixedpoint.Fixed `json:"-"`
 	BudgetLotSize fixedpoint.Fixed `json:"-"`
 	BudgetSpent   fixedpoint.Fixed `json:"-"`
+	// SpotBudgetBuy is a distinct request mode, never a legacy fixed-quantity buy.
+	// These execution terms are resolved by the engine, not supplied by the client.
+	SpotBudgetBuy         bool             `json:"-"`
+	SpotBudgetMaxQty      fixedpoint.Fixed `json:"-"`
+	SpotBudgetMinNotional fixedpoint.Fixed `json:"-"`
 
 	Status    OrderStatus `json:"status"`
 	CreatedAt time.Time   `json:"createdAt"`

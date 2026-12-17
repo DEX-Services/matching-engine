@@ -583,6 +583,7 @@ func main() {
 	mux.HandleFunc("/markets", marketsHandler(symbolRegistry))
 	mux.HandleFunc("/spot-fees", requireEngineServiceAuth(spotFeesHandler(spotFeeSnapshot)))
 	mux.HandleFunc("/spot-buy-quote", requireEngineServiceAuth(spotBuyQuoteHandler(reg, symbolRegistry, spotFeeSnapshot)))
+	mux.HandleFunc("/spot-budget-buy-quote", requireEngineServiceAuth(spotBudgetQuoteHandler(attachedDeps)))
 	mux.HandleFunc("/market-summary", marketSummaryHandler(mdSvc))
 	// /ticker returns real JSON (was plain-text bid/ask/mid/spread with no
 	// mark price, funding, fee, or MMR — insufficient for the trade page's
@@ -733,6 +734,8 @@ func main() {
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 	}))))
+
+	mux.HandleFunc("/spot-budget-buy", requireEngineServiceAuth(withPersist(spotBudgetOrderHandler(attachedDeps))))
 
 	mux.HandleFunc("/attached-order", withPersist(attachedOrderHandler(attachedDeps, attachedReg)))
 

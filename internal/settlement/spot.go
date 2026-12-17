@@ -131,8 +131,23 @@ func (s *SpotSettlement) prepareLegsFor(trade *models.Trade, snapshot SpotFeeRat
 		makerRate, _ = s.fees(trade.Symbol, trade.Market, makerAccountID)
 		_, takerRate = s.fees(trade.Symbol, trade.Market, takerAccountID)
 	}
+	if trade.BuyOrder.SpotBudgetBuy {
+		if trade.TakerOrderID != trade.BuyOrder.ID || trade.MakerSide != models.Sell ||
+			trade.BuyOrder.Type != models.Market || trade.BuyOrder.Market != models.Spot {
+			return spotLegs{}, errors.New("invalid Spot budget taker")
+		}
+		// Use the same authoritative admission snapshot throughout this IOC
+		// batch. A fee refresh must not change the arithmetic after planning.
+		takerRate = trade.BuyOrder.BudgetFeeRate
+		n, fee, ok := risk.SpotBudgetFillCost(trade.Price, trade.Quantity, takerRate)
+		if !ok || n != notional || !n.IsPositive() {
+			return spotLegs{}, errors.New("invalid Spot budget fill cost")
+		}
+		takerFee = fee
+	} else {
+		takerFee = risk.SpotWalletAmount(notional.Mul(takerRate))
+	}
 	makerFee = risk.SpotWalletAmount(notional.Mul(makerRate))
-	takerFee = risk.SpotWalletAmount(notional.Mul(takerRate))
 	buyerFee, sellerFee := takerFee, makerFee
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
@@ -152,8 +167,15 @@ func (s *SpotSettlement) prepareLegsFor(trade *models.Trade, snapshot SpotFeeRat
 func applyLegs(txn *risk.Txn, l *spotLegs, holds spotHoldProgress) error {
 	qty := l.trade.Quantity
 	// Buyer: pays quote (notional + fee), receives base.
-	unused, err := holds.consume(txn, l.trade.BuyOrder, l.quote, qty, l.notional.Add(l.buyerFee))
-	l.buyerUnlock = unused
+	var err error
+	if l.trade.BuyOrder.SpotBudgetBuy {
+		err = txn.DebitAvailable(l.buyerID, models.Spot, l.quote, l.notional.Add(l.buyerFee))
+		if errors.Is(err, risk.ErrUnreservedBalance) {
+			return &models.SpotCapacityUnavailable{OrderID: l.trade.BuyOrder.ID, Reason: "Insufficient available Spot balance for this budget."}
+		}
+	} else {
+		l.buyerUnlock, err = holds.consume(txn, l.trade.BuyOrder, l.quote, qty, l.notional.Add(l.buyerFee))
+	}
 	if err != nil {
 		return fmt.Errorf("debit buyer quote: %w", err)
 	}
@@ -222,6 +244,9 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		legs[i] = l
 		accounts = append(accounts, l.buyerID, l.sellerID)
 	}
+	if err := validateSpotBudgetBatch(legs); err != nil {
+		return 0, err
+	}
 	txn := s.ledger.Begin()
 	defer txn.Rollback() // no-op after commit
 	if s.guard != nil {
@@ -260,6 +285,40 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	return 0, nil
 }
 
+// Independently prove the aggregate spend and quantity before taking the
+// wallet lock. This also guards a future planner from accidentally overspending.
+func validateSpotBudgetBatch(legs []spotLegs) error {
+	var budgetOrder *models.Order
+	var spend, qty fixedpoint.Fixed
+	for _, l := range legs {
+		buyer := l.trade.BuyOrder
+		if !buyer.SpotBudgetBuy {
+			continue
+		}
+		if budgetOrder == nil {
+			budgetOrder = buyer
+		}
+		cost := l.notional.Add(l.buyerFee)
+		if buyer != budgetOrder || qty > buyer.Quantity || spend > buyer.Budget ||
+			l.trade.Quantity > buyer.Quantity-qty || !cost.IsPositive() || cost > buyer.Budget-spend {
+			return errors.New("Spot budget fill plan exceeds order budget or quantity")
+		}
+		spend += cost
+		qty += l.trade.Quantity
+	}
+	if budgetOrder != nil {
+		if qty != budgetOrder.Quantity {
+			return errors.New("Spot budget fill plan has an incomplete execution quantity")
+		}
+		for _, l := range legs {
+			if l.trade.BuyOrder != budgetOrder {
+				return errors.New("Spot budget fill plan mixes takers")
+			}
+		}
+	}
+	return nil
+}
+
 func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs, accounts []string, holds spotHoldProgress) error {
 	var p intentPayload
 	p.Post = &PostState{Orders: capturePostOrders(trades, nil)}
@@ -288,7 +347,11 @@ func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs
 			}
 			p.Legs = append(p.Legs, leg)
 		}
-		add(t.BuyOrder, l.quote, "settle_locked", l.notional.Add(l.buyerFee))
+		buyerOp := "settle_locked"
+		if t.BuyOrder.SpotBudgetBuy {
+			buyerOp = "debit_spot_free"
+		}
+		add(t.BuyOrder, l.quote, buyerOp, l.notional.Add(l.buyerFee))
 		add(t.SellOrder, l.base, "settle_locked", t.Quantity)
 		add(t.BuyOrder, l.base, "credit", t.Quantity)
 		add(t.SellOrder, l.quote, "credit", l.notional.Sub(l.sellerFee))

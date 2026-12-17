@@ -689,7 +689,7 @@ func releaseAmountAt(order *models.Order, price fixedpoint.Fixed) (asset string,
 }
 
 // BudgetAsset returns the asset a budget order reserves and spends from: the
-// quote currency of its futures symbol.
+// quote currency of its futures or Spot buy symbol.
 func BudgetAsset(order *models.Order) string {
 	return assetFor(order)
 }

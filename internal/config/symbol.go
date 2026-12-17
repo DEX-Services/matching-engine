@@ -52,8 +52,13 @@ type Registry struct {
 // Used when Postgres is disabled (e.g. local dev); Get/All simply behave as
 // if no symbols are configured, rather than requiring a nil-pool check
 // everywhere a Registry is used.
-func NewInMemoryRegistry() *Registry {
-	return &Registry{configs: make(map[string]*SymbolConfig), log: slog.Default()}
+func NewInMemoryRegistry(seed ...*SymbolConfig) *Registry {
+	r := &Registry{configs: make(map[string]*SymbolConfig), log: slog.Default()}
+	for _, cfg := range seed {
+		snapshot := *cfg
+		r.configs[cfg.Symbol+":"+string(cfg.Market)] = &snapshot
+	}
+	return r
 }
 
 // NewRegistry creates a Registry and loads initial configuration from Postgres.

@@ -452,6 +452,10 @@ func capturePostOrders(trades []*models.Trade, exhausted func(*models.Order) boo
 			st = models.StatusCancelled
 		}
 		after := PostOrder{ID: id, Filled: filled[id], Status: st}
+		if o.SpotBudgetBuy {
+			actual := o.Quantity
+			after.Quantity = &actual
+		}
 		if o.StopPrice.IsPositive() && o.Type == models.Limit {
 			// A stop-limit that filled after triggering is live at its
 			// limit; restoring it as another stop would trigger it twice.

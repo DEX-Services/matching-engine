@@ -227,6 +227,9 @@ func (b *Book) submitCore(order *models.Order) ([]*models.Trade, []*models.Order
 
 	switch order.Type {
 	case models.Market:
+		if order.SpotBudgetBuy {
+			return b.processSpotBudgetBuy(order)
+		}
 		return b.processMarket(order)
 	case models.Limit:
 		return b.processLimit(order)
@@ -1219,7 +1222,13 @@ func validateOrder(order *models.Order) error {
 	if order.Side != models.Buy && order.Side != models.Sell {
 		return fmt.Errorf("invalid side: %s", order.Side)
 	}
-	if order.Budget.IsPositive() {
+	if order.SpotBudgetBuy {
+		if order.Market != models.Spot || order.Side != models.Buy || order.Type != models.Market ||
+			order.Quantity != 0 || order.Price != 0 || !order.Budget.IsPositive() || !order.BudgetLotSize.IsPositive() ||
+			order.BudgetFeeRate.IsNegative() || !order.SpotBudgetMaxQty.IsPositive() {
+			return errors.New("invalid Spot budget buy")
+		}
+	} else if order.Budget.IsPositive() {
 		// Budget orders size themselves while matching: they must be futures
 		// market orders that carry no quantity of their own.
 		if (order.Type != models.Market && order.Type != models.IOC) || order.Quantity.IsPositive() {

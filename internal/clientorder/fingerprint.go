@@ -65,6 +65,8 @@ type canonical struct {
 	StopLoss     *int64    `json:"stopLoss"`
 	SpotMaxPrice *int64    `json:"spotMaxPrice,omitempty"`
 	SpotMaxSpend *int64    `json:"spotMaxSpend,omitempty"`
+
+	SpotBudgetBuy bool `json:"spotBudgetBuy,omitempty"`
 }
 
 // Fingerprint returns the canonical fingerprint of a request. It fails only
@@ -91,6 +93,8 @@ func Fingerprint(o *models.Order, ex Extras) (string, error) {
 		ExpiryNano:  expiryNano(o.Expiry),
 		ComboLegs:   make([]legJSON, 0, len(o.ComboLegs)),
 		Attached:    ex.Attached,
+
+		SpotBudgetBuy: o.SpotBudgetBuy,
 	}
 	for _, guard := range []struct {
 		raw  string
