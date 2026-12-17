@@ -152,6 +152,29 @@ func worstCaseFillPrice(eng *matching.Engine, isBuy bool, qty fixedpoint.Fixed) 
 	return worst
 }
 
+// Round the allowed movement down before applying it in either direction.
+// Rounding the final sell price down even one raw unit can cross the floor.
+func inwardSlippageLimit(ref, bps, tick fixedpoint.Fixed, buy bool) (fixedpoint.Fixed, error) {
+	if !ref.IsPositive() || !tick.IsPositive() || bps.IsNegative() || bps >= fixedpoint.FromInt64(10000) {
+		return 0, errors.New("cannot establish a protected execution price")
+	}
+	movement, err := fixedpoint.FromDecimal(ref.ToDecimal().Mul(bps.ToDecimal()).Shift(-4).Truncate(8))
+	if err != nil {
+		return 0, err
+	}
+	cap := ref.Sub(movement)
+	if buy {
+		cap = ref.Add(movement)
+		cap -= cap % tick
+	} else if rem := cap % tick; rem != 0 {
+		cap += tick - rem
+	}
+	if !cap.IsPositive() || (buy && cap < ref) || (!buy && cap > ref) {
+		return 0, errors.New("no tradable tick within slippage limit")
+	}
+	return cap, nil
+}
+
 // initSpotHold binds this order to its own lock before risk checks. The
 // effective lookup includes fallback fees when the symbol has no override.
 func (d submitDeps) initSpotHold(o *models.Order) error {
@@ -539,7 +562,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	// second code path.
 	if o.Type == models.Market && slippageBps != "" {
 		bps, berr := fixedpoint.FromString(slippageBps)
-		if berr != nil || bps.IsNegative() {
+		if berr != nil || bps.IsNegative() || bps >= fixedpoint.FromInt64(10000) {
 			return rejectPipeline(d, o, "invalid slippageBps", http.StatusBadRequest, fmt.Errorf("invalid slippageBps"))
 		}
 		eng, gerr := d.reg.Get(o.Symbol, o.Market)
@@ -552,27 +575,16 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		} else {
 			refPrice = eng.BestBid()
 		}
-		if refPrice.IsPositive() {
-			factor := bps.Div(fixedpoint.FromInt64(10000))
-			if o.IsBuy() {
-				o.Price = refPrice.Mul(fixedpoint.FromInt64(1).Add(factor))
-			} else {
-				o.Price = refPrice.Mul(fixedpoint.FromInt64(1).Sub(factor))
-			}
-			// The slippage cap becomes an IOC limit internally, so it must
-			// obey the same tick-size rule as a user-entered limit. Round the
-			// buy cap up and sell cap down so the protection is never narrowed.
-			if cfg, cerr := d.symbolRegistry.Get(o.Symbol, o.Market); cerr == nil && cfg.TickSize.IsPositive() {
-				steps := o.Price.Div(cfg.TickSize)
-				if o.IsBuy() {
-					steps = steps.Ceil()
-				} else {
-					steps = steps.Floor()
-				}
-				o.Price = steps.Mul(cfg.TickSize)
-			}
-			o.Type = models.IOC // marketable limit: fill up to the cap, cancel remainder, never rests
+		tick := fixedpoint.Fixed(1)
+		if cfg, cerr := d.symbolRegistry.Get(o.Symbol, o.Market); cerr == nil && cfg.TickSize.IsPositive() {
+			tick = cfg.TickSize
 		}
+		limit, err := inwardSlippageLimit(refPrice, bps, tick, o.IsBuy())
+		if err != nil {
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
+		}
+		o.Price, o.Type = limit, models.IOC // a bounded market order must not rest
+
 	}
 
 	// Reduce-only enforcement (futures only): reject an order that would
