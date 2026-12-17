@@ -19,6 +19,7 @@ import (
 	"github.com/dex/matching-engine/internal/orderbook"
 	"github.com/dex/matching-engine/internal/recovery"
 	"github.com/dex/matching-engine/internal/risk"
+	"github.com/dex/matching-engine/internal/settlejournal"
 	"github.com/dex/matching-engine/internal/settlement"
 	"github.com/dex/matching-engine/internal/statestore"
 )
@@ -77,13 +78,15 @@ type lockSource interface {
 // recoveryManager rebuilds engine state from the durable store and proves it
 // against independent evidence before trading reopens.
 type recoveryManager struct {
-	store     *statestore.Store
-	backend   lockSource
-	led       *risk.Ledger
-	fut       *settlement.FuturesSettlement
-	gate      *recoveryGate
-	holds     *accountHolds
-	tolerance fixedpoint.Fixed
+	store      *statestore.Store
+	backend    lockSource
+	led        *risk.Ledger
+	fut        *settlement.FuturesSettlement
+	gate       *recoveryGate
+	holds      *accountHolds
+	tolerance  fixedpoint.Fixed
+	protection *settlejournal.Store
+	beforeOpen func(context.Context) error
 	// restore installs orders on the book of one symbol.
 	restore func(symbol string, market models.MarketType, orders []*models.Order) error
 	// onBook reports whether an order is resting on the book.
@@ -175,6 +178,31 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		Snapshot: snap, BackendLocks: backendLocks, Tolerance: m.tolerance,
 	})
 
+	if m.protection != nil {
+		rows, err := m.protection.InterruptedProtection(ctx)
+		if err != nil {
+			m.fail(meta, "cannot prove interrupted protective orders: "+err.Error())
+			return
+		}
+		for _, row := range rows {
+			if row.State == settlejournal.ProtectionInstalling && rep.Restorable[row.Account] && proveInstalledProtection(row, snap.Orders) {
+				if err := m.protection.FinishProtection(ctx, row.ID, settlejournal.ProtectionDone, "verified saved protective legs"); err != nil {
+					m.fail(meta, "cannot record verified protection: "+err.Error())
+					return
+				}
+				continue
+			}
+			delete(rep.Restorable, row.Account)
+			for k := range rep.RestoreLocks {
+				if k.Account == row.Account {
+					delete(rep.RestoreLocks, k)
+				}
+			}
+			rep.AccountIssues[row.Account] = append(rep.AccountIssues[row.Account],
+				fmt.Sprintf("cannot prove protection intent %s (%s): %s", row.ID, row.State, row.Detail))
+		}
+	}
+
 	// Positions are restored unless the store itself is proven stale; a global
 	// issue keeps trading closed either way.
 	m.fut.RestorePositions(snap.Positions)
@@ -250,6 +278,15 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		heldAccounts[a] = issues
 	}
 	m.holds.Replace(heldAccounts)
+	if rep.Verified && m.beforeOpen != nil {
+		if err := m.beforeOpen(ctx); err != nil {
+			rep.Verified = false
+			rep.GlobalIssues = append(rep.GlobalIssues, "cannot drain proven protection before opening: "+err.Error())
+			m.mu.Lock()
+			m.report = rep
+			m.mu.Unlock()
+		}
+	}
 	m.gate.setStatus(gateStatus{
 		GlobalIssues: rep.GlobalIssues, AccountIssues: rep.AccountIssues, HeldAccounts: m.holds.List(),
 		RestoredOrders: restoredOrders, RestoredPositions: len(snap.Positions), Generation: meta.Generation,
@@ -303,6 +340,11 @@ func (m *recoveryManager) CancelAccount(ctx context.Context, account, operator, 
 		account, reason, orders, released, strings.Join(m.holds.Reasons(account), " | "))
 	if err := m.store.Audit(ctx, operator, "cancel-account", detail); err != nil {
 		return orders, fmt.Errorf("audit: %w", err)
+	}
+	if m.protection != nil {
+		if err := m.protection.RetireProtection(ctx, account); err != nil {
+			return orders, fmt.Errorf("retire pending account protection: %w", err)
+		}
 	}
 	m.holds.Clear(account)
 	slog.Warn("recovery: account cancelled by operator", "operator", operator, "detail", detail)

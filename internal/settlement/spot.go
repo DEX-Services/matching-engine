@@ -10,6 +10,7 @@ import (
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/risk"
+	"github.com/dex/matching-engine/internal/settlejournal"
 )
 
 // FeeLookup returns the maker/taker fee fractions for a symbol/market and
@@ -34,7 +35,11 @@ type SpotSettlement struct {
 	ledger  *risk.Ledger
 	backend *backendclient.Client
 	fees    FeeLookup
+	journal *settlejournal.Store
 }
+
+// SetJournal enables proof for Spot trades involving native attached orders.
+func (s *SpotSettlement) SetJournal(j *settlejournal.Store) { s.journal = j }
 
 // NewSpotSettlement constructs a SpotSettlement backed by the given ledger.
 // fees may be nil (no fees charged).
@@ -142,6 +147,10 @@ func (s *SpotSettlement) persist(l spotLegs) error {
 // ledger untouched. The ledger steps run in one Txn, so a failure part-way
 // through is rolled back instead of leaving one side applied.
 func (s *SpotSettlement) Settle(trade *models.Trade) error {
+	if s.journal != nil && spotProtectionTrade(trade) {
+		_, err := s.settleProtectionBatch([]*models.Trade{trade})
+		return err
+	}
 	l, err := s.prepareLegs(trade)
 	if err != nil {
 		return err
@@ -172,6 +181,13 @@ func (s *SpotSettlement) Settle(trade *models.Trade) error {
 func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if len(trades) == 0 {
 		return 0, nil
+	}
+	if s.journal != nil {
+		for _, t := range trades {
+			if spotProtectionTrade(t) {
+				return s.settleProtectionBatch(trades)
+			}
+		}
 	}
 	legs := make([]spotLegs, len(trades))
 	for i, t := range trades {

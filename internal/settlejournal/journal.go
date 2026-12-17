@@ -47,6 +47,18 @@ CREATE TABLE IF NOT EXISTS settlement_journal (
 );
 CREATE INDEX IF NOT EXISTS settlement_journal_unresolved
     ON settlement_journal (created_at) WHERE state IN ('pending', 'blocked');
+CREATE TABLE IF NOT EXISTS attachment_outbox (
+    id           TEXT PRIMARY KEY,
+    effect_id    TEXT NOT NULL REFERENCES settlement_journal(effect_id),
+    account_id   TEXT NOT NULL,
+    symbol       TEXT NOT NULL,
+    body         JSONB NOT NULL,
+    state        TEXT NOT NULL CHECK (state IN ('pending','installing','done','blocked')),
+    detail       TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS attachment_outbox_open
+    ON attachment_outbox (created_at, id) WHERE state <> 'done';
 `
 
 // Store is a PostgreSQL-backed settlement journal.
@@ -62,12 +74,12 @@ func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
 	var n int
 	err := pool.QueryRow(ctx, `
 		SELECT count(*) FROM information_schema.tables
-		 WHERE table_schema = current_schema() AND table_name = 'settlement_journal'`).Scan(&n)
+		 WHERE table_schema = current_schema() AND table_name IN ('settlement_journal', 'attachment_outbox')`).Scan(&n)
 	if err != nil {
 		return err
 	}
-	if n != 1 {
-		return errors.New("settlement_journal not found; apply the reviewed migration")
+	if n != 2 {
+		return errors.New("settlement journal or attachment outbox not found; apply the reviewed migration")
 	}
 	return nil
 }

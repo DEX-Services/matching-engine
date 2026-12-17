@@ -930,11 +930,16 @@ func (b *Book) processStopTriggers() (trades []*models.Trade, cancelled []*model
 // trade still triggers stops immediately (both paths share
 // processStopTriggersAt and can never disagree about what "triggered" means).
 func (b *Book) CheckMarkPriceTriggers(markPrice fixedpoint.Fixed) (trades []*models.Trade, cancelled []*models.Order) {
+	b.fillErr = nil
 	if !markPrice.IsPositive() {
 		return
 	}
 	return b.processStopTriggersAt(markPrice)
 }
+
+// FillFailure returns the settlement refusal from the current matching
+// request. Mark triggers report it even though they have no incoming order.
+func (b *Book) FillFailure() *SettlementFailedError { return b.fillErr }
 
 // processStopTriggersAt is the shared activation loop behind both
 // processStopTriggers (keyed on the book's own last trade price) and

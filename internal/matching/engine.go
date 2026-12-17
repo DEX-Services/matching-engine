@@ -510,6 +510,9 @@ func (e *Engine) handle(req request) {
 		}
 
 	case reqCheckMarkPriceTriggers:
+		if e.halted.Load() {
+			break
+		}
 		// Added 2026-09-16: closes a real gap in TP/SL protection.
 		// processStopTriggers (invoked automatically on every reqSubmit) only
 		// re-evaluates resting stop orders against the book's own last trade
@@ -522,6 +525,7 @@ func (e *Engine) handle(req request) {
 		trades, cancelled := e.book.CheckMarkPriceTriggers(req.markPrice)
 		res.trades = trades
 		e.publishBookEvents(trades, cancelled)
+		e.haltOnSettlementFailure(e.book.FillFailure())
 		e.publishActivated(trades)
 		for _, c := range cancelled {
 			e.release(c)
@@ -625,6 +629,14 @@ func (e *Engine) handle(req request) {
 func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trade, cancelled []*models.Order, failed *orderbook.SettlementFailedError) {
 	e.publishTakerResult(order, trades)
 	e.publishBookEvents(trades, cancelled)
+	e.haltOnSettlementFailure(failed)
+	e.publishActivated(trades)
+	for _, c := range cancelled {
+		e.release(c)
+	}
+}
+
+func (e *Engine) haltOnSettlementFailure(failed *orderbook.SettlementFailedError) {
 	if failed != nil {
 		slog.Error("settlement failed; halting symbol, fill NOT applied or published",
 			"tradeId", failed.Trade.ID, "symbol", failed.Trade.Symbol, "price", failed.Trade.Price, "qty", failed.Trade.Quantity, "err", failed.Err)
@@ -633,10 +645,6 @@ func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trad
 		if e.onAutoHalt != nil {
 			e.onAutoHalt("CIRCUIT_BREAK", fmt.Sprintf("settlement failed for trade %s: %v", failed.Trade.ID, failed.Err))
 		}
-	}
-	e.publishActivated(trades)
-	for _, c := range cancelled {
-		e.release(c)
 	}
 }
 

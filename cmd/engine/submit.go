@@ -51,7 +51,8 @@ type submitDeps struct {
 	// reservations makes submissions exactly-once per (account, clientOrderId).
 	// It is consulted before matching. nil disables duplicate protection
 	// (tests and internal callers).
-	reservations clientorder.Store
+	reservations     clientorder.Store
+	attachmentOutbox bool // settlement journals create durable protection work
 
 	// mmAcctLocks serializes marketMakerReplaceHandler per account. See
 	// mmAccountLocks' doc comment for why. submitDeps is passed BY VALUE

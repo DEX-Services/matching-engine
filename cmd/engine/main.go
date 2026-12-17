@@ -138,6 +138,7 @@ func main() {
 	// already be set, same late-binding shape symbolRegistryRef uses for
 	// feeLookup above).
 	var comboSettlementRef atomic.Pointer[settlement.ComboSettlement]
+	var fillJournal *settlejournal.Store
 	settlementFactory := func(symbol string, market models.MarketType) matching.SettlementHandler {
 		switch market {
 		case models.Futures:
@@ -153,7 +154,9 @@ func main() {
 			// wiring) but fail closed rather than nil-panic if it somehow does.
 			return matching.NoopSettlement{}
 		default:
-			return settlement.NewSpotSettlement(ledger, backend, feeLookup)
+			spot := settlement.NewSpotSettlement(ledger, backend, feeLookup)
+			spot.SetJournal(fillJournal)
+			return spot
 		}
 	}
 
@@ -209,7 +212,8 @@ func main() {
 				slog.Error("settlement journal verification failed; refusing to start", "err", err)
 				os.Exit(1)
 			}
-			futuresSettlement.SetJournal(settlejournal.New(pool))
+			fillJournal = settlejournal.New(pool)
+			futuresSettlement.SetJournal(fillJournal)
 			// Replay unresolved settlement effects before any order is accepted.
 			// Accounts whose outcome still cannot be proven stay blocked.
 			if err := futuresSettlement.Recover(ctx); err != nil {
@@ -492,11 +496,13 @@ func main() {
 	attachedDeps := submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
-		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
+		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations, attachmentOutbox: fillJournal != nil,
 	}
 	attachedCh := bus.Subscribe(10_000)
 	attachedListener := attached.NewListener(attachedReg, reg, reg, futuresSettlement, &spotPositionSizer{ledger: ledger})
-	attachedListener.ParentFill = lateAttachedParentFill(attachedDeps, attachedReg)
+	if fillJournal == nil {
+		attachedListener.ParentFill = lateAttachedParentFill(attachedDeps, attachedReg)
+	}
 	go attachedListener.Run(attachedCh)
 
 	// Futures liquidation, funding, and options expiry background loops.
@@ -518,7 +524,7 @@ func main() {
 		return rate
 	})
 	go liqEngine.Run(ctx, time.Second)
-	go runMarkPriceTriggerSweep(ctx, reg, mdSvc, time.Second)
+	go runMarkPriceTriggerSweep(ctx, reg, mdSvc, time.Second, func() bool { return recovery.ready.Load() && recovery.tradingOpen() })
 
 	fundingScheduler := settlement.NewFundingScheduler(futuresSettlement, mdSvc, symbolRegistry, bus, pgPool)
 	fundingScheduler.Ready = func() bool {
@@ -593,6 +599,7 @@ func main() {
 	}))
 	// Operator recovery routes: status, audited override, and cancel-account.
 	var recoveryMgr *recoveryManager
+	var protection *protectionWorker
 	if stateStore != nil {
 		tol := fixedpoint.Zero
 		if s := os.Getenv("ENGINE_RECOVERY_LOCK_TOLERANCE"); s != "" {
@@ -622,6 +629,29 @@ func main() {
 				return ok
 			},
 		}
+		if fillJournal != nil {
+			recoveryMgr.protection = fillJournal
+			protection = &protectionWorker{store: fillJournal, install: (attachedPlacer{deps: attachedDeps}).installProtection,
+				flush: recoveryMgr.flush, canWork: func() bool { return recovery.ready.Load() && recovery.verified.Load() && recovery.tradingOpen() },
+				waitForMarket: func(intent models.ProtectionIntent) bool {
+					eng, err := reg.Get(intent.Symbol, intent.Market)
+					return err == nil && eng.IsHalted()
+				},
+				halt: func(row settlejournal.ProtectionWork, err error) {
+					slog.Error("attachment outbox stopped unproven protection", "group", row.ID, "symbol", row.Symbol, "err", err)
+					markets := []models.MarketType{models.Spot, models.Futures}
+					if intent, err := decodeProtection(row); err == nil {
+						markets = []models.MarketType{intent.Market}
+					}
+					for _, market := range markets {
+						if _, getErr := reg.Get(row.Symbol, market); getErr == nil {
+							_ = haltReg.Halt(row.Symbol, string(market), risk_admin.HaltCircuitBreak, "attachment protection requires reconciliation: "+row.ID)
+						}
+					}
+				},
+			}
+			recoveryMgr.beforeOpen = protection.drain
+		}
 		registerRecoveryRoutes(mux, recoveryMgr, futuresSettlement.BlockedAccounts)
 	}
 	withPersist := func(h http.HandlerFunc) http.HandlerFunc {
@@ -640,6 +670,13 @@ func main() {
 	}))
 	mux.HandleFunc("/admin/resume", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		sym, mkt := r.URL.Query().Get("symbol"), r.URL.Query().Get("market")
+		if fillJournal != nil {
+			blocked, err := fillJournal.ProtectionBlocksResume(r.Context(), sym)
+			if blocked || err != nil {
+				http.Error(w, "cannot resume before attachment recovery is proven", http.StatusConflict)
+				return
+			}
+		}
 		if err := haltReg.Resume(sym, mkt); err != nil {
 			http.Error(w, "resume failed: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -1370,6 +1407,9 @@ func main() {
 	if recoveryMgr != nil {
 		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)
 	}
+	if protection != nil {
+		go protection.run(ctx)
+	}
 
 	// No funding snapshots before wallet backfill and position recovery.
 	if pgPool != nil && backend.Enabled() {
@@ -1429,12 +1469,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // Iterates reg.Symbols() (not a static market list) so it automatically
 // covers every futures book that exists at sweep time, including any
 // created after startup.
-func runMarkPriceTriggerSweep(ctx context.Context, reg *matching.Registry, mdSvc *marketdata.Service, every time.Duration) {
+func runMarkPriceTriggerSweep(ctx context.Context, reg *matching.Registry, mdSvc *marketdata.Service, every time.Duration, ready func() bool) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
+			if !ready() {
+				continue
+			}
 			for _, key := range reg.Symbols() {
 				if key.Market != models.Futures {
 					continue // TP/SL is futures-only (see trade.go's attached-order handler)

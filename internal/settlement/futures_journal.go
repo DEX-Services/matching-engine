@@ -102,7 +102,8 @@ type intentPayload struct {
 	// Recovery applies it to a state store that is missing the effect, so an
 	// engine that died after the backend committed can be repaired from
 	// evidence instead of being held.
-	Post *PostState `json:"post,omitempty"`
+	Post       *PostState                `json:"post,omitempty"`
+	Protection []models.ProtectionIntent `json:"protection,omitempty"`
 }
 
 // PostState is the order and position state after an effect.
@@ -117,6 +118,7 @@ type PostOrder struct {
 	Filled   fixedpoint.Fixed   `json:"filled"`
 	Status   models.OrderStatus `json:"status"`
 	Quantity *fixedpoint.Fixed  `json:"quantity,omitempty"`
+	Type     models.OrderType   `json:"type,omitempty"`
 }
 
 // PostPosition is a position after an effect. Position is nil when closed.
@@ -137,13 +139,13 @@ func batchEffectID(trades []*models.Trade) string {
 }
 
 func encodeIntent(legs []backendclient.FillLeg, fees []backendclient.FillFee) (payload, fingerprint string, err error) {
-	return encodeIntentWithTrades(legs, fees, nil, nil)
+	return encodeIntentWithTrades(legs, fees, nil, nil, nil)
 }
 
 // encodeIntentWithTrades also records the trade IDs the effect settles, so a
 // restart can prove that the restored order state includes every settled fill.
-func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.FillFee, tradeIDs []string, post *PostState) (payload, fingerprint string, err error) {
-	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees, TradeIDs: tradeIDs, Post: post})
+func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.FillFee, tradeIDs []string, post *PostState, protection []models.ProtectionIntent) (payload, fingerprint string, err error) {
+	raw, err := json.Marshal(intentPayload{Legs: legs, Fees: fees, TradeIDs: tradeIDs, Post: post, Protection: protection})
 	if err != nil {
 		return "", "", err
 	}
@@ -154,14 +156,14 @@ func encodeIntentWithTrades(legs []backendclient.FillLeg, fees []backendclient.F
 // journalBegin durably records the intent. It is called after the in-memory
 // legs are built and before the ledger commit. An existing row for the effect
 // means this batch was already settled or is in progress, so it is refused.
-func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, tradeIDs []string, post *PostState, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
-	payload, fp, err := encodeIntentWithTrades(legs, fees, tradeIDs, post)
+func (f *FuturesSettlement) journalBegin(effectID string, accounts []string, tradeIDs []string, post *PostState, legs []backendclient.FillLeg, fees []backendclient.FillFee, protection []models.ProtectionIntent) error {
+	payload, fp, err := encodeIntentWithTrades(legs, fees, tradeIDs, post, protection)
 	if err != nil {
 		return fmt.Errorf("futures journal encode: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	inserted, state, err := f.journal.Begin(ctx, effectID, accounts, fp, payload)
+	inserted, state, err := f.journal.BeginWithProtection(ctx, effectID, accounts, fp, payload, protection)
 	if err != nil {
 		return fmt.Errorf("futures journal begin: %w", err)
 	}
@@ -274,15 +276,10 @@ func (f *FuturesSettlement) ReplayEffect(ctx context.Context, effectID string) e
 	if err != nil {
 		return err
 	}
-	if e.State == settlejournal.StateApplied {
-		return fmt.Errorf("futures replay: effect %s already applied", effectID)
+	if e.State == settlejournal.StateApplied || e.State == settlejournal.StateAborted {
+		return fmt.Errorf("settlement replay: effect %s is %s", effectID, e.State)
 	}
-	var p intentPayload
-	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
-		f.blockAccounts(e.Accounts)
-		return fmt.Errorf("futures replay: decode %s: %w", effectID, err)
-	}
-	if err := f.sendFill(e.EffectID, p.Legs, p.Fees); err != nil {
+	if err := f.replayTradeEffect(e); err != nil {
 		f.blockAccounts(e.Accounts)
 		f.markBlocked(e.EffectID, err.Error())
 		return fmt.Errorf("futures replay: %s still unproven: %w", effectID, err)
@@ -312,12 +309,7 @@ func (f *FuturesSettlement) Recover(ctx context.Context) error {
 			}
 			continue
 		}
-		var p intentPayload
-		if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
-			f.blockAccounts(e.Accounts)
-			return fmt.Errorf("futures recover: decode %s: %w", e.EffectID, err)
-		}
-		if err := f.sendFill(e.EffectID, p.Legs, p.Fees); err != nil {
+		if err := f.replayTradeEffect(e); err != nil {
 			f.blockAccounts(e.Accounts)
 			f.markBlocked(e.EffectID, err.Error())
 			continue
@@ -325,6 +317,24 @@ func (f *FuturesSettlement) Recover(ctx context.Context) error {
 		f.markApplied(e.EffectID, e.Accounts)
 	}
 	return nil
+}
+
+func (f *FuturesSettlement) replayTradeEffect(e settlejournal.Entry) error {
+	if strings.HasPrefix(e.EffectID, spotJournalPrefix) {
+		var p spotIntentPayload
+		if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
+			return err
+		}
+		if len(p.Legs) == 0 || len(p.Legs) != len(p.TradeIDs) {
+			return fmt.Errorf("spot recovery: incomplete immutable legs")
+		}
+		return replaySpotLegs(f.backend, p.Legs)
+	}
+	var p intentPayload
+	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
+		return err
+	}
+	return f.sendFill(e.EffectID, p.Legs, p.Fees)
 }
 
 // DecodeIntent reads the trade IDs and post-effect state out of a journaled
@@ -341,7 +351,7 @@ func DecodeIntent(payload string) (tradeIDs []string, post *PostState, err error
 // after all the batch's trades, and each touched account's position. It runs
 // after the positions were updated in memory and before the ledger commit, with
 // settleMu held, so the positions are exactly the batch's result.
-func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []string, symbol string) *PostState {
+func capturePostOrders(trades []*models.Trade, exhausted func(*models.Order) bool) []PostOrder {
 	filled := map[string]fixedpoint.Fixed{}
 	orders := map[string]*models.Order{}
 	quantity := map[string]fixedpoint.Fixed{}
@@ -363,7 +373,7 @@ func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []strin
 			quantity[adj.Order.ID] = adj.Quantity
 		}
 	}
-	post := &PostState{}
+	var post []PostOrder
 	for _, id := range ids {
 		o := orders[id]
 		st := models.StatusPartiallyFilled
@@ -372,20 +382,35 @@ func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []strin
 			if !newQty.GreaterThan(filled[id]) {
 				st = models.StatusCancelled
 			}
-			post.Orders = append(post.Orders, PostOrder{ID: id, Filled: filled[id], Status: st, Quantity: &newQty})
+			post = append(post, PostOrder{ID: id, Filled: filled[id], Status: st, Quantity: &newQty})
 			continue
 		}
 		if !o.Quantity.GreaterThan(filled[id]) {
 			st = models.StatusFilled
-		} else if o.ReduceOnly {
-			// A fill that exhausts the position also cancels this order's
-			// surplus. Record the tombstone intent if state flush lags.
-			if available, _ := f.reduceOnlyCapacity(o, symbol, o.Side); !available.IsPositive() {
-				st = models.StatusCancelled
-			}
+		} else if o.Type == models.Market || o.Type == models.IOC {
+			// A process kill cannot resume an in-flight, non-resting
+			// remainder, including an activated stop-market order.
+			st = models.StatusCancelled
+		} else if o.ReduceOnly && exhausted != nil && exhausted(o) {
+			// A futures fill that exhausts the position also cancels the surplus.
+			st = models.StatusCancelled
 		}
-		post.Orders = append(post.Orders, PostOrder{ID: id, Filled: filled[id], Status: st})
+		after := PostOrder{ID: id, Filled: filled[id], Status: st}
+		if o.StopPrice.IsPositive() && o.Type == models.Limit {
+			// A stop-limit that filled after triggering is live at its
+			// limit; restoring it as another stop would trigger it twice.
+			after.Type = models.Limit
+		}
+		post = append(post, after)
 	}
+	return post
+}
+
+func (f *FuturesSettlement) capturePost(trades []*models.Trade, accounts []string, symbol string) *PostState {
+	post := &PostState{Orders: capturePostOrders(trades, func(o *models.Order) bool {
+		available, _ := f.reduceOnlyCapacity(o, symbol, o.Side)
+		return !available.IsPositive()
+	})}
 	seen := map[string]bool{}
 	f.mu.RLock()
 	defer f.mu.RUnlock()

@@ -292,10 +292,18 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if journaled {
 		effectID = batchEffectID(trades)
 		tradeIDs := make([]string, 0, len(trades))
-		for _, t := range trades {
+		var protection []models.ProtectionIntent
+		for _, l := range legs {
+			t := l.trade
 			tradeIDs = append(tradeIDs, t.ID)
+			if item, ok := models.NewProtectionIntent(t.BuyOrder, t.ID, l.buyerProtection); ok {
+				protection = append(protection, item)
+			}
+			if item, ok := models.NewProtectionIntent(t.SellOrder, t.ID, l.sellerProtection); ok {
+				protection = append(protection, item)
+			}
 		}
-		if err := f.journalBegin(effectID, accounts, tradeIDs, f.capturePost(trades, accounts, symbol), tx.legs, tx.fees); err != nil {
+		if err := f.journalBegin(effectID, accounts, tradeIDs, f.capturePost(trades, accounts, symbol), tx.legs, tx.fees, protection); err != nil {
 			snapshot.rollback(tx.txn)
 			return 0, err
 		}

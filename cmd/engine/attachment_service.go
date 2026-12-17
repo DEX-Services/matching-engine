@@ -114,9 +114,8 @@ func openedAttachedExposure(o *models.Order, t *models.Trade) models.OpenedProte
 // entry. Stop entries are handled here whether they trigger immediately or
 // much later, because they may execute as a taker when activated.
 //
-// Saved open parents retain this plan across restart. A process kill after
-// settlement but before the listener installs the pair is not replayed;
-// do not fabricate a protection acknowledgement from the parent fill.
+// This is the local, non-journal fallback; a configured wallet always uses
+// the settlement-linked outbox instead.
 func lateAttachedParentFill(d submitDeps, groups *attached.Registry) func(*models.Trade) {
 	placer := attachedPlacer{deps: d}
 	return func(t *models.Trade) {

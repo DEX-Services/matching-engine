@@ -149,6 +149,10 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)
 			return
 		}
+		if d.backend != nil && d.backend.Enabled() && !d.attachmentOutbox {
+			http.Error(w, "durable protection is unavailable; attached entry was not submitted", http.StatusServiceUnavailable)
+			return
+		}
 		q := r.URL.Query()
 		side := models.OrderSide(q.Get("side"))
 		if side != models.Buy && side != models.Sell {
@@ -326,11 +330,25 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			return protect, nil
 		}
 		placer := attachedPlacer{deps: d}
-		result, activatedGroup, err := attached.ExecutePair(attachedReg, attached.Command{Group: group, Entry: entry}, submit,
-			placer.place, placer.reserve, placer.release)
-		_ = result // entry itself is the authoritative record; entrySnap below carries its post-submit state
+		var activatedGroup *attached.Group
+		queued := false
+		if d.attachmentOutbox {
+			_, err = submit(entry)
+			// The journal-spawned worker arms only proven, settled exposure.
+			for _, t := range trades {
+				if entry.Market == models.Spot && t.BuyOrder != nil && t.BuyOrder.ID == entry.ID {
+					queued = true
+				}
+				if entry.Market == models.Futures && openedAttachedExposure(entry, t).Quantity.IsPositive() {
+					queued = true
+				}
+			}
+		} else {
+			_, activatedGroup, err = attached.ExecutePair(attachedReg, attached.Command{Group: group, Entry: entry}, submit,
+				placer.place, placer.reserve, placer.release)
+		}
 
-		respStatus, respBody := attachedRender(entry, entrySnap, trades, activatedGroup, status, submitErr, err)
+		respStatus, respBody := attachedRender(entry, entrySnap, trades, activatedGroup, status, submitErr, err, queued)
 		if reserved {
 			// Finalize on every path so the reservation never stays pending.
 			// The rendered response is stored, so a replay returns exactly what
@@ -349,7 +367,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 // attachedRender renders the attached-order response. A failure returns its
 // error text: the entry's own error if it was submitted and rejected, or a leg
 // or validation error otherwise. A success returns AttachedOrderResponse.
-func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*models.Trade, activatedGroup *attached.Group, status int, submitErr, execErr error) (int, []byte) {
+func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*models.Trade, activatedGroup *attached.Group, status int, submitErr, execErr error, queued ...bool) (int, []byte) {
 	if execErr != nil {
 		if submitErr != nil {
 			if entry.ClientOrderID != "" && status >= 400 && status < 500 && len(trades) == 0 {
@@ -375,7 +393,9 @@ func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*mode
 	resp.Trades = len(trades)
 	resp.TradeIDs = tradeIDs(trades)
 	if entrySnap != nil && entrySnap.ProtectionPlan != nil {
-		resp.ProtectionPending = entrySnap.Status == models.StatusOpen || entrySnap.Status == models.StatusPartiallyFilled
+		resp.ProtectionPending = (entrySnap.Filled.IsZero() &&
+			(entrySnap.Status == models.StatusOpen || entrySnap.Status == models.StatusPartiallyFilled)) ||
+			(len(queued) == 1 && queued[0])
 	}
 	if activatedGroup != nil {
 		if tp := activatedGroup.TakeProfit; tp != nil && tp.Active {
