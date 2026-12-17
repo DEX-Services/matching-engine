@@ -835,6 +835,11 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 
 	trades, snap, err := d.reg.SubmitSnapshot(o)
 	if err != nil {
+		if errors.Is(err, settlement.ErrSpotUnproven) {
+			// The transaction may have consumed this order's reservation. Only
+			// startup replay and backfill can distinguish this from an unused hold.
+			return nil, trades, http.StatusInternalServerError, err
+		}
 		if errors.Is(err, orderbook.ErrSettlementFailed) {
 			// Earlier fills in this order may have settled. Release only the
 			// reservation those fills did not use. The order is cancelled and

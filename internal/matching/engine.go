@@ -436,6 +436,23 @@ func (e *Engine) drain() {
 
 func (e *Engine) handle(req request) {
 	var res result
+	// A failed Spot wallet acknowledgement may have consumed a maker lock.
+	// Do not let a cancellation or replacement unlock it a second time.
+	if guard, ok := e.settlement.(interface{ SpotAccountHeld(string) bool }); ok {
+		account := ""
+		switch req.kind {
+		case reqCancel, reqModify:
+			if o, found := e.book.OrderByID(req.orderID); found {
+				account = o.AccountID
+			}
+		case reqReplaceAccountOrders:
+			account = req.account
+		}
+		if account != "" && guard.SpotAccountHeld(account) {
+			req.resultCh <- result{err: fmt.Errorf("account held pending Spot wallet reconciliation")}
+			return
+		}
+	}
 	switch req.kind {
 	case reqSubmit:
 		if e.halted.Load() {

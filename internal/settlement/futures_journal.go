@@ -83,7 +83,7 @@ func (f *FuturesSettlement) accountBlockedLocked(account string) bool {
 	return blocked || needsRepair
 }
 
-func (f *FuturesSettlement) holdLiquidationUntilRestart(accounts []string) {
+func (f *FuturesSettlement) holdUntilRestart(accounts []string) {
 	f.blockedMu.Lock()
 	defer f.blockedMu.Unlock()
 	if f.restartHeld == nil {
@@ -312,12 +312,12 @@ func (f *FuturesSettlement) ReplayEffect(ctx context.Context, effectID string) e
 		if decodeErr != nil {
 			return fmt.Errorf("settlement replay: cannot validate post-state: %w", decodeErr)
 		}
-		if post != nil && post.ForcedReduction {
+		if strings.HasPrefix(e.EffectID, atomicSpotPrefix) || (post != nil && post.ForcedReduction) {
 			// A running engine may have rolled back this fill and its
 			// maker/position state. Only startup can atomically prove the
 			// wallet effect, backfill balances and repair the saved state.
-			f.holdLiquidationUntilRestart(e.Accounts)
-			return fmt.Errorf("forced settlement requires restart to prove wallet and repair engine state")
+			f.holdUntilRestart(e.Accounts)
+			return fmt.Errorf("settlement requires restart to prove wallet and repair engine state")
 		}
 	}
 	if err := f.replayTradeEffect(e); err != nil {
@@ -361,6 +361,9 @@ func (f *FuturesSettlement) Recover(ctx context.Context) error {
 }
 
 func (f *FuturesSettlement) replayTradeEffect(e settlejournal.Entry) error {
+	if (strings.HasPrefix(e.EffectID, spotJournalPrefix) || strings.HasPrefix(e.EffectID, atomicSpotPrefix)) && !f.backend.Enabled() {
+		return errors.New("cannot prove spot settlement without the wallet")
+	}
 	if strings.HasPrefix(e.EffectID, spotJournalPrefix) {
 		var p spotIntentPayload
 		if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
@@ -374,6 +377,9 @@ func (f *FuturesSettlement) replayTradeEffect(e settlejournal.Entry) error {
 	var p intentPayload
 	if err := json.Unmarshal([]byte(e.Payload), &p); err != nil {
 		return err
+	}
+	if strings.HasPrefix(e.EffectID, atomicSpotPrefix) && (len(p.TradeIDs) == 0 || len(p.Legs) < 4*len(p.TradeIDs) || p.Post == nil) {
+		return errors.New("spot recovery: incomplete atomic payload")
 	}
 	return f.sendFill(e.EffectID, p.Legs, p.Fees)
 }

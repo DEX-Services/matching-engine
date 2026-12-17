@@ -446,7 +446,7 @@ func TestForcedLiquidationLostWalletAckRollsBackUntilReplayProvesEffect(t *testi
 func TestForcedLiquidationRestartHoldSurvivesOrdinaryUnblock(t *testing.T) {
 	_, f := batchFixture(t, "customer", "peer")
 	f.blockAccounts([]string{"customer"})
-	f.holdLiquidationUntilRestart([]string{"customer", "peer"})
+	f.holdUntilRestart([]string{"customer", "peer"})
 	f.unblockAccounts([]string{"customer", "peer"})
 	if !f.AccountBlocked("customer") || !f.AccountBlocked("peer") || len(f.BlockedAccounts()) != 2 {
 		t.Fatal("ordinary finalization lifted a forced-fill restart hold")

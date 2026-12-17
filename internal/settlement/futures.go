@@ -350,7 +350,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 				// The insert might have committed before an acknowledgement
 				// was lost. Do not allow either account to diverge from the
 				// stored intent before recovery can check it.
-				f.holdLiquidationUntilRestart(accounts)
+				f.holdUntilRestart(accounts)
 			}
 			return 0, err
 		}
@@ -361,7 +361,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			// hidden behind the transaction lock until proof is durable.
 			if err := f.confirmLiquidationWallet(effectID, tx.legs, tx.fees); err != nil {
 				snapshot.rollback(tx.txn)
-				f.holdLiquidationUntilRestart(accounts)
+				f.holdUntilRestart(accounts)
 				f.markBlocked(effectID, err.Error())
 				return 0, fmt.Errorf("futures liquidation wallet outcome unproven: %w", err)
 			}
@@ -376,7 +376,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			if forced {
 				// A proven wallet effect must not be aborted. Recovery can
 				// repair its post-state from the applied journal entry.
-				f.holdLiquidationUntilRestart(accounts)
+				f.holdUntilRestart(accounts)
 			} else {
 				f.journalAbort(effectID, accounts, err)
 			}

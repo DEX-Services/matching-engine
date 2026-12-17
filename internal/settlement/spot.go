@@ -2,6 +2,7 @@ package settlement
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -35,11 +36,36 @@ type SpotSettlement struct {
 	ledger  *risk.Ledger
 	backend *backendclient.Client
 	fees    FeeLookup
-	journal *settlejournal.Store
+	journal spotJournal
+	guard   *FuturesSettlement
 }
 
-// SetJournal enables proof for Spot trades involving native attached orders.
-func (s *SpotSettlement) SetJournal(j *settlejournal.Store) { s.journal = j }
+// SetJournal enables durable proof for every Spot fill and its attached exits.
+func (s *SpotSettlement) SetJournal(j *settlejournal.Store) {
+	s.journal = nil
+	if j != nil {
+		s.journal = j
+	}
+}
+
+// SetAccountGuard shares the same reconciliation fence across markets.
+func (s *SpotSettlement) SetAccountGuard(f *FuturesSettlement) { s.guard = f }
+
+func (s *SpotSettlement) SpotAccountHeld(id string) bool {
+	return s.guard != nil && s.guard.AccountBlocked(id)
+}
+
+type spotJournal interface {
+	BeginWithProtection(context.Context, string, []string, string, string, []models.ProtectionIntent) (bool, string, error)
+	MarkApplied(context.Context, string) error
+	MarkBlocked(context.Context, string, string) error
+}
+
+// ErrSpotUnproven forbids releasing a hold when the ledger may already have
+// committed, or recovery may still replay the durable intent.
+var ErrSpotUnproven = errors.New("spot wallet outcome unproven; restart for reconciliation")
+
+const atomicSpotPrefix = "spot:"
 
 // NewSpotSettlement constructs a SpotSettlement backed by the given ledger.
 // fees may be nil (no fees charged).
@@ -68,7 +94,10 @@ func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
 	if err != nil {
 		return spotLegs{}, err
 	}
-	notional := trade.Price.Mul(trade.Quantity)
+	notional := risk.SpotWalletAmount(trade.Price.Mul(trade.Quantity))
+	if !notional.IsPositive() || !trade.Quantity.IsPositive() || risk.SpotWalletAmount(trade.Quantity) != trade.Quantity {
+		return spotLegs{}, errors.New("spot settlement: quantity or notional not representable in wallet units")
+	}
 	buyerID := trade.BuyOrder.AccountID
 	sellerID := trade.SellOrder.AccountID
 
@@ -81,12 +110,15 @@ func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
 	if s.fees != nil {
 		makerRate, _ := s.fees(trade.Symbol, trade.Market, makerAccountID)
 		_, takerRate := s.fees(trade.Symbol, trade.Market, takerAccountID)
-		makerFee = notional.Mul(makerRate)
-		takerFee = notional.Mul(takerRate)
+		makerFee = risk.SpotWalletAmount(notional.Mul(makerRate))
+		takerFee = risk.SpotWalletAmount(notional.Mul(takerRate))
 	}
 	buyerFee, sellerFee := takerFee, makerFee
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
+	}
+	if buyerFee.IsNegative() || sellerFee.IsNegative() || !notional.Sub(sellerFee).IsPositive() || !notional.Add(buyerFee).IsPositive() {
+		return spotLegs{}, errors.New("spot settlement: invalid quote or fee")
 	}
 	return spotLegs{
 		trade: trade, base: base, quote: quote,
@@ -125,72 +157,28 @@ func setFees(l spotLegs) {
 	}
 }
 
-// persist writes both legs of a trade to the backend as one transaction.
-func (s *SpotSettlement) persist(l spotLegs) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	// The trade ID is the idempotency unit: a retry of this trade reuses it,
-	// so the backend applies the legs at most once. IDs are per-process UUIDs,
-	// so this does not protect against re-matching after an engine restart.
-	return s.backend.SettleSpot(ctx, "spot-trade:"+l.trade.ID, l.buyerID, l.sellerID, l.base, l.quote,
-		backendclient.ToRawUnits(l.trade.Quantity),
-		backendclient.ToRawUnits(l.notional.Add(l.buyerFee)),
-		backendclient.ToRawUnits(l.notional.Sub(l.sellerFee)),
-		backendclient.ToRawUnits(l.buyerFee),
-		backendclient.ToRawUnits(l.sellerFee))
+// Settle and SettleBatch share the same protocol. In particular, attached
+// exits cannot switch a FOK batch back to per-trade wallet transactions.
+func (s *SpotSettlement) Settle(t *models.Trade) error {
+	_, err := s.SettleBatch([]*models.Trade{t})
+	return err
 }
 
-// Settle debits and credits both sides of the trade atomically in the ledger.
-// It is called inside the matching goroutine — no external locking needed.
-//
-// The backend write happens first, so a backend failure leaves the in-memory
-// ledger untouched. The ledger steps run in one Txn, so a failure part-way
-// through is rolled back instead of leaving one side applied.
-func (s *SpotSettlement) Settle(trade *models.Trade) error {
-	if s.journal != nil && spotProtectionTrade(trade) {
-		_, err := s.settleProtectionBatch([]*models.Trade{trade})
-		return err
-	}
-	l, err := s.prepareLegs(trade)
-	if err != nil {
-		return err
-	}
-	if err := s.persist(l); err != nil {
-		return fmt.Errorf("spot settle backend: %w", err)
-	}
-	txn := s.ledger.Begin()
-	if err := applyLegs(txn, l); err != nil {
-		_ = txn.Rollback()
-		return fmt.Errorf("spot settle: %w", err)
-	}
-	if err := txn.Commit(); err != nil {
-		return fmt.Errorf("spot settle commit: %w", err)
-	}
-	setFees(l)
-	return nil
-}
-
-// SettleBatch settles several fills of one symbol as a unit, for a multi-fill
-// FOK order. All legs are validated first. Then every trade's ledger steps run
-// in a single Txn, so a failure in any trade leaves no balance changed.
-//
-// Backend writes run after the ledger commit, because a backend call cannot be
-// rolled back. If a backend write fails here, the ledger stays committed and
-// the function returns that trade's index with the error. The caller halts the
-// symbol. This durability gap is documented and is not crash-safe.
 func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if len(trades) == 0 {
 		return 0, nil
 	}
-	if s.journal != nil {
-		for _, t := range trades {
-			if spotProtectionTrade(t) {
-				return s.settleProtectionBatch(trades)
-			}
-		}
+	if s.backend.Enabled() != (s.journal != nil) {
+		return 0, errors.New("spot settlement requires both a wallet and a journal, or neither for in-memory matching")
 	}
 	legs := make([]spotLegs, len(trades))
+	var accounts []string
+	seen := make(map[string]bool, len(trades))
 	for i, t := range trades {
+		if t == nil || t.ID == "" || seen[t.ID] {
+			return i, errors.New("spot settlement requires unique trade IDs")
+		}
+		seen[t.ID] = true
 		if t.Symbol != trades[0].Symbol {
 			return i, fmt.Errorf("spot settle: batch mixes symbols %s and %s", trades[0].Symbol, t.Symbol)
 		}
@@ -199,27 +187,100 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, err
 		}
 		legs[i] = l
+		accounts = append(accounts, l.buyerID, l.sellerID)
 	}
-
 	txn := s.ledger.Begin()
+	defer txn.Rollback() // no-op after commit
+	if s.guard != nil {
+		if err := s.guard.checkNotBlocked(accounts); err != nil {
+			return 0, err
+		}
+	}
 	for i, l := range legs {
 		if err := applyLegs(txn, l); err != nil {
-			_ = txn.Rollback()
 			return i, fmt.Errorf("spot settle batch: %w", err)
 		}
 	}
+	// As with forced closes, keep unconfirmed balances hidden until the
+	// wallet acknowledges one atomic transaction and the journal records it.
+	if s.journal != nil {
+		if err := s.confirmBatch(trades, legs, accounts); err != nil {
+			if errors.Is(err, ErrSpotUnproven) && s.guard != nil {
+				s.guard.holdUntilRestart(accounts)
+			}
+			return 0, err
+		}
+	}
 	if err := txn.Commit(); err != nil {
-		return len(trades) - 1, fmt.Errorf("spot settle commit: %w", err)
+		if s.guard != nil {
+			s.guard.holdUntilRestart(accounts)
+		}
+		return 0, fmt.Errorf("%w: local commit: %v", ErrSpotUnproven, err)
 	}
 	for _, l := range legs {
 		setFees(l)
 	}
-	for i, l := range legs {
-		if err := s.persist(l); err != nil {
-			return i, fmt.Errorf("spot settle backend after ledger commit: %w", err)
-		}
-	}
 	return 0, nil
+}
+
+func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs, accounts []string) error {
+	var p intentPayload
+	p.Post = &PostState{Orders: capturePostOrders(trades, nil)}
+	for _, l := range amounts {
+		t := l.trade
+		if t.BuyOrder.ID == "" || t.SellOrder.ID == "" {
+			return errors.New("spot settlement requires order IDs for recovery")
+		}
+		p.TradeIDs = append(p.TradeIDs, t.ID)
+		if work, ok := models.NewProtectionIntent(t.BuyOrder, t.ID, models.OpenedProtection{Quantity: t.Quantity}); ok {
+			p.Protection = append(p.Protection, work)
+		}
+		add := func(account, asset, op string, value fixedpoint.Fixed) {
+			p.Legs = append(p.Legs, backendclient.FillLeg{UserID: account, Market: string(models.Spot), Asset: asset, Op: op, Amount: backendclient.ToRawUnits(value)})
+		}
+		add(l.buyerID, l.quote, "settle_locked", l.notional.Add(l.buyerFee))
+		add(l.sellerID, l.base, "settle_locked", t.Quantity)
+		add(l.buyerID, l.base, "credit", t.Quantity)
+		add(l.sellerID, l.quote, "credit", l.notional.Sub(l.sellerFee))
+		// Spot fees were already deducted from the quote flows above. Route
+		// them (without another debit) in the same transaction as the fills.
+		fee := func(account string, value fixedpoint.Fixed) {
+			if value.IsPositive() {
+				p.Fees = append(p.Fees, backendclient.FillFee{PayerUserID: account, Asset: l.quote, Amount: backendclient.ToRawUnits(value), Category: "spot", TradeRef: t.ID})
+			}
+		}
+		fee(l.buyerID, l.buyerFee)
+		fee(l.sellerID, l.sellerFee)
+	}
+	key := atomicSpotPrefix + batchEffectID(trades)
+	payload, fp, err := encodeIntentWithTrades(p.Legs, p.Fees, p.TradeIDs, p.Post, p.Protection)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	inserted, state, err := s.journal.BeginWithProtection(ctx, key, accounts, fp, payload, p.Protection)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("%w: journal begin: %v", ErrSpotUnproven, err)
+	}
+	if !inserted {
+		return fmt.Errorf("%w: effect %s already %s", ErrSpotUnproven, key, state)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	err = s.backend.SettleFillIdempotent(ctx, p.Legs, p.Fees, key)
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err != nil {
+		if marker := s.journal.MarkBlocked(ctx, key, err.Error()); marker != nil {
+			return fmt.Errorf("%w: wallet: %v; recording hold: %v", ErrSpotUnproven, err, marker)
+		}
+		return fmt.Errorf("%w: wallet: %v", ErrSpotUnproven, err)
+	}
+	if err := s.journal.MarkApplied(ctx, key); err != nil {
+		return fmt.Errorf("%w: journal acknowledgement: %v", ErrSpotUnproven, err)
+	}
+	return nil
 }
 
 func parseSymbol(symbol string) (base, quote string, err error) {

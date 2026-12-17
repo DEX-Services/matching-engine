@@ -156,6 +156,7 @@ func main() {
 		default:
 			spot := settlement.NewSpotSettlement(ledger, backend, feeLookup)
 			spot.SetJournal(fillJournal)
+			spot.SetAccountGuard(futuresSettlement)
 			return spot
 		}
 	}
