@@ -57,7 +57,20 @@ func (b *Book) cancelReduceOnlyMaker(o *models.Order) *models.Order {
 	return o
 }
 
-func isReduceOnlyRefusal(err error) bool {
+func recoverableOrderRefusal(err error) (id string, reason string, ok bool) {
 	var stale *models.ReduceOnlyUnavailable
-	return errors.As(err, &stale)
+	if errors.As(err, &stale) {
+		return stale.OrderID, ReduceOnlyCancellationReason, true
+	}
+	var capacity *models.FuturesCapacityUnavailable
+	if errors.As(err, &capacity) {
+		return capacity.OrderID, capacity.Reason, true
+	}
+	return "", "", false
+}
+
+func (b *Book) cancelUnavailable(o *models.Order, reason string) {
+	o.Status = models.StatusCancelled
+	o.RejectReason = reason
+	o.UpdatedAt = time.Now()
 }

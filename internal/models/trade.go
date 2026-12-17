@@ -52,6 +52,15 @@ type PeerReduction struct {
 	Quantity fixedpoint.Fixed
 }
 
+// FuturesCapacityUnavailable is a definite refusal (no fill was applied),
+// unlike an unproven settlement. Matching cancels only the offending order.
+type FuturesCapacityUnavailable struct {
+	OrderID string
+	Reason  string
+}
+
+func (e *FuturesCapacityUnavailable) Error() string { return e.Reason }
+
 // ReduceOnlyUnavailable identifies an ordinary race between matching's
 // quantity check and settlement, e.g. a liquidation closed the position.
 // No part of the refused fill (or FOK batch) was applied.

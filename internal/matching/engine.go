@@ -526,7 +526,7 @@ func (e *Engine) handle(req request) {
 		res.trades = trades
 		e.publishBookEvents(trades, cancelled)
 		e.haltOnSettlementFailure(e.book.FillFailure())
-		e.publishActivated(trades)
+		e.publishActivated(trades, "")
 		for _, c := range cancelled {
 			e.release(c)
 		}
@@ -630,7 +630,7 @@ func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trad
 	e.publishTakerResult(order, trades)
 	e.publishBookEvents(trades, cancelled)
 	e.haltOnSettlementFailure(failed)
-	e.publishActivated(trades)
+	e.publishActivated(trades, order.ID)
 	for _, c := range cancelled {
 		e.release(c)
 	}
@@ -648,10 +648,13 @@ func (e *Engine) haltOnSettlementFailure(failed *orderbook.SettlementFailedError
 	}
 }
 
-func (e *Engine) publishActivated(trades []*models.Trade) {
+func (e *Engine) publishActivated(trades []*models.Trade, submittedID string) {
 	for _, activated := range e.book.DrainActivated() {
 		e.publishTakerResult(activated, trades)
 		if activated.SharedProtectionRelease.IsPositive() && activated.GroupID != e.placingProtectionGroup {
+			e.release(activated)
+		}
+		if activated.ID != submittedID && activated.FuturesHold != nil && activated.IsTerminal() && !e.halted.Load() {
 			e.release(activated)
 		}
 	}

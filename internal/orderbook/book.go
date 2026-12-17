@@ -275,8 +275,8 @@ func (b *Book) Cancel(orderID string) (*models.Order, error) {
 
 // Modify performs a cancel-and-replace, resetting time priority.
 func (b *Book) Modify(orderID string, newPrice, newQty fixedpoint.Fixed) (order *models.Order, trades []*models.Trade, cancelled []*models.Order, err error) {
-	if resting, found := b.OrderByID(orderID); found && resting.AttachedParentID != "" {
-		return nil, nil, nil, fmt.Errorf("%w: cannot amend a protected leg without its group", ErrInvalidOrder)
+	if resting, found := b.OrderByID(orderID); found && (resting.AttachedParentID != "" || resting.FuturesHold != nil) {
+		return nil, nil, nil, fmt.Errorf("%w: cancel and replace required to change reserved terms", ErrInvalidOrder)
 	}
 	order, err = b.Cancel(orderID)
 	if err != nil {
@@ -473,8 +473,8 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 			return nil, nil, ErrFOKNotAtomic
 		}
 		if idx, err := b.batchGate(trades); err != nil {
-			if isReduceOnlyRefusal(err) {
-				b.cancelReduceOnly(order)
+			if _, reason, refused := recoverableOrderRefusal(err); refused {
+				b.cancelUnavailable(order, reason)
 				return nil, nil, ErrFOKNotFilled
 			}
 			if idx < 0 || idx >= len(trades) {
@@ -486,8 +486,8 @@ func (b *Book) processFOK(order *models.Order) ([]*models.Trade, []*models.Order
 		}
 	} else if b.fillGate != nil && len(trades) == 1 {
 		if err := b.fillGate(trades[0]); err != nil {
-			if isReduceOnlyRefusal(err) {
-				b.cancelReduceOnly(order)
+			if _, reason, refused := recoverableOrderRefusal(err); refused {
+				b.cancelUnavailable(order, reason)
 				return nil, nil, ErrFOKNotFilled
 			}
 			b.failAggressor(order, err)
@@ -671,14 +671,15 @@ func (b *Book) matchAggressively(aggressor *models.Order) ([]*models.Trade, []*m
 		// and matching stops here. Fills already applied stay applied.
 		if b.fillGate != nil {
 			if err := b.fillGate(trade); err != nil {
-				var stale *models.ReduceOnlyUnavailable
-				if errors.As(err, &stale) {
-					switch stale.OrderID {
+				if id, reason, refused := recoverableOrderRefusal(err); refused {
+					switch id {
 					case maker.ID:
-						cancelledMakers = append(cancelledMakers, b.cancelReduceOnlyMaker(maker))
+						b.cancelUnavailable(maker, reason)
+						b.removeFromBook(maker)
+						cancelledMakers = append(cancelledMakers, maker)
 						continue
 					case aggressor.ID:
-						b.cancelReduceOnly(aggressor)
+						b.cancelUnavailable(aggressor, reason)
 						return trades, cancelledMakers, nil
 					}
 				}

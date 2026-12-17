@@ -622,6 +622,12 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 	}
 
+	if o.Market == models.Futures && !o.ReduceOnly && !o.InternalLiquidation {
+		if o.Leverage < 1 {
+			o.Leverage = 10 // use settlement's default in admission too
+		}
+		o.FuturesHold = &models.FuturesOrderHold{FeeRate: d.futuresSettlement.MaxFeeRate(o.Symbol, o.AccountID)}
+	}
 	if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
 	}
@@ -645,6 +651,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	//   Buy limits / spot: the limit price (a buyer never pays more).
 	var resAsset string
 	var resAmount fixedpoint.Fixed
+	reservePrice := o.Price
 	if o.Budget.IsPositive() {
 		// A budget order reserves its whole budget, fee included, up front.
 		// Matching spends at most this amount (margin plus taker fee per fill),
@@ -674,13 +681,14 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		// a multi-level fill's cost, not sub-millisecond top-of-book drift)
 		// without the risk of restructuring reservation to be atomic with
 		// matching, which touches every order type and is out of scope here.
-		estPrice := worstCaseFillPrice(eng, o.IsBuy(), o.Quantity)
-		resAsset, resAmount = risk.EstimatedRequired(o, estPrice)
+		reservePrice = worstCaseFillPrice(eng, o.IsBuy(), o.Quantity)
+		resAsset, resAmount = risk.EstimatedRequired(o, reservePrice)
 	} else if o.Market == models.Futures && o.Side == models.Sell {
 		resAsset, resAmount = risk.RequiredFor(o)
 		if eng, gerr := d.reg.Get(o.Symbol, o.Market); gerr == nil {
 			if bestBid := eng.BestBid(); bestBid.GreaterThan(o.Price) {
-				resAsset, resAmount = risk.EstimatedRequired(o, bestBid)
+				reservePrice = bestBid
+				resAsset, resAmount = risk.EstimatedRequired(o, reservePrice)
 			}
 		}
 	} else {
@@ -717,7 +725,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 	}
 
-	if o.Market == models.Futures && o.Type == models.FOK {
+	if o.FuturesHold != nil {
+		o.FuturesHold.Price, o.FuturesHold.Remaining = reservePrice, resAmount
+	} else if o.Market == models.Futures && o.Type == models.FOK {
 		o.FOKReservationAsset, o.FOKReservation = resAsset, resAmount
 	}
 
@@ -727,26 +737,32 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	// resting remainder (at the limit price, since a resting maker fills at
 	// its own price). This fixes the price-improvement leak for limit
 	// orders and generalises the market-order release to all types.
-	releaseOverReservation := func(trades []*models.Trade) {
-		filledDebit := risk.FilledDebit(o, trades)
-		// Only an order that is still open can rest. A cancelled or rejected
-		// order (for example an IOC remainder, or a refused fill) holds no
-		// resting reservation, so its whole unused reservation is released.
-		restingReserved := fixedpoint.Zero
-		if o.Status == models.StatusOpen || o.Status == models.StatusPartiallyFilled {
-			_, restingReserved = risk.ReleaseAmountFor(o)
+	releaseOverReservation := func(trades []*models.Trade, snap *models.Order) {
+		if snap == nil {
+			return
 		}
-		overReserved := resAmount.Sub(filledDebit).Sub(restingReserved)
-		if overReserved.IsPositive() {
-			d.ledger.Release(o.AccountID, o.Market, resAsset, overReserved)
-			if d.backend.Enabled() && !o.FOKReleaseJournaled {
-				// Idempotency key generated once here, outside Async's retry
-				// loop, and reused across every retry attempt of this one
-				// logical unlock (see UnlockIdempotent's doc comment).
-				key := o.ID + ":release"
-				amount := backendclient.ToRawUnits(overReserved)
-				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: o.AccountID, Market: string(o.Market), Asset: resAsset, Amount: amount, IdempotencyKey: key}, func(ctx context.Context) error {
-					return d.backend.UnlockMarketIdempotent(ctx, o.AccountID, string(o.Market), resAsset, amount, key)
+		resting := snap.Status == models.StatusOpen || snap.Status == models.StatusPartiallyFilled
+		var amount fixedpoint.Fixed
+		if snap.FuturesHold != nil {
+			// Each accepted fill already consumed/released its own
+			// allocation. Only the recorded unspent hold can be released.
+			if !resting {
+				amount = snap.FuturesHold.Remaining
+			}
+		} else {
+			restingReserved := fixedpoint.Zero
+			if resting {
+				_, restingReserved = risk.ReleaseAmountFor(snap)
+			}
+			amount = resAmount.Sub(risk.FilledDebit(snap, trades)).Sub(restingReserved)
+		}
+		if amount.IsPositive() {
+			d.ledger.Release(snap.AccountID, snap.Market, resAsset, amount)
+			if d.backend.Enabled() && !snap.FOKReleaseJournaled {
+				key := snap.ID + ":release"
+				raw := backendclient.ToRawUnits(amount)
+				backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: snap.AccountID, Market: string(snap.Market), Asset: resAsset, Amount: raw, IdempotencyKey: key}, func(ctx context.Context) error {
+					return d.backend.UnlockMarketIdempotent(ctx, snap.AccountID, string(snap.Market), resAsset, raw, key)
 				})
 			}
 		}
@@ -797,6 +813,10 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 					}
 					if topUpOK {
 						resAmount = resAmount.Add(shortfall)
+						if o.FuturesHold != nil {
+							o.FuturesHold.Price = recheckPrice
+							o.FuturesHold.Remaining = resAmount
+						}
 					}
 				}
 				// A failed top-up (insufficient balance, or the backend
@@ -819,7 +839,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 			// reservation those fills did not use. The order is cancelled and
 			// does not rest, so no resting reservation is kept. The caller
 			// gets an error, never a success response.
-			releaseOverReservation(trades)
+			releaseOverReservation(trades, snap)
 			return nil, trades, http.StatusInternalServerError, err
 		}
 		// Nothing filled in rejection paths (halt, FOK-not-filled,
@@ -838,6 +858,6 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	}
 	// Release any unused reservation after settlement (price improvement on
 	// the filled portion + unfilled remainder for market/IOC orders).
-	releaseOverReservation(trades)
+	releaseOverReservation(trades, snap)
 	return snap, trades, http.StatusOK, nil
 }

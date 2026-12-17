@@ -114,11 +114,12 @@ type PostState struct {
 
 // PostOrder is an order's fill state after an effect.
 type PostOrder struct {
-	ID       string             `json:"id"`
-	Filled   fixedpoint.Fixed   `json:"filled"`
-	Status   models.OrderStatus `json:"status"`
-	Quantity *fixedpoint.Fixed  `json:"quantity,omitempty"`
-	Type     models.OrderType   `json:"type,omitempty"`
+	ID                   string             `json:"id"`
+	Filled               fixedpoint.Fixed   `json:"filled"`
+	Status               models.OrderStatus `json:"status"`
+	Quantity             *fixedpoint.Fixed  `json:"quantity,omitempty"`
+	Type                 models.OrderType   `json:"type,omitempty"`
+	FuturesHoldRemaining *fixedpoint.Fixed  `json:"futuresHoldRemaining,omitempty"`
 }
 
 // PostPosition is a position after an effect. Position is nil when closed.
@@ -205,6 +206,11 @@ func (f *FuturesSettlement) finalizeFill(effectID string, accounts []string, leg
 }
 
 func (f *FuturesSettlement) sendFill(effectID string, legs []backendclient.FillLeg, fees []backendclient.FillFee) error {
+	if len(legs) == 0 && len(fees) == 0 {
+		// Valid zero-equity settles can change only the position. Keep the
+		// journaled post-state without a fake wallet call or amount.
+		return nil
+	}
 	var err error
 	for attempt := 0; attempt < fillFinalizeAttempts; attempt++ {
 		if attempt > 0 {

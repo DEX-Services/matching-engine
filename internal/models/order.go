@@ -96,6 +96,14 @@ type ProtectionPlan struct {
 	StopEntry  bool             `json:"stopEntry,omitempty"`
 }
 
+// FuturesOrderHold is this order's owned slice of the pooled quote lock.
+// It is persisted with a resting order so recovery never re-estimates it.
+type FuturesOrderHold struct {
+	Price     fixedpoint.Fixed `json:"price"`
+	FeeRate   fixedpoint.Fixed `json:"feeRate"`
+	Remaining fixedpoint.Fixed `json:"remaining"`
+}
+
 // Order is the core struct shared by all asset classes.
 // Futures/Options-specific fields live in their settlement handlers, not here.
 type Order struct {
@@ -155,6 +163,8 @@ type Order struct {
 	// Leverage and MarginMode apply to futures only; ignored by spot/options.
 	Leverage   int    `json:"leverage,omitempty"`
 	MarginMode string `json:"marginMode,omitempty"` // "ISOLATED" | "CROSS"
+
+	FuturesHold *FuturesOrderHold `json:"futuresHold,omitempty"`
 
 	// QuoteCurrency is the settlement currency for the order (e.g. "BI2XUSD").
 	// For spot/futures it is derived from the symbol (BASE-QUOTE). For options
@@ -250,6 +260,10 @@ func (o *Order) Copy() *Order {
 		return nil
 	}
 	c := *o
+	if o.FuturesHold != nil {
+		hold := *o.FuturesHold
+		c.FuturesHold = &hold
+	}
 	if o.ProtectionPlan != nil {
 		plan := *o.ProtectionPlan
 		c.ProtectionPlan = &plan

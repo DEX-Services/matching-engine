@@ -241,8 +241,17 @@ func main() {
 	}
 	release := func(o *models.Order) {
 		checker.Release(o)
-		if asset, amount := risk.SharedProtectionReleaseFor(o); amount.IsPositive() && backend.Enabled() {
-			raw, key := backendclient.ToRawUnits(amount), o.GroupID+":final-release"
+		if !backend.Enabled() {
+			return
+		}
+		asset, amount := risk.SharedProtectionReleaseFor(o)
+		key := o.GroupID + ":final-release"
+		if o.FuturesHold != nil {
+			asset, amount = risk.ReleaseAmountFor(o)
+			key = o.ID + ":futures-cancel-unlock"
+		}
+		if amount.IsPositive() {
+			raw := backendclient.ToRawUnits(amount)
 			account, market := o.AccountID, string(o.Market)
 			backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: account, Market: market, Asset: asset, Amount: raw, IdempotencyKey: key}, func(ctx context.Context) error {
 				return backend.UnlockMarketIdempotent(ctx, account, market, asset, raw, key)

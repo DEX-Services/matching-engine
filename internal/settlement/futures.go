@@ -2,6 +2,7 @@ package settlement
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -195,6 +196,9 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if len(trades) == 0 {
 		return 0, nil
 	}
+	if f.backend.Enabled() && f.journal == nil {
+		return 0, fmt.Errorf("futures wallet settlement requires a durable journal")
+	}
 	legs := make([]futuresLegs, len(trades))
 	accounts := make([]string, 0, 2*len(trades))
 	for i, t := range trades {
@@ -234,7 +238,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, err
 		}
 		l.buyerProtection.Quantity = f.openedProtectionQuantity(t.BuyOrder, symbol, models.Buy, t.Quantity)
-		if err := f.applyFill(tx, t.ID, buyerID, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, t.BuyOrder.InternalLiquidation, l.buyerFee); err != nil {
+		if err := f.applyFill(tx, t.ID, t.BuyOrder, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, l.buyerFee); err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply buyer fill: %w", err)
 		}
@@ -249,7 +253,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, err
 		}
 		l.sellerProtection.Quantity = f.openedProtectionQuantity(t.SellOrder, symbol, models.Sell, t.Quantity)
-		if err := f.applyFill(tx, t.ID, sellerID, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, t.SellOrder.InternalLiquidation, l.sellerFee); err != nil {
+		if err := f.applyFill(tx, t.ID, t.SellOrder, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, l.sellerFee); err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply seller fill: %w", err)
 		}
@@ -264,7 +268,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if taker.ID != trades[0].TakerOrderID {
 		taker = trades[0].SellOrder
 	}
-	journalRelease := journaled && taker.Type == models.FOK && taker.FOKReservation.IsPositive()
+	journalRelease := journaled && taker.Type == models.FOK && taker.FuturesHold == nil && taker.FOKReservation.IsPositive()
 	if journalRelease {
 		unused, err := decimal.NewFromString(backendclient.ToRawUnits(taker.FOKReservation))
 		if err != nil {
@@ -303,7 +307,17 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 				protection = append(protection, item)
 			}
 		}
-		if err := f.journalBegin(effectID, accounts, tradeIDs, f.capturePost(trades, accounts, symbol), tx.legs, tx.fees, protection); err != nil {
+		post := f.capturePost(trades, accounts, symbol)
+		for i := range post.Orders {
+			for o, remaining := range tx.orderHolds {
+				if o.ID == post.Orders[i].ID {
+					value := remaining.hold
+					post.Orders[i].FuturesHoldRemaining = &value
+					break
+				}
+			}
+		}
+		if err := f.journalBegin(effectID, accounts, tradeIDs, post, tx.legs, tx.fees, protection); err != nil {
 			snapshot.rollback(tx.txn)
 			return 0, err
 		}
@@ -318,6 +332,9 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			f.journalAbort(effectID, accounts, err)
 		}
 		return len(trades) - 1, fmt.Errorf("futures: commit settlement: %w", err)
+	}
+	for o, remaining := range tx.orderHolds {
+		o.FuturesHold.Remaining = remaining.hold
 	}
 	tx.commit()
 	taker.FOKReleaseJournaled = journalRelease
@@ -349,9 +366,10 @@ type settleTx struct {
 	// journaled is set for batches that are persisted to the settlement
 	// journal before commit. Their backend effects are recorded here and sent
 	// as one atomic fill-settlement call instead of per-effect Async calls.
-	journaled bool
-	legs      []backendclient.FillLeg
-	fees      []backendclient.FillFee
+	journaled  bool
+	legs       []backendclient.FillLeg
+	fees       []backendclient.FillFee
+	orderHolds map[*models.Order]fillHoldProgress
 }
 
 func (t *settleTx) isJournaled() bool { return t != nil && t.journaled }
@@ -452,99 +470,61 @@ func (s *settlementSnapshot) rollback(txn *risk.Txn) {
 	}
 }
 
-// applyFill applies one side of a trade fill to accountID's position. If the
-// account holds no position, or a position in the same direction as side,
-// this opens/adds to the position (original behavior). If the account holds
-// an opposite-direction position, this closes it (fully or partially,
-// realizing PnL and releasing margin) and, on overfill, opens a new position
-// in the new direction with the remaining quantity.
-//
-// fee is this side's maker/taker fee (already discount-adjusted), charged
-// against the account's quote-asset balance in addition to the margin debit
-// — it is not held as position margin and is never returned to the account.
-func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID, accountID, symbol, quoteAsset string, side models.OrderSide,
-	qty, price fixedpoint.Fixed, leverage int, marginMode string, isLiquidation bool, fee fixedpoint.Fixed) error {
-	if fee.IsPositive() {
-		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, fee); err != nil {
-			return fmt.Errorf("debit futures fee: %w", err)
+// applyFill realizes closing equity, then charges the fee from funds that
+// are actually spendable. Only this order's hold can be freed or spent on
+// newly posted margin; an unrelated reservation is never a fee source.
+func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *models.Order, symbol, quoteAsset string, side models.OrderSide,
+	qty, price fixedpoint.Fixed, leverage int, marginMode string, fee fixedpoint.Fixed) error {
+	accountID := order.AccountID
+	existing := f.position(accountID, symbol)
+	closeQty := fixedpoint.Zero
+	if existing != nil && existing.Side != side {
+		closeQty = fixedpoint.Min(qty, existing.Size)
+	}
+	openQty := qty.Sub(closeQty)
+	margin := risk.MarginRequired(price.Mul(openQty), leverage)
+	if openQty.IsPositive() && !margin.IsPositive() {
+		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures fill is below the minimum margin precision"}
+	}
+
+	if order.FuturesHold != nil {
+		if err := tx.applyFuturesHold(order, quoteAsset, qty, margin, fee); err != nil {
+			return err
 		}
-		// SettleFee (not the plain Settle used for margin below) so
-		// Dex-Backend can route this fee's revenue to accountID's
-		// referral/affiliate beneficiary plus the platform treasury,
-		// instead of a bare debit with nowhere for the money to land.
-		// category distinguishes a liquidation penalty from an ordinary
-		// futures maker/taker fee for the admin fee-revenue breakdown.
+	} else if margin.IsPositive() {
+		// Compatibility for old, already-resting orders written before
+		// the order-specific hold was introduced. New orders always
+		// carry their own hold, and reduce-only orders never post margin.
+		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
+			return err
+		}
+		if tx.isJournaled() {
+			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: string(models.Futures), Asset: quoteAsset, Op: "settle_locked", Amount: backendclient.ToRawUnits(margin)})
+		}
+	}
+
+	if closeQty.IsPositive() {
+		if err := f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, order.InternalLiquidation); err != nil {
+			if errors.Is(err, risk.ErrUnreservedBalance) {
+				return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the realized futures loss"}
+			}
+			return err
+		}
+	}
+	if fee.IsPositive() {
+		if err := tx.txn.DebitAvailable(accountID, models.Futures, quoteAsset, fee); err != nil {
+			return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the futures fee"}
+		}
 		category := "futures"
-		if isLiquidation {
+		if order.InternalLiquidation {
 			category = "liquidation"
 		}
-		// Idempotency key generated once here, outside Async's retry loop —
-		// tradeID+accountID+"fee" is unique per (trade, side), so a retry of
-		// this exact fee settlement dedupes correctly even across restarts.
-		feeKey := tradeID + ":" + accountID + ":fee"
-		feeAmount := backendclient.ToRawUnits(fee)
 		if tx.isJournaled() {
-			tx.fees = append(tx.fees, backendclient.FillFee{PayerUserID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, TradeRef: tradeID})
-		} else {
-			tx.add(func() {
-				backendclient.Async(backendclient.PendingSync{Op: "settleFee", AccountID: accountID, Asset: quoteAsset, Amount: feeAmount, Category: category, IdempotencyKey: feeKey}, func(ctx context.Context) error {
-					return f.backend.SettleFeeIdempotent(ctx, accountID, quoteAsset, feeAmount, category, feeKey)
-				})
-			})
+			tx.fees = append(tx.fees, backendclient.FillFee{PayerUserID: accountID, Asset: quoteAsset,
+				Amount: backendclient.ToRawUnits(fee), Category: category, TradeRef: tradeID, FromAvailable: true})
 		}
 	}
-
-	existing := f.position(accountID, symbol)
-
-	if existing == nil || existing.Side == side {
-		notional := price.Mul(qty)
-		margin := risk.MarginRequired(notional, leverage)
-		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
-			return err
-		}
-		marginKey := tradeID + ":" + accountID + ":open-margin"
-		marginAmount := backendclient.ToRawUnits(margin)
-		if tx.isJournaled() {
-			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: "settle_locked", Amount: marginAmount})
-		} else {
-			tx.add(func() {
-				backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-					return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
-				})
-			})
-		}
-		f.updatePosition(accountID, symbol, side, qty, price, margin, leverage, marginMode)
-		return nil
-	}
-
-	closeQty := fixedpoint.Min(qty, existing.Size)
-	openQty := qty.Sub(closeQty)
-
-	if err := f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, isLiquidation); err != nil {
-		return err
-	}
-
 	if openQty.IsPositive() {
-		notional := price.Mul(openQty)
-		margin := risk.MarginRequired(notional, leverage)
-		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
-			return err
-		}
-		// Distinct key from the open-margin branch above: this is the
-		// "overfill reopens in the new direction" margin debit, a separate
-		// logical event from a same-direction open even when both can occur
-		// for the same tradeID+accountID.
-		marginKey := tradeID + ":" + accountID + ":reopen-margin"
-		marginAmount := backendclient.ToRawUnits(margin)
-		if tx.isJournaled() {
-			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: "settle_locked", Amount: marginAmount})
-		} else {
-			tx.add(func() {
-				backendclient.Async(backendclient.PendingSync{Op: "settle", AccountID: accountID, Market: "FUTURES", Asset: quoteAsset, Amount: marginAmount, IdempotencyKey: marginKey}, func(ctx context.Context) error {
-					return f.backend.SettleMarketIdempotent(ctx, accountID, "FUTURES", quoteAsset, marginAmount, marginKey)
-				})
-			})
-		}
 		f.updatePosition(accountID, symbol, side, openQty, price, margin, leverage, marginMode)
 	}
 	return nil
@@ -627,7 +607,13 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 			return fmt.Errorf("realize pnl credit: %w", err)
 		}
 	} else if settlement.IsNegative() {
-		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, settlement.Neg()); err != nil {
+		var err error
+		if tx != nil && tx.txn != nil {
+			err = tx.txn.DebitAvailable(accountID, models.Futures, quoteAsset, settlement.Neg())
+		} else {
+			err = tx.debit(f.ledger, accountID, models.Futures, quoteAsset, settlement.Neg())
+		}
+		if err != nil {
 			return fmt.Errorf("realize pnl debit: %w", err)
 		}
 	}
@@ -644,7 +630,7 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 		// so the backend leg is a debit of the same magnitude.
 		op, amount := "credit", backendclient.ToRawUnits(settlement)
 		if settlement.IsNegative() {
-			op, amount = "debit", backendclient.ToRawUnits(settlement.Neg())
+			op, amount = "debit_free", backendclient.ToRawUnits(settlement.Neg())
 		}
 		tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: "FUTURES", Asset: quoteAsset, Op: op, Amount: amount})
 		return nil

@@ -269,11 +269,12 @@ type FillLeg struct {
 }
 
 type FillFee struct {
-	PayerUserID string `json:"payerUserId"`
-	Asset       string `json:"asset"`
-	Amount      string `json:"amount"`
-	Category    string `json:"category"`
-	TradeRef    string `json:"tradeRef"`
+	PayerUserID   string `json:"payerUserId"`
+	Asset         string `json:"asset"`
+	Amount        string `json:"amount"`
+	Category      string `json:"category"`
+	TradeRef      string `json:"tradeRef"`
+	FromAvailable bool   `json:"fromAvailable,omitempty"`
 }
 
 type fillSettleReq struct {
