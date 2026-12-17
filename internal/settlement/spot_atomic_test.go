@@ -71,7 +71,10 @@ func TestSpotAtomicWalletAndRecovery(t *testing.T) {
 			trades := []*models.Trade{spotTrade("one", "buyer", "s1", 1), spotTrade("two", "buyer", "s2", 2)}
 			buy := &models.Order{ID: "buy", AccountID: "buyer", Quantity: n(3), Price: n(50000), Symbol: "BTC-USDT", Market: models.Spot, Type: models.FOK, Side: models.Buy,
 				ProtectionPlan: &models.ProtectionPlan{StopLoss: n(45000)}}
+			buy.Price = n(51000)
+			buy.SpotHold = &models.SpotOrderHold{Price: n(51000), FeeRate: fixedpoint.MustFromString("0.001"), Remaining: n(153153)}
 			for _, tr := range trades {
+				tr.SellOrder.SpotHold = &models.SpotOrderHold{Price: tr.Price, Remaining: tr.Quantity}
 				tr.BuyOrder = buy
 				tr.SellOrder.ID = "sell-" + tr.ID
 				tr.SellOrder.Type = models.Limit
@@ -82,7 +85,7 @@ func TestSpotAtomicWalletAndRecovery(t *testing.T) {
 				tr.SellOrder.Symbol = tr.Symbol
 				require.NoError(t, ledger.Reserve(tr.SellOrder.AccountID, models.Spot, "BTC", tr.Quantity))
 			}
-			require.NoError(t, ledger.Reserve("buyer", models.Spot, "USDT", n(150150)))
+			require.NoError(t, ledger.Reserve("buyer", models.Spot, "USDT", n(153153)))
 			_, err := s.SettleBatch(trades)
 			require.Equal(t, atomicSpotPrefix+batchEffectID(trades), j.row.EffectID)
 			require.Len(t, j.work, 2)
@@ -94,7 +97,12 @@ func TestSpotAtomicWalletAndRecovery(t *testing.T) {
 			require.Equal(t, []string{"one", "two"}, intent.TradeIDs)
 			require.Len(t, intent.Post.Orders, 3)
 			require.Equal(t, n(3), intent.Post.Orders[0].Filled)
-			require.Len(t, intent.Legs, 8)
+			require.Len(t, intent.Legs, 10)
+			require.Equal(t, "unlock", intent.Legs[4].Op)
+			require.Equal(t, "1001000000", intent.Legs[4].Amount)
+			require.Equal(t, "2002000000", intent.Legs[9].Amount)
+			require.NotNil(t, intent.Post.Orders[0].SpotHoldRemaining)
+			require.Zero(t, *intent.Post.Orders[0].SpotHoldRemaining)
 			require.Len(t, intent.Fees, 4)
 			require.Equal(t, "50050000000", intent.Legs[0].Amount)
 			require.Equal(t, "49975000000", intent.Legs[3].Amount)
@@ -105,6 +113,7 @@ func TestSpotAtomicWalletAndRecovery(t *testing.T) {
 				require.Equal(t, n(3), ledger.Balance("buyer", models.Spot, "BTC"))
 				require.Equal(t, n(849850), ledger.Balance("buyer", models.Spot, "USDT"))
 				require.Equal(t, n(0), ledger.Reserved("buyer", models.Spot, "USDT"))
+				require.Zero(t, buy.SpotHold.Remaining)
 				require.Equal(t, n(50), trades[0].TakerFeePaid)
 				require.Len(t, records, 1)
 				return
@@ -112,9 +121,10 @@ func TestSpotAtomicWalletAndRecovery(t *testing.T) {
 			require.ErrorIs(t, err, ErrSpotUnproven)
 			require.Equal(t, n(0), ledger.Balance("buyer", models.Spot, "BTC"))
 			require.Equal(t, n(1000000), ledger.Balance("buyer", models.Spot, "USDT"))
-			require.Equal(t, n(150150), ledger.Reserved("buyer", models.Spot, "USDT"))
+			require.Equal(t, n(153153), ledger.Reserved("buyer", models.Spot, "USDT"))
 			require.Equal(t, n(10), ledger.Balance("s1", models.Spot, "BTC"))
 			require.Equal(t, n(1), ledger.Reserved("s1", models.Spot, "BTC"))
+			require.Equal(t, n(153153), buy.SpotHold.Remaining)
 			require.Zero(t, trades[0].TakerFeePaid)
 			require.True(t, s.SpotAccountHeld("s1"))
 			require.True(t, s.SpotAccountHeld("buyer"))
@@ -155,4 +165,40 @@ func TestSpotQuoteConservedAtWalletPrecision(t *testing.T) {
 	tr.Quantity = fixedpoint.MustFromString("0.00000001")
 	_, err = s.prepareLegs(tr)
 	require.Error(t, err)
+}
+
+// The second seller's hold is short but another order in its wallet has
+// sufficient funds. Reject the entire FOK without consuming either hold.
+func TestSpotFOKShortFinalOrderRollsBackPriorLegs(t *testing.T) {
+	ledger, s := spotFixture(t, []string{"buyer"}, []string{"s1", "s2"})
+	n := fixedpoint.FromInt64
+	trades := []*models.Trade{spotTrade("a", "buyer", "s1", 1), spotTrade("b", "buyer", "s2", 2)}
+	buy := &models.Order{ID: "buy", AccountID: "buyer", Market: models.Spot, Side: models.Buy, Type: models.FOK, Quantity: n(3), Price: n(50000),
+		SpotHold: &models.SpotOrderHold{Price: n(50000), FeeRate: fixedpoint.MustFromString("0.001"), Remaining: n(150150)}}
+	require.NoError(t, ledger.Reserve("buyer", models.Spot, "USDT", n(150150)))
+	for _, trade := range trades {
+		trade.BuyOrder = buy
+		sell := trade.SellOrder
+		sell.ID = sell.AccountID
+		sell.Side = models.Sell
+		sell.Type = models.Limit
+		sell.Quantity = trade.Quantity
+		sell.SpotHold = &models.SpotOrderHold{Remaining: n(1)}
+		require.NoError(t, ledger.Reserve(sell.AccountID, models.Spot, "BTC", n(4)))
+	}
+	idx, err := s.SettleBatch(trades)
+	var refused *models.SpotCapacityUnavailable
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, "s2", refused.OrderID)
+	require.Equal(t, 1, idx)
+	require.Equal(t, n(150150), buy.SpotHold.Remaining)
+	require.Equal(t, n(150150), ledger.Reserved("buyer", models.Spot, "USDT"))
+	require.Equal(t, n(1000000), ledger.Balance("buyer", models.Spot, "USDT"))
+	require.Zero(t, ledger.Balance("buyer", models.Spot, "BTC"))
+	for _, tr := range trades {
+		require.Equal(t, n(4), ledger.Reserved(tr.SellOrder.ID, models.Spot, "BTC"))
+		require.Equal(t, n(1), tr.SellOrder.SpotHold.Remaining)
+		require.Zero(t, tr.MakerFeePaid)
+		require.Zero(t, tr.TakerFeePaid)
+	}
 }

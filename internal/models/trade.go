@@ -52,6 +52,12 @@ type PeerReduction struct {
 	Quantity fixedpoint.Fixed
 }
 
+// SpotCapacityUnavailable identifies an order whose own hold no longer
+// covers the execution. No fill or wallet effect has been applied.
+type SpotCapacityUnavailable struct{ OrderID, Reason string }
+
+func (e *SpotCapacityUnavailable) Error() string { return e.Reason }
+
 // FuturesCapacityUnavailable is a definite refusal (no fill was applied),
 // unlike an unproven settlement. Matching cancels only the offending order.
 type FuturesCapacityUnavailable struct {

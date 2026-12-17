@@ -515,7 +515,7 @@ func (c *Checker) ReserveMarket(order *models.Order, estPrice fixedpoint.Fixed) 
 // same account+asset. Using RemainingQty ensures we only release what is
 // still actually held for this order.
 func (c *Checker) Release(order *models.Order) {
-	if order.FuturesHold != nil {
+	if order.FuturesHold != nil || order.SpotHold != nil {
 		asset, amount := ReleaseAmountFor(order)
 		if amount.IsPositive() {
 			c.ledger.Release(order.AccountID, order.Market, asset, amount)
@@ -639,6 +639,9 @@ func SharedProtectionReleaseFor(o *models.Order) (string, fixedpoint.Fixed) {
 // order, for callers outside this package that must mirror the same release
 // externally. Mirrors Release's market-order skip.
 func ReleaseAmountFor(order *models.Order) (asset string, amount fixedpoint.Fixed) {
+	if order.Market == models.Spot && order.SpotHold != nil {
+		return assetFor(order), order.SpotHold.Remaining
+	}
 	if order.Market == models.Futures && order.FuturesHold != nil {
 		return assetFor(order), order.FuturesHold.Remaining
 	}
@@ -750,6 +753,15 @@ func FuturesHoldForRemaining(order *models.Order, qty fixedpoint.Fixed) fixedpoi
 
 func notionalFor(order *models.Order, qty, price fixedpoint.Fixed) fixedpoint.Fixed {
 	switch order.Market {
+	case models.Spot:
+		if !order.IsBuy() {
+			return qty
+		}
+		if h := order.SpotHold; h != nil {
+			principal := SpotWalletAmount(price.Mul(qty))
+			return principal.Add(SpotWalletAmount(principal.Mul(h.FeeRate)))
+		}
+		return price.Mul(qty)
 	case models.Futures:
 		notional := price.Mul(qty)
 		amount := MarginRequired(notional, order.Leverage)

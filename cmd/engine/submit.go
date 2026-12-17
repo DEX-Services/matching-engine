@@ -36,6 +36,7 @@ type submitDeps struct {
 	checker           *risk.Checker
 	symbolRegistry    *config.Registry
 	futuresSettlement *settlement.FuturesSettlement
+	spotFees          settlement.FeeLookup
 	pgPool            *pgxpool.Pool
 	mdSvc             *marketdata.Service
 	// bus publishes an EventOrderRejected for every order that fails before
@@ -149,6 +150,31 @@ func worstCaseFillPrice(eng *matching.Engine, isBuy bool, qty fixedpoint.Fixed) 
 		remaining = remaining.Sub(lvl.TotalQuantity)
 	}
 	return worst
+}
+
+// initSpotHold binds this order to its own lock before risk checks. The
+// effective lookup includes fallback fees when the symbol has no override.
+func (d submitDeps) initSpotHold(o *models.Order) error {
+	if o.Market != models.Spot || (o.ReduceOnly && o.GroupID != "") {
+		return nil
+	}
+	if risk.SpotWalletAmount(o.Quantity) != o.Quantity {
+		return errors.New("Spot quantity must be representable in wallet units")
+	}
+	h := &models.SpotOrderHold{Price: o.Price}
+	if o.IsBuy() {
+		var maker, taker fixedpoint.Fixed
+		if d.spotFees != nil {
+			maker, taker = d.spotFees(o.Symbol, models.Spot, o.AccountID)
+		} else if d.symbolRegistry != nil {
+			if cfg, err := d.symbolRegistry.Get(o.Symbol, models.Spot); err == nil {
+				maker, taker = cfg.MakerFee, cfg.TakerFee
+			}
+		}
+		h.FeeRate = fixedpoint.Max(0, fixedpoint.Max(maker, taker))
+	}
+	o.SpotHold = h
+	return nil
 }
 
 // rejectPipeline marks o rejected with reason, publishes an
@@ -632,6 +658,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
 	}
+	if err := d.initSpotHold(o); err != nil {
+		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
+	}
 	if err := d.checker.Check(o); err != nil {
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))
 	}
@@ -683,6 +712,11 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		// without the risk of restructuring reservation to be atomic with
 		// matching, which touches every order type and is out of scope here.
 		reservePrice = worstCaseFillPrice(eng, o.IsBuy(), o.Quantity)
+		if o.SpotHold != nil && o.IsBuy() && o.Type == models.Stop {
+			// The trigger is a conservative cap if the book is empty. A gap
+			// beyond this order's own lock must not consume another order.
+			reservePrice = fixedpoint.Max(reservePrice, o.StopPrice)
+		}
 		resAsset, resAmount = risk.EstimatedRequired(o, reservePrice)
 	} else if o.Market == models.Futures && o.Side == models.Sell {
 		resAsset, resAmount = risk.RequiredFor(o)
@@ -695,21 +729,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	} else {
 		resAsset, resAmount = risk.RequiredFor(o)
 	}
-	// A spot buy pays its execution fee in the quote asset. Reserve the
-	// highest possible fee (the order can enter as either maker or taker), not
-	// just price × quantity. Without this, the durable settlement transaction
-	// correctly refuses to consume more quote than was locked whenever a fee is
-	// configured, leaving a matched order unable to settle.
-	if o.Market == models.Spot && o.Side == models.Buy && resAmount.IsPositive() {
-		if cfg, cerr := d.symbolRegistry.Get(o.Symbol, o.Market); cerr == nil {
-			feeRate := cfg.MakerFee
-			if cfg.TakerFee.GreaterThan(feeRate) {
-				feeRate = cfg.TakerFee
-			}
-			resAmount = resAmount.Add(resAmount.Mul(feeRate))
-		}
+	if o.SpotHold != nil && !resAmount.IsPositive() && o.Type != models.Market {
+		return rejectPipeline(d, o, "invalid Spot reservation", http.StatusBadRequest, errors.New("invalid Spot reservation"))
 	}
-
 	if resAmount.IsPositive() {
 		if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, resAmount); err != nil {
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))
@@ -726,6 +748,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 	}
 
+	if o.SpotHold != nil {
+		o.SpotHold.Price, o.SpotHold.Remaining = reservePrice, resAmount
+	}
 	if o.FuturesHold != nil {
 		o.FuturesHold.Price, o.FuturesHold.Remaining = reservePrice, resAmount
 	} else if o.Market == models.Futures && o.Type == models.FOK {
@@ -744,7 +769,11 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 		resting := snap.Status == models.StatusOpen || snap.Status == models.StatusPartiallyFilled
 		var amount fixedpoint.Fixed
-		if snap.FuturesHold != nil {
+		if snap.SpotHold != nil {
+			if !resting {
+				amount = snap.SpotHold.Remaining
+			}
+		} else if snap.FuturesHold != nil {
 			// Each accepted fill already consumed/released its own
 			// allocation. Only the recorded unspent hold can be released.
 			if !resting {
@@ -794,15 +823,6 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		if eng, gerr := d.reg.Get(o.Symbol, o.Market); gerr == nil {
 			recheckPrice := worstCaseFillPrice(eng, o.IsBuy(), o.RemainingQty())
 			_, recheckAmount := risk.EstimatedRequired(o, recheckPrice)
-			if o.Market == models.Spot && o.Side == models.Buy && recheckAmount.IsPositive() {
-				if cfg, cerr := d.symbolRegistry.Get(o.Symbol, o.Market); cerr == nil {
-					feeRate := cfg.MakerFee
-					if cfg.TakerFee.GreaterThan(feeRate) {
-						feeRate = cfg.TakerFee
-					}
-					recheckAmount = recheckAmount.Add(recheckAmount.Mul(feeRate))
-				}
-			}
 			if shortfall := recheckAmount.Sub(resAmount); shortfall.IsPositive() {
 				if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, shortfall); err == nil {
 					topUpOK := true
@@ -814,6 +834,9 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 					}
 					if topUpOK {
 						resAmount = resAmount.Add(shortfall)
+						if o.SpotHold != nil {
+							o.SpotHold.Price, o.SpotHold.Remaining = recheckPrice, resAmount
+						}
 						if o.FuturesHold != nil {
 							o.FuturesHold.Price = recheckPrice
 							o.FuturesHold.Remaining = resAmount

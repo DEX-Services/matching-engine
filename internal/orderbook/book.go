@@ -275,7 +275,7 @@ func (b *Book) Cancel(orderID string) (*models.Order, error) {
 
 // Modify performs a cancel-and-replace, resetting time priority.
 func (b *Book) Modify(orderID string, newPrice, newQty fixedpoint.Fixed) (order *models.Order, trades []*models.Trade, cancelled []*models.Order, err error) {
-	if resting, found := b.OrderByID(orderID); found && (resting.AttachedParentID != "" || resting.FuturesHold != nil) {
+	if resting, found := b.OrderByID(orderID); found && (resting.AttachedParentID != "" || resting.FuturesHold != nil || resting.SpotHold != nil) {
 		return nil, nil, nil, fmt.Errorf("%w: cancel and replace required to change reserved terms", ErrInvalidOrder)
 	}
 	order, err = b.Cancel(orderID)

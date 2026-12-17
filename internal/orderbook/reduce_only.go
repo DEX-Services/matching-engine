@@ -62,6 +62,10 @@ func recoverableOrderRefusal(err error) (id string, reason string, ok bool) {
 	if errors.As(err, &stale) {
 		return stale.OrderID, ReduceOnlyCancellationReason, true
 	}
+	var spot *models.SpotCapacityUnavailable
+	if errors.As(err, &spot) {
+		return spot.OrderID, spot.Reason, true
+	}
 	var capacity *models.FuturesCapacityUnavailable
 	if errors.As(err, &capacity) {
 		return capacity.OrderID, capacity.Reason, true

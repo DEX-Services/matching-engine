@@ -54,7 +54,7 @@ func cancelHandler(deps submitDeps) http.HandlerFunc {
 		// with removing the order. This handler must not release it again:
 		// Ledger.Release floors at zero, so a second release could zero another
 		// open order's reservation for the same account and asset.
-		if _, shared := risk.SharedProtectionReleaseFor(order); shared.IsPositive() || order.FuturesHold != nil {
+		if _, shared := risk.SharedProtectionReleaseFor(order); shared.IsPositive() || order.FuturesHold != nil || order.SpotHold != nil {
 			// The engine owns these exact releases, including the backend
 			// mirror. Releasing again could free another order's funds.
 		} else if order.Type == models.Stop && !order.Price.IsPositive() {

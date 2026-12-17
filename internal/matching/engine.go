@@ -671,7 +671,7 @@ func (e *Engine) publishActivated(trades []*models.Trade, submittedID string) {
 		if activated.SharedProtectionRelease.IsPositive() && activated.GroupID != e.placingProtectionGroup {
 			e.release(activated)
 		}
-		if activated.ID != submittedID && activated.FuturesHold != nil && activated.IsTerminal() && !e.halted.Load() {
+		if activated.ID != submittedID && (activated.FuturesHold != nil || activated.SpotHold != nil) && activated.IsTerminal() && !e.halted.Load() {
 			e.release(activated)
 		}
 	}

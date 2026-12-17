@@ -104,6 +104,14 @@ type FuturesOrderHold struct {
 	Remaining fixedpoint.Fixed `json:"remaining"`
 }
 
+// SpotOrderHold is an owned base (sell) or quote including fees (buy)
+// reservation. A native OCO exit instead uses its group's shared lock.
+type SpotOrderHold struct {
+	Price     fixedpoint.Fixed `json:"price"`
+	FeeRate   fixedpoint.Fixed `json:"feeRate"`
+	Remaining fixedpoint.Fixed `json:"remaining"`
+}
+
 // Order is the core struct shared by all asset classes.
 // Futures/Options-specific fields live in their settlement handlers, not here.
 type Order struct {
@@ -164,6 +172,7 @@ type Order struct {
 	Leverage   int    `json:"leverage,omitempty"`
 	MarginMode string `json:"marginMode,omitempty"` // "ISOLATED" | "CROSS"
 
+	SpotHold    *SpotOrderHold    `json:"spotHold,omitempty"`
 	FuturesHold *FuturesOrderHold `json:"futuresHold,omitempty"`
 
 	// QuoteCurrency is the settlement currency for the order (e.g. "BI2XUSD").
@@ -254,13 +263,16 @@ func IsMarketMakerAccount(accountID string) bool {
 	return strings.HasPrefix(accountID, "mm:")
 }
 
-// Copy returns a shallow copy safe for handing to callers outside the
-// engine goroutine (all fields are value types, so shallow == deep here).
+// Copy isolates mutable hold and protection snapshots from the live book.
 func (o *Order) Copy() *Order {
 	if o == nil {
 		return nil
 	}
 	c := *o
+	if o.SpotHold != nil {
+		hold := *o.SpotHold
+		c.SpotHold = &hold
+	}
 	if o.FuturesHold != nil {
 		hold := *o.FuturesHold
 		c.FuturesHold = &hold

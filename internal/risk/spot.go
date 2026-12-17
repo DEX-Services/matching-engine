@@ -1,6 +1,14 @@
 package risk
 
-import "github.com/dex/matching-engine/internal/fixedpoint"
+import (
+	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/models"
+)
+
+// SpotHoldForRemaining uses admission terms, never the current quote.
+func SpotHoldForRemaining(o *models.Order, qty fixedpoint.Fixed) fixedpoint.Fixed {
+	return notionalFor(o, qty, o.SpotHold.Price)
+}
 
 // SpotWalletAmount truncates to the six decimals stored in user_balances.
 // Quantize each component before combining it: independently rounding the

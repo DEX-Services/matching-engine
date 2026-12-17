@@ -141,6 +141,7 @@ type PostOrder struct {
 	Status               models.OrderStatus `json:"status"`
 	Quantity             *fixedpoint.Fixed  `json:"quantity,omitempty"`
 	Type                 models.OrderType   `json:"type,omitempty"`
+	SpotHoldRemaining    *fixedpoint.Fixed  `json:"spotHoldRemaining,omitempty"`
 	FuturesHoldRemaining *fixedpoint.Fixed  `json:"futuresHoldRemaining,omitempty"`
 }
 

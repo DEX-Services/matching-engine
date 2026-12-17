@@ -131,7 +131,18 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			if err := d.initSpotHold(o); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			asset, amount := risk.RequiredFor(o)
+			if o.SpotHold != nil {
+				if !amount.IsPositive() {
+					http.Error(w, "invalid Spot reservation", http.StatusBadRequest)
+					return
+				}
+				o.SpotHold.Remaining = amount
+			}
 			if o.FuturesHold != nil {
 				o.FuturesHold.Remaining = amount
 			}

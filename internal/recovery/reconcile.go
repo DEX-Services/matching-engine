@@ -116,6 +116,7 @@ func Reconcile(in Input) Report {
 	ordersByAccount := map[string][]*models.Order{}
 	unprovable := map[string][]string{}
 	nativeAttached := map[string][]*models.Order{}
+	exactSpot := map[risk.ReservedKey]bool{}
 	addExpected := func(account string, k risk.ReservedKey, amount fixedpoint.Fixed) {
 		if expected[account] == nil {
 			expected[account] = map[risk.ReservedKey]*pool{}
@@ -146,6 +147,16 @@ func Reconcile(in Input) Report {
 			continue
 		}
 		k := risk.ReservedKey{Account: o.AccountID, Market: o.Market, Asset: asset}
+		if h := o.SpotHold; h != nil {
+			// Unlike legacy estimates, these holds are already quantized in
+			// wallet units. Neither a stale saved amount nor even one missing
+			// raw unit may be borrowed from a different order on restart.
+			exactSpot[k] = true
+			if o.Market != models.Spot || h.FeeRate.IsNegative() || (o.IsBuy() && (!h.Price.IsPositive() || (o.Price.IsPositive() && o.Price != h.Price))) || h.Remaining != risk.SpotHoldForRemaining(o, o.RemainingQty()) || h.Remaining != risk.SpotWalletAmount(h.Remaining) {
+				unprovable[o.AccountID] = append(unprovable[o.AccountID], fmt.Sprintf("order %s has inconsistent Spot lock terms", o.ID))
+				continue
+			}
+		}
 		addExpected(o.AccountID, k, amount)
 	}
 	sharedSpot := map[risk.ReservedKey]bool{}
@@ -207,6 +218,9 @@ func Reconcile(in Input) Report {
 			}
 			got := backendByAccount[a][k]
 			allowance := in.Tolerance.Add(rawUnit.Mul(fixedpoint.FromInt64(int64(n + 1))))
+			if exactSpot[k] {
+				allowance = 0
+			}
 			if sharedSpot[k] {
 				// A native Spot pair represents one exact shared hold.
 				// Require agreement with both persisted and backend balances

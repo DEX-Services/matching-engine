@@ -91,6 +91,13 @@ func RepairFromJournal(snap statestore.Snapshot, missing []string, effects []Eff
 			if po.Quantity != nil {
 				o.Quantity = *po.Quantity
 			}
+			if po.SpotHoldRemaining != nil {
+				if o.SpotHold == nil {
+					out.Issues = append(out.Issues, fmt.Sprintf("effect %s: order %s has no saved Spot hold", e.ID, o.ID))
+					continue
+				}
+				o.SpotHold.Remaining = *po.SpotHoldRemaining
+			}
 			if po.FuturesHoldRemaining != nil {
 				if o.FuturesHold == nil {
 					out.Issues = append(out.Issues, fmt.Sprintf("effect %s: order %s has no saved Futures hold", e.ID, o.ID))

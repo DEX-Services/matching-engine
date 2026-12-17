@@ -247,6 +247,10 @@ func main() {
 		}
 		asset, amount := risk.SharedProtectionReleaseFor(o)
 		key := o.GroupID + ":final-release"
+		if o.SpotHold != nil {
+			asset, amount = risk.ReleaseAmountFor(o)
+			key = o.ID + ":spot-cancel-unlock"
+		}
 		if o.FuturesHold != nil {
 			asset, amount = risk.ReleaseAmountFor(o)
 			key = o.ID + ":futures-cancel-unlock"
@@ -505,7 +509,7 @@ func main() {
 	attachedReg := attached.NewRegistry()
 	attachedDeps := submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations, attachmentOutbox: fillJournal != nil,
 	}
 	attachedCh := bus.Subscribe(10_000)
@@ -720,7 +724,7 @@ func main() {
 	}))
 	mux.HandleFunc("/order", requireEngineServiceAuth(withPersist(orderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 	}))))
 
@@ -748,7 +752,7 @@ func main() {
 	// route installs a full passive ladder in one engine command.
 	mux.HandleFunc("/market-maker/replace", requireEngineServiceAuth(withPersist(marketMakerReplaceHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, mmAcctLocks: newMMAccountLocks(),
 	}))))
 

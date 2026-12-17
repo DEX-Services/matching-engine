@@ -84,6 +84,7 @@ type spotLegs struct {
 	buyerID, sellerID   string
 	notional            fixedpoint.Fixed
 	buyerFee, sellerFee fixedpoint.Fixed
+	buyerUnlock         fixedpoint.Fixed
 }
 
 func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
@@ -96,7 +97,7 @@ func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
 	}
 	notional := risk.SpotWalletAmount(trade.Price.Mul(trade.Quantity))
 	if !notional.IsPositive() || !trade.Quantity.IsPositive() || risk.SpotWalletAmount(trade.Quantity) != trade.Quantity {
-		return spotLegs{}, errors.New("spot settlement: quantity or notional not representable in wallet units")
+		return spotLegs{}, &models.SpotCapacityUnavailable{OrderID: trade.TakerOrderID, Reason: "spot settlement: quantity or notional not representable in wallet units"}
 	}
 	buyerID := trade.BuyOrder.AccountID
 	sellerID := trade.SellOrder.AccountID
@@ -129,17 +130,19 @@ func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
 
 // applyLegs moves both sides of one trade inside txn. The caller must roll
 // the transaction back on error; no partial state survives that.
-func applyLegs(txn *risk.Txn, l spotLegs) error {
+func applyLegs(txn *risk.Txn, l *spotLegs, holds spotHoldProgress) error {
 	qty := l.trade.Quantity
 	// Buyer: pays quote (notional + fee), receives base.
-	if err := txn.Debit(l.buyerID, models.Spot, l.quote, l.notional.Add(l.buyerFee)); err != nil {
+	unused, err := holds.consume(txn, l.trade.BuyOrder, l.quote, qty, l.notional.Add(l.buyerFee))
+	l.buyerUnlock = unused
+	if err != nil {
 		return fmt.Errorf("debit buyer quote: %w", err)
 	}
 	if err := txn.Credit(l.buyerID, models.Spot, l.base, qty); err != nil {
 		return fmt.Errorf("credit buyer base: %w", err)
 	}
 	// Seller: pays base, receives quote net of fee.
-	if err := txn.Debit(l.sellerID, models.Spot, l.base, qty); err != nil {
+	if _, err := holds.consume(txn, l.trade.SellOrder, l.base, qty, qty); err != nil {
 		return fmt.Errorf("debit seller base: %w", err)
 	}
 	if err := txn.Credit(l.sellerID, models.Spot, l.quote, l.notional.Sub(l.sellerFee)); err != nil {
@@ -196,15 +199,16 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return 0, err
 		}
 	}
-	for i, l := range legs {
-		if err := applyLegs(txn, l); err != nil {
+	holds := make(spotHoldProgress)
+	for i := range legs {
+		if err := applyLegs(txn, &legs[i], holds); err != nil {
 			return i, fmt.Errorf("spot settle batch: %w", err)
 		}
 	}
 	// As with forced closes, keep unconfirmed balances hidden until the
 	// wallet acknowledges one atomic transaction and the journal records it.
 	if s.journal != nil {
-		if err := s.confirmBatch(trades, legs, accounts); err != nil {
+		if err := s.confirmBatch(trades, legs, accounts, holds); err != nil {
 			if errors.Is(err, ErrSpotUnproven) && s.guard != nil {
 				s.guard.holdUntilRestart(accounts)
 			}
@@ -217,15 +221,27 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		}
 		return 0, fmt.Errorf("%w: local commit: %v", ErrSpotUnproven, err)
 	}
+	for o, state := range holds {
+		o.SpotHold.Remaining = state.hold
+	}
 	for _, l := range legs {
 		setFees(l)
 	}
 	return 0, nil
 }
 
-func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs, accounts []string) error {
+func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs, accounts []string, holds spotHoldProgress) error {
 	var p intentPayload
 	p.Post = &PostState{Orders: capturePostOrders(trades, nil)}
+	byID := make(map[string]fixedpoint.Fixed, len(holds))
+	for o, state := range holds {
+		byID[o.ID] = state.hold
+	}
+	for i, post := range p.Post.Orders {
+		if value, ok := byID[post.ID]; ok {
+			p.Post.Orders[i].SpotHoldRemaining = &value
+		}
+	}
 	for _, l := range amounts {
 		t := l.trade
 		if t.BuyOrder.ID == "" || t.SellOrder.ID == "" {
@@ -242,6 +258,9 @@ func (s *SpotSettlement) confirmBatch(trades []*models.Trade, amounts []spotLegs
 		add(l.sellerID, l.base, "settle_locked", t.Quantity)
 		add(l.buyerID, l.base, "credit", t.Quantity)
 		add(l.sellerID, l.quote, "credit", l.notional.Sub(l.sellerFee))
+		if l.buyerUnlock.IsPositive() {
+			add(l.buyerID, l.quote, "unlock", l.buyerUnlock)
+		}
 		// Spot fees were already deducted from the quote flows above. Route
 		// them (without another debit) in the same transaction as the fills.
 		fee := func(account string, value fixedpoint.Fixed) {
