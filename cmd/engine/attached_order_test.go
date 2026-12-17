@@ -141,3 +141,35 @@ func TestAttachedSpotPartialTakeProfitKeepsStopForRemainder(t *testing.T) {
 	require.True(t, d.ledger.Reserved(taker, models.Spot, "BI2X").IsZero())
 	require.False(t, eng.IsHalted())
 }
+
+func TestNativeSpotProtectionFinalCancelReleasesSharedLockOnce(t *testing.T) {
+	d, token := fundedSpotBook(t, clientorder.NewMemoryStore(), 2, 100, 1000)
+	defer d.reg.StopAll()
+	taker := "taker-" + token
+	t.Setenv("DEX_BACKEND_ENGINE_SECRET", "fixture")
+	q := takerQuery(taker, "cancel-protection", "2", "MARKET")
+	q.Set("tpPrice", "110")
+	q.Set("slStopPrice", "90")
+	req := httptest.NewRequest(http.MethodPost, "/attached-order?"+q.Encode(), nil)
+	req.Header.Set("X-Engine-Secret", "fixture")
+	rec := httptest.NewRecorder()
+	attachedOrderHandler(d, attached.NewRegistry()).ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var res AttachedOrderResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+	n := fixedpoint.FromInt64
+	// Retain another independent reservation to detect over-release.
+	require.NoError(t, d.ledger.Deposit(taker, models.Spot, "BI2X", n(3)))
+	require.NoError(t, d.ledger.Reserve(taker, models.Spot, "BI2X", n(3)))
+	tp, err := d.reg.Cancel(realFillSymbol, models.Spot, res.TakeProfitID)
+	require.NoError(t, err)
+	require.True(t, tp.SharedProtectionRelease.IsZero())
+	require.Equal(t, n(5), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+	sl, err := d.reg.Cancel(realFillSymbol, models.Spot, res.StopLossID)
+	require.NoError(t, err)
+	require.Equal(t, n(2), sl.SharedProtectionRelease)
+	require.Equal(t, n(3), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+	_, err = d.reg.Cancel(realFillSymbol, models.Spot, res.StopLossID)
+	require.Error(t, err)
+	require.Equal(t, n(3), d.ledger.Reserved(taker, models.Spot, "BI2X"))
+}

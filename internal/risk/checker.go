@@ -515,6 +515,10 @@ func (c *Checker) ReserveMarket(order *models.Order, estPrice fixedpoint.Fixed) 
 // same account+asset. Using RemainingQty ensures we only release what is
 // still actually held for this order.
 func (c *Checker) Release(order *models.Order) {
+	if asset, amount := SharedProtectionReleaseFor(order); amount.IsPositive() {
+		c.ledger.Release(order.AccountID, order.Market, asset, amount)
+		return
+	}
 	if order.Type == models.Market {
 		return
 	}
@@ -613,6 +617,15 @@ func FilledDebit(order *models.Order, trades []*models.Trade) fixedpoint.Fixed {
 		total = total.Add(debit)
 	}
 	return total
+}
+
+// SharedProtectionReleaseFor is a distinct hold from the per-order
+// reservation. Only the matching book may transfer this remaining hold.
+func SharedProtectionReleaseFor(o *models.Order) (string, fixedpoint.Fixed) {
+	if o.Market == models.Spot && o.Side == models.Sell && o.AttachedParentID != "" && o.SharedProtectionRelease.IsPositive() {
+		return assetFor(o), o.SharedProtectionRelease
+	}
+	return "", fixedpoint.Zero
 }
 
 // ReleaseAmountFor exposes the asset and amount that Release would free for

@@ -195,9 +195,10 @@ type Engine struct {
 	halted    atomic.Bool
 	collector atomic.Pointer[StateCollector]
 
-	pub        EventPublisher
-	settlement SettlementHandler
-	release    ReleaseFunc
+	pub                    EventPublisher
+	settlement             SettlementHandler
+	release                ReleaseFunc
+	placingProtectionGroup string // only accessed by the matching goroutine
 
 	// onAutoHalt, if set, is invoked whenever this engine halts itself (e.g.
 	// on a settlement failure, see the reqSubmit case below) so the admin
@@ -642,6 +643,9 @@ func (e *Engine) postProcessAndCancel(order *models.Order, trades []*models.Trad
 func (e *Engine) publishActivated(trades []*models.Trade) {
 	for _, activated := range e.book.DrainActivated() {
 		e.publishTakerResult(activated, trades)
+		if activated.SharedProtectionRelease.IsPositive() && activated.GroupID != e.placingProtectionGroup {
+			e.release(activated)
+		}
 	}
 }
 

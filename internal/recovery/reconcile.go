@@ -115,9 +115,24 @@ func Reconcile(in Input) Report {
 	expected := map[string]map[risk.ReservedKey]*pool{}
 	ordersByAccount := map[string][]*models.Order{}
 	unprovable := map[string][]string{}
+	nativeAttached := map[string][]*models.Order{}
+	addExpected := func(account string, k risk.ReservedKey, amount fixedpoint.Fixed) {
+		if expected[account] == nil {
+			expected[account] = map[risk.ReservedKey]*pool{}
+		}
+		if expected[account][k] == nil {
+			expected[account][k] = &pool{}
+		}
+		expected[account][k].expected = expected[account][k].expected.Add(amount)
+		expected[account][k].orders++
+	}
 	for _, o := range in.Snapshot.Orders {
 		ordersByAccount[o.AccountID] = append(ordersByAccount[o.AccountID], o)
 		if o.GroupID != "" {
+			if o.AttachedParentID != "" {
+				nativeAttached[o.GroupID] = append(nativeAttached[o.GroupID], o)
+				continue
+			}
 			// The attached TP/SL group (OCO link and trigger state) lives only in
 			// memory, so a restored leg would rest without its sibling link.
 			unprovable[o.AccountID] = append(unprovable[o.AccountID],
@@ -131,15 +146,21 @@ func Reconcile(in Input) Report {
 			continue
 		}
 		k := risk.ReservedKey{Account: o.AccountID, Market: o.Market, Asset: asset}
-		if expected[o.AccountID] == nil {
-			expected[o.AccountID] = map[risk.ReservedKey]*pool{}
+		addExpected(o.AccountID, k, amount)
+	}
+	sharedSpot := map[risk.ReservedKey]bool{}
+	for _, group := range nativeAttached {
+		key, qty, err := verifyNativeProtection(group, in.Snapshot.Positions)
+		if err != nil {
+			for _, o := range group {
+				unprovable[o.AccountID] = append(unprovable[o.AccountID], err.Error())
+			}
+			continue
 		}
-		if expected[o.AccountID][k] == nil {
-			expected[o.AccountID][k] = &pool{}
+		if qty.IsPositive() {
+			addExpected(key.Account, key, qty)
+			sharedSpot[key] = true
 		}
-		p := expected[o.AccountID][k]
-		p.expected = p.expected.Add(amount)
-		p.orders++
 	}
 	backendByAccount := map[string]map[risk.ReservedKey]fixedpoint.Fixed{}
 	for k, v := range in.BackendLocks {
@@ -186,6 +207,17 @@ func Reconcile(in Input) Report {
 			}
 			got := backendByAccount[a][k]
 			allowance := in.Tolerance.Add(rawUnit.Mul(fixedpoint.FromInt64(int64(n + 1))))
+			if sharedSpot[k] {
+				// A native Spot pair represents one exact shared hold.
+				// Require agreement with both persisted and backend balances
+				// rather than guessing ownership of a mismatched pooled lock.
+				allowance = 0
+				if in.Snapshot.Reservations[k] != want {
+					ok = false
+					r.AccountIssues[a] = append(r.AccountIssues[a],
+						fmt.Sprintf("%s/%s: durable reservation does not cover the verified shared protection", k.Market, k.Asset))
+				}
+			}
 			if absDiff(want, got).GreaterThan(allowance) {
 				ok = false
 				r.Mismatches = append(r.Mismatches, Mismatch{Key: k, Expected: want, Backend: got})

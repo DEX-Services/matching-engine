@@ -191,6 +191,9 @@ type Order struct {
 	GroupRole string `json:"groupRole,omitempty"` // "TP" | "SL"
 	// AttachedParentID identifies protection resized by the book itself.
 	AttachedParentID string `json:"attachedParentId,omitempty"`
+	// SharedProtectionRelease is populated only when removing the last
+	// active Spot leg, so its unused shared hold is released once.
+	SharedProtectionRelease fixedpoint.Fixed `json:"-"`
 
 	// RejectReason explains why the order ended in StatusRejected or
 	// StatusCancelled (self-trade prevention, FOK not fillable, post-only

@@ -81,3 +81,10 @@ func (b *Book) applyPeerReductions(reductions []models.PeerReduction) []*models.
 	}
 	return cancelled
 }
+
+func (b *Book) markLastProtectionRelease(o *models.Order) {
+	if b.market == models.Spot && o.AttachedParentID != "" && o.GroupID != "" &&
+		len(b.protectiveLegs[o.GroupID]) == 0 && o.RemainingQty().IsPositive() {
+		o.SharedProtectionRelease = o.RemainingQty()
+	}
+}

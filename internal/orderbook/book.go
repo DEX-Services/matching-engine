@@ -258,6 +258,7 @@ func (b *Book) Cancel(orderID string) (*models.Order, error) {
 		stop.Status = models.StatusCancelled
 		stop.RejectReason = "cancelled by user"
 		stop.UpdatedAt = time.Now()
+		b.markLastProtectionRelease(stop)
 		return stop, nil
 	}
 	order, ok := b.orderIndex[orderID]
@@ -268,11 +269,15 @@ func (b *Book) Cancel(orderID string) (*models.Order, error) {
 	order.Status = models.StatusCancelled
 	order.RejectReason = "cancelled by user"
 	order.UpdatedAt = time.Now()
+	b.markLastProtectionRelease(order)
 	return order, nil
 }
 
 // Modify performs a cancel-and-replace, resetting time priority.
 func (b *Book) Modify(orderID string, newPrice, newQty fixedpoint.Fixed) (order *models.Order, trades []*models.Trade, cancelled []*models.Order, err error) {
+	if resting, found := b.OrderByID(orderID); found && resting.AttachedParentID != "" {
+		return nil, nil, nil, fmt.Errorf("%w: cannot amend a protected leg without its group", ErrInvalidOrder)
+	}
 	order, err = b.Cancel(orderID)
 	if err != nil {
 		return nil, nil, nil, err
@@ -758,6 +763,7 @@ func (b *Book) cancelSelfMaker(maker *models.Order) *models.Order {
 	maker.RejectReason = "cancelled: self-trade prevention"
 	maker.UpdatedAt = time.Now()
 	b.removeFromBook(maker)
+	b.markLastProtectionRelease(maker)
 	return maker
 }
 
@@ -969,6 +975,9 @@ func (b *Book) processStopTriggersAt(refPrice fixedpoint.Fixed) (trades []*model
 			// A refused fill stops all further stop activations. Settled fills
 			// remain committed; the caller reports the failure.
 			return
+		}
+		if fired.IsTerminal() && err == nil {
+			b.markLastProtectionRelease(fired)
 		}
 		if err != nil {
 			fired.Status = models.StatusRejected

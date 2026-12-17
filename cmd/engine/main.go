@@ -235,7 +235,17 @@ func main() {
 			stateMeta = meta
 		}
 	}
-	reg := matching.NewRegistry(bus, settlementFactory, checker.Release, newEngineSeqLookup(ctx, pgPool))
+	release := func(o *models.Order) {
+		checker.Release(o)
+		if asset, amount := risk.SharedProtectionReleaseFor(o); amount.IsPositive() && backend.Enabled() {
+			raw, key := backendclient.ToRawUnits(amount), o.GroupID+":final-release"
+			account, market := o.AccountID, string(o.Market)
+			backendclient.Async(backendclient.PendingSync{Op: "unlock", AccountID: account, Market: market, Asset: asset, Amount: raw, IdempotencyKey: key}, func(ctx context.Context) error {
+				return backend.UnlockMarketIdempotent(ctx, account, market, asset, raw, key)
+			})
+		}
+	}
+	reg := matching.NewRegistry(bus, settlementFactory, release, newEngineSeqLookup(ctx, pgPool))
 	defer reg.StopAll()
 	// Trading stays held until startup reconciliation proves the restored state
 	// (see recoveryGate). Without a durable store there is nothing to prove.

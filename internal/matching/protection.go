@@ -36,6 +36,8 @@ func (e *Engine) placeProtection(orders []*models.Order) ([]ProtectionOutcome, [
 		}
 		return results, nil
 	}
+	e.placingProtectionGroup = orders[0].GroupID
+	defer func() { e.placingProtectionGroup = "" }()
 	remaining := orders[0].Quantity
 	var allTrades []*models.Trade
 	for i, o := range orders {
