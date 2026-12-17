@@ -14,7 +14,11 @@ func TestExecuteActivatesOnlyActualFill(t *testing.T) {
 	g := Group{ID: "g", ParentOrderID: "p", StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(2); return o, nil }
 	var placedLegs []*models.Order
-	submitLeg := func(o *models.Order) error { placedLegs = append(placedLegs, o); return nil }
+	submitLeg := func(o *models.Order) (*models.Order, error) {
+		placedLegs = append(placedLegs, o)
+		o.Status = models.StatusOpen
+		return o, nil
+	}
 	out, got, err := Execute(r, Command{g, e}, submit, submitLeg, nil, nil)
 	if err != nil || out == nil || got == nil || !got.ProtectedQty.Equal(fixedpoint.FromInt64(2)) {
 		t.Fatalf("got %#v, %v", got, err)
@@ -30,7 +34,7 @@ func TestExecuteSkipsLegsOnZeroFill(t *testing.T) {
 	g := Group{ID: "g", ParentOrderID: "p", StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { return o, nil } // stays unfilled
 	legCalled := false
-	submitLeg := func(o *models.Order) error { legCalled = true; return nil }
+	submitLeg := func(o *models.Order) (*models.Order, error) { legCalled = true; return o, nil }
 	out, got, err := Execute(r, Command{g, e}, submit, submitLeg, nil, nil)
 	if err != nil || out == nil || got != nil {
 		t.Fatalf("expected no group activated on zero fill, got %#v, %v", got, err)
@@ -52,7 +56,11 @@ func TestExecute_SpotCallsReserveGroupOnceBeforeLegs(t *testing.T) {
 	g := Group{ID: "g", ParentOrderID: "p", Market: models.Spot, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(5); return o, nil }
 	var placedLegs []*models.Order
-	submitLeg := func(o *models.Order) error { placedLegs = append(placedLegs, o); return nil }
+	submitLeg := func(o *models.Order) (*models.Order, error) {
+		placedLegs = append(placedLegs, o)
+		o.Status = models.StatusOpen
+		return o, nil
+	}
 
 	reserveCalls := 0
 	var reservedAt int // index into placedLegs at the moment reserveGroup was called (must be 0: before any leg)
@@ -97,7 +105,7 @@ func TestExecute_SpotSkipsLegsWhenReserveGroupFails(t *testing.T) {
 	g := Group{ID: "g", ParentOrderID: "p", Market: models.Spot, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(5); return o, nil }
 	legCalled := false
-	submitLeg := func(o *models.Order) error { legCalled = true; return nil }
+	submitLeg := func(o *models.Order) (*models.Order, error) { legCalled = true; return o, nil }
 	reserveGroup := func(rg Group) error { return fmt.Errorf("insufficient balance") }
 
 	_, _, err := Execute(r, Command{g, e}, submit, submitLeg, reserveGroup, nil)
@@ -117,7 +125,7 @@ func TestExecute_FuturesNeverCallsReserveGroup(t *testing.T) {
 	e := &models.Order{ID: "p", AccountID: "a", Symbol: "BI2X-BI2XUSD", Side: models.Buy}
 	g := Group{ID: "g", ParentOrderID: "p", Market: models.Futures, StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(5); return o, nil }
-	submitLeg := func(o *models.Order) error { return nil }
+	submitLeg := func(o *models.Order) (*models.Order, error) { o.Status = models.StatusOpen; return o, nil }
 	reserveCalled := false
 	reserveGroup := func(rg Group) error { reserveCalled = true; return nil }
 
@@ -143,8 +151,8 @@ func TestExecute_SpotReleasesReservationWhenAllLegsFailToPlace(t *testing.T) {
 	e := &models.Order{ID: "p", AccountID: "a", Symbol: "BI2X-BI2XUSD", Side: models.Buy}
 	g := Group{ID: "g", ParentOrderID: "p", Market: models.Spot, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(5); return o, nil }
-	submitLeg := func(o *models.Order) error { return fmt.Errorf("symbol halted") } // BOTH legs fail
-	reserveGroup := func(rg Group) error { return nil }                             // reservation itself succeeds
+	submitLeg := func(o *models.Order) (*models.Order, error) { return nil, fmt.Errorf("symbol halted") } // BOTH legs fail
+	reserveGroup := func(rg Group) error { return nil }                                                   // reservation itself succeeds
 
 	releaseCalls := 0
 	var releasedQty fixedpoint.Fixed
@@ -183,11 +191,12 @@ func TestExecute_SpotDoesNotReleaseWhenAtLeastOneLegPlaced(t *testing.T) {
 	e := &models.Order{ID: "p", AccountID: "a", Symbol: "BI2X-BI2XUSD", Side: models.Buy}
 	g := Group{ID: "g", ParentOrderID: "p", Market: models.Spot, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
 	submit := func(o *models.Order) (*models.Order, error) { o.Filled = fixedpoint.FromInt64(5); return o, nil }
-	submitLeg := func(o *models.Order) error {
+	submitLeg := func(o *models.Order) (*models.Order, error) {
 		if o.GroupRole == "SL" {
-			return fmt.Errorf("symbol halted") // only SL fails; TP succeeds
+			return nil, fmt.Errorf("symbol halted") // only SL fails; TP succeeds
 		}
-		return nil
+		o.Status = models.StatusOpen
+		return o, nil
 	}
 	reserveGroup := func(rg Group) error { return nil }
 	releaseCalled := false
@@ -200,10 +209,65 @@ func TestExecute_SpotDoesNotReleaseWhenAtLeastOneLegPlaced(t *testing.T) {
 	if releaseCalled {
 		t.Fatal("releaseGroup must not be called when at least one leg was placed successfully")
 	}
-	if got == nil {
-		t.Fatal("group should remain active (the surviving TP leg still protects the position)")
+	if got == nil || !got.TakeProfit.Active || got.StopLoss.Active {
+		t.Fatalf("only the confirmed TP should be active: %+v", got)
 	}
 	if _, ok := r.Get("g"); !ok {
 		t.Fatal("group should still be present in the registry after a partial (not total) leg-placement failure")
+	}
+}
+
+func TestExecuteUsesConfirmedLegStatusOnSpotAndFutures(t *testing.T) {
+	for _, market := range []models.MarketType{models.Spot, models.Futures} {
+		t.Run(string(market), func(t *testing.T) {
+			r := NewRegistry()
+			e := &models.Order{ID: "p", AccountID: "a", Symbol: "BTC-USDC", Market: market}
+			g := Group{ID: "g", ParentOrderID: "p", Market: market, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
+			entry := func(o *models.Order) (*models.Order, error) {
+				o.Filled = fixedpoint.FromInt64(2)
+				return o, nil
+			}
+			legs := func(o *models.Order) (*models.Order, error) {
+				o.Status = models.StatusOpen
+				if o.GroupRole == "SL" {
+					o.Status = models.StatusCancelled // terminal, even with no Go error
+				}
+				return o, nil
+			}
+			parent, got, err := Execute(r, Command{g, e}, entry, legs, nil, nil)
+			if err != nil || parent == nil || got == nil || !got.TakeProfit.Active || got.StopLoss.Active {
+				t.Fatalf("want confirmed TP only, got group %+v, error %v", got, err)
+			}
+			_, peer, err := r.Trigger("g", "tp")
+			if err != nil || peer != "" {
+				t.Fatalf("non-resting sibling must not be returned for cancellation: %q, %v", peer, err)
+			}
+		})
+	}
+}
+
+func TestExecuteRefundsOnlyUnfilledSpotProtection(t *testing.T) {
+	r := NewRegistry()
+	e := &models.Order{ID: "p", AccountID: "a", Symbol: "BTC-USDC", Market: models.Spot}
+	g := Group{ID: "g", ParentOrderID: "p", Market: models.Spot, TakeProfit: &Leg{ID: "tp"}, StopLoss: &Leg{ID: "sl"}}
+	entry := func(o *models.Order) (*models.Order, error) {
+		o.Filled = fixedpoint.FromInt64(3)
+		return o, nil
+	}
+	legs := func(o *models.Order) (*models.Order, error) {
+		if o.GroupRole != "TP" {
+			t.Fatal("must not place a full-size sibling after protection already executed")
+		}
+		o.Filled = fixedpoint.FromInt64(1)
+		o.Status = models.StatusCancelled
+		return o, fmt.Errorf("remainder did not settle")
+	}
+	refunded := fixedpoint.Zero
+	_, got, err := Execute(r, Command{g, e}, entry, legs, func(Group) error { return nil }, func(g Group) error {
+		refunded = g.ProtectedQty
+		return nil
+	})
+	if err != nil || got != nil || refunded != fixedpoint.FromInt64(2) {
+		t.Fatalf("want exactly 2 unused units released; got %s, group %+v, error %v", refunded, got, err)
 	}
 }

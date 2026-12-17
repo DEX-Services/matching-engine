@@ -52,7 +52,7 @@ func (r *Registry) Activate(g Group, filled fixedpoint.Fixed) error {
 	g.ProtectedQty = filled
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	copy := g
+	copy := *g.clone()
 	if copy.TakeProfit != nil {
 		copy.TakeProfit.Active = true
 	}
@@ -82,20 +82,19 @@ func (r *Registry) Trigger(id, legID string) (*Group, string, error) {
 	peer := ""
 	if g.TakeProfit != nil && g.TakeProfit.ID == legID {
 		g.TakeProfit.Active = false
-		if g.StopLoss != nil {
+		if g.StopLoss != nil && g.StopLoss.Active {
 			g.StopLoss.Active = false
 			peer = g.StopLoss.ID
 		}
 	}
 	if g.StopLoss != nil && g.StopLoss.ID == legID {
 		g.StopLoss.Active = false
-		if g.TakeProfit != nil {
+		if g.TakeProfit != nil && g.TakeProfit.Active {
 			g.TakeProfit.Active = false
 			peer = g.TakeProfit.ID
 		}
 	}
-	copy := *g
-	return &copy, peer, nil
+	return g.clone(), peer, nil
 }
 
 // Resize caps protection to remaining exposure; zero exposure removes it.
@@ -110,14 +109,12 @@ func (r *Registry) Resize(id string, exposure fixedpoint.Fixed) (*Group, bool) {
 	}
 	if exposure.LessThanOrEqual(fixedpoint.Zero) {
 		delete(r.groups, id)
-		copy := *g
-		return &copy, false
+		return g.clone(), false
 	}
 	if exposure.LessThan(g.ProtectedQty) {
 		g.ProtectedQty = exposure
 	}
-	copy := *g
-	return &copy, true
+	return g.clone(), true
 }
 
 func (r *Registry) Get(id string) (*Group, bool) {
@@ -127,8 +124,7 @@ func (r *Registry) Get(id string) (*Group, bool) {
 	if !ok {
 		return nil, false
 	}
-	copy := *g
-	return &copy, true
+	return g.clone(), true
 }
 
 // GroupsFor returns every active group for an account/symbol, for the
@@ -139,11 +135,37 @@ func (r *Registry) GroupsFor(accountID, symbol string) []*Group {
 	var out []*Group
 	for _, g := range r.groups {
 		if g.AccountID == accountID && g.Symbol == symbol && g.TriggeredLeg == "" {
-			copy := *g
-			out = append(out, &copy)
+			out = append(out, g.clone())
 		}
 	}
 	return out
+}
+
+// DeactivateLeg removes a failed or non-resting leg from the active view
+// without discarding the other leg's successful placement.
+func (r *Registry) DeactivateLeg(groupID, legID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if g := r.groups[groupID]; g != nil {
+		for _, leg := range []*Leg{g.TakeProfit, g.StopLoss} {
+			if leg != nil && leg.ID == legID {
+				leg.Active = false
+			}
+		}
+	}
+}
+
+func (g *Group) clone() *Group {
+	out := *g
+	if g.TakeProfit != nil {
+		leg := *g.TakeProfit
+		out.TakeProfit = &leg
+	}
+	if g.StopLoss != nil {
+		leg := *g.StopLoss
+		out.StopLoss = &leg
+	}
+	return &out
 }
 
 // RelinkLeg updates a group's leg order ID after a resize cancel-and-replace

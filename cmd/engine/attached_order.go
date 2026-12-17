@@ -216,9 +216,20 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			entrySnap = snap
 			return snap, nil
 		}
-		submitLeg := func(o *models.Order) error {
-			_, _, _, err := submitOrderPipeline(r.Context(), d, o, "")
-			return err
+		submitLeg := func(o *models.Order) (*models.Order, error) {
+			snap, fills, _, err := submitOrderPipeline(r.Context(), d, o, "")
+			if snap == nil {
+				// A later settlement failure can still leave earlier fills
+				// committed. Keep them out of the shared lock refund.
+				snap = o.Copy()
+				snap.Filled = 0
+				for _, fill := range fills {
+					if fill.MakerOrderID == o.ID || fill.TakerOrderID == o.ID {
+						snap.Filled = snap.Filled.Add(fill.Quantity)
+					}
+				}
+			}
+			return snap, err
 		}
 		// SPOT only: take the single shared reservation backing both legs —
 		// see attached.ReserveGroup's doc comment for why a spot TP/SL pair
@@ -319,12 +330,14 @@ func attachedRender(entry *models.Order, entrySnap *models.Order, trades []*mode
 	resp.Trades = len(trades)
 	resp.TradeIDs = tradeIDs(trades)
 	if activatedGroup != nil {
-		resp.GroupID = activatedGroup.ID
-		if activatedGroup.TakeProfit != nil {
-			resp.TakeProfitID = activatedGroup.TakeProfit.ID
+		if tp := activatedGroup.TakeProfit; tp != nil && tp.Active {
+			resp.TakeProfitID = tp.ID
 		}
-		if activatedGroup.StopLoss != nil {
-			resp.StopLossID = activatedGroup.StopLoss.ID
+		if sl := activatedGroup.StopLoss; sl != nil && sl.Active {
+			resp.StopLossID = sl.ID
+		}
+		if resp.TakeProfitID != "" || resp.StopLossID != "" {
+			resp.GroupID = activatedGroup.ID
 		}
 	}
 	b, err := json.Marshal(resp)

@@ -18,12 +18,9 @@ type Command struct {
 }
 type Submit func(*models.Order) (*models.Order, error)
 
-// SubmitLeg places a built protective leg order on the book. Errors placing
-// one leg are logged, not fatal to the whole command: the entry already
-// filled and must not be unwound, so a best-effort second leg is better
-// than none (the remaining leg still protects the position; the missing
-// one is visible to the caller via the returned Group's Active flags).
-type SubmitLeg func(*models.Order) error
+// SubmitLeg returns the observed order status and any settled fill, even
+// when the remainder failed. An error never rolls back the parent entry.
+type SubmitLeg func(*models.Order) (*models.Order, error)
 
 // ReserveGroup takes the ONE shared reservation backing a SPOT TP/SL pair,
 // for the group's ProtectedQty of its base asset, before either leg is
@@ -94,54 +91,50 @@ func Execute(reg *Registry, cmd Command, submit Submit, submitLeg SubmitLeg, res
 		}
 	}
 
-	// Place the actual resting orders on the book now that protection is
-	// activated for the filled quantity. Each leg order reuses the ID
-	// already recorded on the Leg so the registry and the live order agree.
-	legsPlaced := 0
-	if group.TakeProfit != nil && group.TakeProfit.Active {
-		leg := BuildLegOrder(*group, group.TakeProfit, "TP", group.ProtectedQty)
-		leg.ID = group.TakeProfit.ID
-		if err := submitLeg(leg); err != nil {
-			slog.Default().Warn("attached: failed to place TP leg", "group", group.ID, "err", err)
+	// Only a confirmed resting leg may be reported as active. A leg can
+	// execute immediately at its limit or as a triggered stop; account for
+	// those settled units before releasing any unneeded SPOT reservation.
+	var consumed fixedpoint.Fixed
+	placed := 0
+	for _, candidate := range []struct {
+		leg  *Leg
+		role string
+	}{{group.TakeProfit, "TP"}, {group.StopLoss, "SL"}} {
+		leg := candidate.leg
+		if leg == nil || !leg.Active {
+			continue
+		}
+		resting := false
+		if !consumed.IsPositive() {
+			order := BuildLegOrder(*group, leg, candidate.role, group.ProtectedQty)
+			order.ID = leg.ID
+			snap, err := submitLeg(order)
+			if snap != nil {
+				consumed = consumed.Add(snap.Filled)
+				resting = err == nil && (snap.Status == models.StatusOpen || snap.Status == models.StatusPartiallyFilled)
+			}
+			if err != nil {
+				slog.Default().Warn("attached: failed to place protective leg", "group", group.ID, "role", candidate.role, "err", err)
+			}
+		}
+		if resting {
+			placed++
 		} else {
-			legsPlaced++
+			reg.DeactivateLeg(group.ID, leg.ID)
 		}
 	}
-	if group.StopLoss != nil && group.StopLoss.Active {
-		leg := BuildLegOrder(*group, group.StopLoss, "SL", group.ProtectedQty)
-		leg.ID = group.StopLoss.ID
-		if err := submitLeg(leg); err != nil {
-			slog.Default().Warn("attached: failed to place SL leg", "group", group.ID, "err", err)
-		} else {
-			legsPlaced++
+	if placed != 0 {
+		active, _ := reg.Get(group.ID)
+		return result, active, nil
+	}
+	reg.Resize(group.ID, fixedpoint.Zero)
+	if group.Market == models.Spot && reserveGroup != nil && releaseGroup != nil {
+		group.ProtectedQty = group.ProtectedQty.Sub(consumed)
+		if group.ProtectedQty.IsPositive() {
+			if err := releaseGroup(*group); err != nil {
+				slog.Default().Error("attached: failed to release unused shared SPOT reservation", "group", group.ID, "account", group.AccountID, "err", err)
+			}
 		}
 	}
-
-	// Fixed 2026-09-16: a live incident showed that if a SPOT group's shared
-	// reservation succeeded but EVERY leg then failed to place (e.g. the
-	// symbol was halted at that exact moment), the reservation stayed
-	// locked forever — no leg ever existed for the user to cancel, and the
-	// registry still held the group as "active" describing legs that were
-	// never actually placed. Funds were not lost, but became unreachable
-	// through any normal user-facing action: nothing to cancel, no visible
-	// order, no automatic recovery. If NO leg made it onto the book at all,
-	// undo both the reservation and the registry entry here so this failure
-	// mode leaves nothing stranded — the caller sees an empty/no-op result
-	// (Active flags all false) exactly as if the legs had never been
-	// requested, and the shared reservation this Execute call took is
-	// released back to the account immediately rather than silently.
-	//
-	// Deliberately scoped to "zero legs placed", not "any leg failed": a
-	// partial placement (one leg up, one down) is the existing, correct
-	// best-effort behavior — the resting leg still protects the position,
-	// and its own eventual cancel/fill will release the shared reservation
-	// normally. Only total failure leaves nothing to ever release it.
-	if legsPlaced == 0 && group.Market == models.Spot && releaseGroup != nil {
-		if err := releaseGroup(*group); err != nil {
-			slog.Default().Error("attached: failed to release shared SPOT reservation after all legs failed to place — funds may be stuck, needs manual investigation", "group", group.ID, "account", group.AccountID, "err", err)
-		}
-		reg.Resize(group.ID, fixedpoint.Zero) // remove the group entirely: no legs exist for it to protect
-		return result, nil, nil
-	}
-	return result, group, nil
+	return result, nil, nil
 }
