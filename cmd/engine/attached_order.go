@@ -194,6 +194,7 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			Leverage: leverage, MarginMode: q.Get("marginMode"), ReduceOnly: reduceOnly,
 			IsMarketMaker: models.IsMarketMakerAccount(q.Get("account")),
 			ClientOrderID: q.Get("clientOrderId"),
+			SpotMaxPrice:  q.Get("spotMaxPrice"), SpotMaxSpend: q.Get("spotMaxSpend"),
 		}
 
 		// SPOT TP/SL added 2026-09-16 (previously FUTURES-only — see git

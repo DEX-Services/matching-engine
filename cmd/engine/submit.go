@@ -205,6 +205,16 @@ func (d submitDeps) initSpotHold(o *models.Order) error {
 	return nil
 }
 
+// definiteRiskRefusal applies only before sending any money-moving or
+// matching operation. An uncertain wallet response or settlement error
+// must never be labeled a proven rejection.
+func definiteRiskRefusal(o *models.Order, err error) error {
+	if o.Market == models.Spot && o.ClientOrderID != "" {
+		return clientOrderError{CodeOrderRejected, err}
+	}
+	return err
+}
+
 // rejectPipeline marks o rejected with reason, publishes an
 // EventOrderRejected (so the persistence writer records it exactly like any
 // other order event), and returns the (nil, nil, status, err) tuple every
@@ -556,6 +566,10 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	if holds.Held(o.AccountID) {
 		return rejectPipeline(d, o, "account held: startup reconciliation could not prove its orders or reservations; an operator must resolve it", http.StatusConflict, errAccountHeld)
 	}
+	guard, guardErr := parseSpotMarketGuard(o, slippageBps)
+	if guardErr != nil {
+		return rejectPipeline(d, o, guardErr.Error(), http.StatusBadRequest, definiteRiskRefusal(o, guardErr))
+	}
 	// Market-order slippage protection: an optional slippageBps value caps
 	// how far a market order may walk the book from the best opposite quote
 	// at submission time. Without this, a market order against a thin book
@@ -585,8 +599,17 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 			tick = cfg.TickSize
 		}
 		limit, err := inwardSlippageLimit(refPrice, bps, tick, o.IsBuy())
+		if err == nil && guard != nil {
+			if guard.price%tick != 0 {
+				err = errors.New("Spot price increment changed. Refresh the quote.")
+			} else if refPrice > guard.price {
+				err = errors.New("The best ask moved above your Spot price limit. Review the new quote.")
+			} else {
+				limit = fixedpoint.Min(limit, guard.price)
+			}
+		}
 		if err != nil {
-			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, definiteRiskRefusal(o, err))
 		}
 		o.Price, o.Type = limit, models.IOC // a bounded market order must not rest
 
@@ -682,8 +705,16 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		}
 		return rejectPipeline(d, o, err.Error(), status, err)
 	}
+	if guard != nil {
+		hold, safe := guardedSpotBuyHold(o)
+		if !safe || hold > guard.spend {
+			err := errors.New("The price or fee now exceeds your maximum Spot spend. Review the new quote.")
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, definiteRiskRefusal(o, err))
+		}
+	}
 	if err := d.checker.Check(o); err != nil {
-		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))
+		rerr := fmt.Errorf("risk: %w", err)
+		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, definiteRiskRefusal(o, rerr))
 	}
 
 	// Reservation. Compute the worst-case margin/notional to reserve so that
@@ -755,7 +786,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 	}
 	if resAmount.IsPositive() {
 		if err := d.ledger.Reserve(o.AccountID, o.Market, resAsset, resAmount); err != nil {
-			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))
+			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, definiteRiskRefusal(o, fmt.Errorf("risk: %w", err)))
 		}
 		// Mirror the reservation into Postgres synchronously: if the real
 		// wallet doesn't have the funds (or Dex-Backend is unreachable), the

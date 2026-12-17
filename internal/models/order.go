@@ -129,6 +129,10 @@ type Order struct {
 
 	// Budget is the maximum margin plus opening fees for a budget market order.
 	// Zero leaves the existing quantity-based matching path unchanged.
+	// The Spot ticket sends both caps when submitting a priced market buy.
+	// These request terms are not durable resting-order state (it is IOC).
+	SpotMaxPrice  string           `json:"-"`
+	SpotMaxSpend  string           `json:"-"`
 	Budget        fixedpoint.Fixed `json:"budget,omitempty"`
 	BudgetFeeRate fixedpoint.Fixed `json:"-"`
 	BudgetLotSize fixedpoint.Fixed `json:"-"`

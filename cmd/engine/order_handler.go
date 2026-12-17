@@ -69,6 +69,7 @@ func orderHandler(deps submitDeps) http.HandlerFunc {
 			OptionType: q.Get("optionType"), StrikePrice: strike, Expiry: expiry,
 			IsMarketMaker: models.IsMarketMakerAccount(q.Get("account")),
 			Budget:        budget,
+			SpotMaxPrice:  q.Get("spotMaxPrice"), SpotMaxSpend: q.Get("spotMaxSpend"),
 		}
 
 		status, body := submitOrderReplayable(r.Context(), deps, o, q.Get("slippageBps"), orderRenderer(o))

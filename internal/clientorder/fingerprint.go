@@ -41,28 +41,30 @@ type legJSON struct {
 }
 
 type canonical struct {
-	V           int       `json:"v"`
-	Symbol      string    `json:"symbol"`
-	Market      string    `json:"market"`
-	Side        string    `json:"side"`
-	Type        string    `json:"type"`
-	TimeInForce string    `json:"timeInForce"`
-	Price       int64     `json:"price"`
-	Quantity    int64     `json:"quantity"`
-	Budget      int64     `json:"budget"`
-	StopPrice   int64     `json:"stopPrice"`
-	ReduceOnly  bool      `json:"reduceOnly"`
-	Leverage    int64     `json:"leverage"`
-	MarginMode  string    `json:"marginMode"`
-	Quote       string    `json:"quoteCurrency"`
-	OptionType  string    `json:"optionType"`
-	Strike      int64     `json:"strikePrice"`
-	ExpiryNano  int64     `json:"expiryUnixNano"`
-	ComboLegs   []legJSON `json:"comboLegs"`
-	Attached    bool      `json:"attached"`
-	Slippage    *int64    `json:"slippage"`
-	TakeProfit  *int64    `json:"takeProfit"`
-	StopLoss    *int64    `json:"stopLoss"`
+	V            int       `json:"v"`
+	Symbol       string    `json:"symbol"`
+	Market       string    `json:"market"`
+	Side         string    `json:"side"`
+	Type         string    `json:"type"`
+	TimeInForce  string    `json:"timeInForce"`
+	Price        int64     `json:"price"`
+	Quantity     int64     `json:"quantity"`
+	Budget       int64     `json:"budget"`
+	StopPrice    int64     `json:"stopPrice"`
+	ReduceOnly   bool      `json:"reduceOnly"`
+	Leverage     int64     `json:"leverage"`
+	MarginMode   string    `json:"marginMode"`
+	Quote        string    `json:"quoteCurrency"`
+	OptionType   string    `json:"optionType"`
+	Strike       int64     `json:"strikePrice"`
+	ExpiryNano   int64     `json:"expiryUnixNano"`
+	ComboLegs    []legJSON `json:"comboLegs"`
+	Attached     bool      `json:"attached"`
+	Slippage     *int64    `json:"slippage"`
+	TakeProfit   *int64    `json:"takeProfit"`
+	StopLoss     *int64    `json:"stopLoss"`
+	SpotMaxPrice *int64    `json:"spotMaxPrice,omitempty"`
+	SpotMaxSpend *int64    `json:"spotMaxSpend,omitempty"`
 }
 
 // Fingerprint returns the canonical fingerprint of a request. It fails only
@@ -89,6 +91,21 @@ func Fingerprint(o *models.Order, ex Extras) (string, error) {
 		ExpiryNano:  expiryNano(o.Expiry),
 		ComboLegs:   make([]legJSON, 0, len(o.ComboLegs)),
 		Attached:    ex.Attached,
+	}
+	for _, guard := range []struct {
+		raw  string
+		dest **int64
+	}{
+		{o.SpotMaxPrice, &c.SpotMaxPrice}, {o.SpotMaxSpend, &c.SpotMaxSpend},
+	} {
+		if guard.raw != "" {
+			v, err := fixedpoint.FromString(guard.raw)
+			if err != nil {
+				return "", fmt.Errorf("invalid Spot order cap: %w", err)
+			}
+			raw := int64(v)
+			*guard.dest = &raw
+		}
 	}
 	for _, l := range o.ComboLegs {
 		c.ComboLegs = append(c.ComboLegs, legJSON{Symbol: l.Symbol, Ratio: l.Ratio})
