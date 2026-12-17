@@ -24,10 +24,11 @@ import (
 
 // Registry is the in-memory per-user discount store.
 type Registry struct {
-	mu   sync.RWMutex
-	byID map[string]fixedpoint.Fixed // userID -> discount fraction (0.15 == 15%)
-	pool *pgxpool.Pool
-	log  *slog.Logger
+	mu       sync.RWMutex
+	byID     map[string]fixedpoint.Fixed // userID -> discount fraction (0.15 == 15%)
+	loadedAt time.Time
+	pool     *pgxpool.Pool
+	log      *slog.Logger
 }
 
 // NewInMemoryRegistry creates an empty Registry with no Postgres backing —
@@ -54,6 +55,21 @@ func (r *Registry) ActiveDiscountFor(userID string) fixedpoint.Fixed {
 	return r.byID[userID]
 }
 
+// SpotSnapshot captures one successful backed snapshot. Reload always
+// replaces the whole map; it never mutates maps previously published.
+func (r *Registry) SpotSnapshot() (func(string) fixedpoint.Fixed, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.pool == nil || r.loadedAt.IsZero() || time.Since(r.loadedAt) > 20*time.Second {
+		return nil, false
+	}
+	byID := r.byID
+	return func(id string) fixedpoint.Fixed { return byID[id] }, true
+}
+
 // StartHotReload begins periodic reloading at the given interval. Call in a
 // goroutine; stops when ctx is cancelled.
 func (r *Registry) StartHotReload(ctx context.Context, interval time.Duration) {
@@ -63,6 +79,9 @@ func (r *Registry) StartHotReload(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ticker.C:
 			if err := r.reload(ctx); err != nil {
+				r.mu.Lock()
+				r.loadedAt = time.Time{}
+				r.mu.Unlock()
 				r.log.Error("discount registry reload failed", "error", err)
 			}
 		case <-ctx.Done():
@@ -109,6 +128,7 @@ func (r *Registry) reload(ctx context.Context) error {
 	r.mu.Lock()
 	changed := !discountsEqual(r.byID, fresh)
 	r.byID = fresh
+	r.loadedAt = time.Now()
 	r.mu.Unlock()
 	// Skip the log line (not the query — StartHotReload's ticker still
 	// fires on schedule, and a real subscription change must still be

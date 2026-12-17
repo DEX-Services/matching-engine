@@ -49,10 +49,11 @@ var defaultRates = map[string]string{
 
 // Registry is the in-memory fee-rate store, hot-reloaded from Postgres.
 type Registry struct {
-	mu    sync.RWMutex
-	rates map[string]fixedpoint.Fixed
-	pool  *pgxpool.Pool
-	log   *slog.Logger
+	mu       sync.RWMutex
+	rates    map[string]fixedpoint.Fixed
+	loadedAt time.Time
+	pool     *pgxpool.Pool
+	log      *slog.Logger
 }
 
 // NewInMemoryRegistry creates a Registry seeded with the launch defaults but
@@ -89,6 +90,22 @@ func (r *Registry) Rate(key string) fixedpoint.Fixed {
 	return r.rates[key]
 }
 
+// SpotRates returns both explicitly configured Admin rates from one fresh
+// snapshot. Zero is valid; missing, stale and unbacked data is not.
+func (r *Registry) SpotRates() (maker, taker fixedpoint.Fixed, ok bool) {
+	if r == nil {
+		return 0, 0, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	maker, haveMaker := r.rates[KeySpotMaker]
+	taker, haveTaker := r.rates[KeySpotTaker]
+	max := fixedpoint.MustFromString("0.05")
+	ok = r.pool != nil && !r.loadedAt.IsZero() && time.Since(r.loadedAt) <= 20*time.Second &&
+		haveMaker && haveTaker && maker >= 0 && taker >= 0 && maker <= max && taker <= max
+	return maker, taker, ok
+}
+
 // All returns a snapshot of every configured rate, keyed by fee_config.key.
 // Used by the admin API to list current values.
 func (r *Registry) All() map[string]fixedpoint.Fixed {
@@ -110,6 +127,9 @@ func (r *Registry) StartHotReload(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ticker.C:
 			if err := r.reload(ctx); err != nil {
+				r.mu.Lock()
+				r.loadedAt = time.Time{}
+				r.mu.Unlock()
 				r.log.Error("fee config reload failed", "error", err)
 			}
 		case <-ctx.Done():
@@ -145,6 +165,7 @@ func (r *Registry) reload(ctx context.Context) error {
 	r.mu.Lock()
 	changed := !ratesEqual(r.rates, fresh)
 	r.rates = fresh
+	r.loadedAt = time.Now()
 	r.mu.Unlock()
 	// Skip the log line (not the query — StartHotReload's ticker still
 	// fires on schedule, and a real edit must still be picked up promptly)

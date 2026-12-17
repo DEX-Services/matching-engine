@@ -36,7 +36,8 @@ type submitDeps struct {
 	checker           *risk.Checker
 	symbolRegistry    *config.Registry
 	futuresSettlement *settlement.FuturesSettlement
-	spotFees          settlement.FeeLookup
+	spotFees          settlement.FeeLookup // fixtures only
+	spotFeeSnapshot   settlement.SpotFeeSnapshot
 	pgPool            *pgxpool.Pool
 	mdSvc             *marketdata.Service
 	// bus publishes an EventOrderRejected for every order that fails before
@@ -175,28 +176,32 @@ func inwardSlippageLimit(ref, bps, tick fixedpoint.Fixed, buy bool) (fixedpoint.
 	return cap, nil
 }
 
-// initSpotHold binds this order to its own lock before risk checks. The
-// effective lookup includes fallback fees when the symbol has no override.
+// initSpotHold binds this order to its own lock before risk checks. Current
+// discounted maker and taker rates must be known even on a sell.
 func (d submitDeps) initSpotHold(o *models.Order) error {
-	if o.Market != models.Spot || (o.ReduceOnly && o.GroupID != "") {
+	if o.Market != models.Spot {
+		return nil
+	}
+	var maker, taker fixedpoint.Fixed
+	if d.spotFeeSnapshot != nil {
+		rates, err := d.spotFeeSnapshot()
+		if err != nil || rates == nil {
+			return settlement.ErrSpotFeesUnavailable
+		}
+		maker, taker = rates(o.AccountID)
+	} else if d.spotFees != nil {
+		maker, taker = d.spotFees(o.Symbol, models.Spot, o.AccountID)
+	}
+	if o.ReduceOnly && o.GroupID != "" {
 		return nil
 	}
 	if risk.SpotWalletAmount(o.Quantity) != o.Quantity {
 		return errors.New("Spot quantity must be representable in wallet units")
 	}
-	h := &models.SpotOrderHold{Price: o.Price}
+	o.SpotHold = &models.SpotOrderHold{Price: o.Price}
 	if o.IsBuy() {
-		var maker, taker fixedpoint.Fixed
-		if d.spotFees != nil {
-			maker, taker = d.spotFees(o.Symbol, models.Spot, o.AccountID)
-		} else if d.symbolRegistry != nil {
-			if cfg, err := d.symbolRegistry.Get(o.Symbol, models.Spot); err == nil {
-				maker, taker = cfg.MakerFee, cfg.TakerFee
-			}
-		}
-		h.FeeRate = fixedpoint.Max(0, fixedpoint.Max(maker, taker))
+		o.SpotHold.FeeRate = fixedpoint.Max(maker, taker)
 	}
-	o.SpotHold = h
 	return nil
 }
 
@@ -671,7 +676,11 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))
 	}
 	if err := d.initSpotHold(o); err != nil {
-		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
+		status := http.StatusBadRequest
+		if errors.Is(err, settlement.ErrSpotFeesUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		return rejectPipeline(d, o, err.Error(), status, err)
 	}
 	if err := d.checker.Check(o); err != nil {
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("risk: %w", err))

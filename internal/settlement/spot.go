@@ -33,12 +33,17 @@ type FeeLookup func(symbol string, market models.MarketType, accountID string) (
 // taker are each debited notional × fee-rate on top of / out of their quote
 // flow, recorded on the trade as MakerFeePaid / TakerFeePaid.
 type SpotSettlement struct {
-	ledger  *risk.Ledger
-	backend *backendclient.Client
-	fees    FeeLookup
-	journal spotJournal
-	guard   *FuturesSettlement
+	ledger      *risk.Ledger
+	backend     *backendclient.Client
+	fees        FeeLookup
+	feeSnapshot SpotFeeSnapshot
+	journal     spotJournal
+	guard       *FuturesSettlement
 }
+
+// SetFeeSnapshot replaces the legacy fixture lookup with the authoritative
+// Spot policy. A failure never becomes an implicit 0% or symbol default.
+func (s *SpotSettlement) SetFeeSnapshot(snapshot SpotFeeSnapshot) { s.feeSnapshot = snapshot }
 
 // SetJournal enables durable proof for every Spot fill and its attached exits.
 func (s *SpotSettlement) SetJournal(j *settlejournal.Store) {
@@ -94,6 +99,10 @@ type spotLegs struct {
 }
 
 func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
+	return s.prepareLegsFor(trade, nil)
+}
+
+func (s *SpotSettlement) prepareLegsFor(trade *models.Trade, snapshot SpotFeeRates) (spotLegs, error) {
 	if trade.BuyOrder == nil || trade.SellOrder == nil {
 		return spotLegs{}, fmt.Errorf("spot settle: missing order references on trade %s", trade.ID)
 	}
@@ -114,12 +123,16 @@ func (s *SpotSettlement) prepareLegs(trade *models.Trade) (spotLegs, error) {
 		makerAccountID, takerAccountID = buyerID, sellerID
 	}
 	var makerFee, takerFee fixedpoint.Fixed
-	if s.fees != nil {
-		makerRate, _ := s.fees(trade.Symbol, trade.Market, makerAccountID)
-		_, takerRate := s.fees(trade.Symbol, trade.Market, takerAccountID)
-		makerFee = risk.SpotWalletAmount(notional.Mul(makerRate))
-		takerFee = risk.SpotWalletAmount(notional.Mul(takerRate))
+	var makerRate, takerRate fixedpoint.Fixed
+	if snapshot != nil {
+		makerRate, _ = snapshot(makerAccountID)
+		_, takerRate = snapshot(takerAccountID)
+	} else if s.fees != nil {
+		makerRate, _ = s.fees(trade.Symbol, trade.Market, makerAccountID)
+		_, takerRate = s.fees(trade.Symbol, trade.Market, takerAccountID)
 	}
+	makerFee = risk.SpotWalletAmount(notional.Mul(makerRate))
+	takerFee = risk.SpotWalletAmount(notional.Mul(takerRate))
 	buyerFee, sellerFee := takerFee, makerFee
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
@@ -180,6 +193,17 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if s.backend.Enabled() != (s.journal != nil) {
 		return 0, errors.New("spot settlement requires both a wallet and a journal, or neither for in-memory matching")
 	}
+	var feeRates SpotFeeRates
+	if s.feeSnapshot != nil {
+		var err error
+		feeRates, err = s.feeSnapshot()
+		if err != nil || feeRates == nil {
+			if trades[0] != nil && trades[0].TakerOrderID != "" {
+				return 0, &models.SpotCapacityUnavailable{OrderID: trades[0].TakerOrderID, Reason: ErrSpotFeesUnavailable.Error()}
+			}
+			return 0, ErrSpotFeesUnavailable
+		}
+	}
 	legs := make([]spotLegs, len(trades))
 	var accounts []string
 	seen := make(map[string]bool, len(trades))
@@ -191,7 +215,7 @@ func (s *SpotSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		if t.Symbol != trades[0].Symbol {
 			return i, fmt.Errorf("spot settle: batch mixes symbols %s and %s", trades[0].Symbol, t.Symbol)
 		}
-		l, err := s.prepareLegs(t)
+		l, err := s.prepareLegsFor(t, feeRates)
 		if err != nil {
 			return i, err
 		}

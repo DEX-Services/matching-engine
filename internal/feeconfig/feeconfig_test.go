@@ -1,7 +1,9 @@
 package feeconfig
 
 import (
+	"github.com/jackc/pgx/v5/pgxpool"
 	"testing"
+	"time"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
 )
@@ -92,5 +94,27 @@ func TestNewInMemoryRegistry_SeedsLaunchDefaults(t *testing.T) {
 	want := fixedpoint.MustFromString(defaultRates[KeySpotMaker])
 	if got := r.Rate(KeySpotMaker); !got.Equal(want) {
 		t.Errorf("Rate(KeySpotMaker) = %s, want %s", got, want)
+	}
+}
+
+func TestSpotRatesRequireFreshAdminPairIncludingExplicitZero(t *testing.T) {
+	r := NewInMemoryRegistry()
+	if _, _, ok := r.SpotRates(); ok {
+		t.Fatal("unbacked launch defaults are not Admin rates")
+	}
+	r.pool = &pgxpool.Pool{} // marker only; no connection or query
+	r.loadedAt = time.Now()
+	r.rates[KeySpotMaker], r.rates[KeySpotTaker] = 0, fixedpoint.MustFromString("0.02")
+	if m, k, ok := r.SpotRates(); !ok || m != 0 || k != fixedpoint.MustFromString("0.02") {
+		t.Fatalf("%v %v %v", m, k, ok)
+	}
+	delete(r.rates, KeySpotMaker)
+	if _, _, ok := r.SpotRates(); ok {
+		t.Fatal("missing rate cannot be treated as zero")
+	}
+	r.rates[KeySpotMaker] = 0
+	r.loadedAt = time.Now().Add(-time.Minute)
+	if _, _, ok := r.SpotRates(); ok {
+		t.Fatal("stale rate cannot authorize new orders")
 	}
 }

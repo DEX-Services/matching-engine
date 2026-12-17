@@ -93,6 +93,9 @@ func main() {
 	var symbolRegistryRef atomic.Pointer[config.Registry]
 	var feeConfigRegistryRef atomic.Pointer[feeconfig.Registry]
 	var discountRegistryRef atomic.Pointer[discounts.Registry]
+	spotFeeSnapshot := func() (settlement.SpotFeeRates, error) {
+		return settlement.ReadSpotFeeSnapshot(feeConfigRegistryRef.Load(), discountRegistryRef.Load())
+	}
 
 	// feeLookup returns maker/taker rates for symbol/market, with accountID's
 	// active fee-tier discount applied. Per-symbol maker_fee/taker_fee in
@@ -154,7 +157,8 @@ func main() {
 			// wiring) but fail closed rather than nil-panic if it somehow does.
 			return matching.NoopSettlement{}
 		default:
-			spot := settlement.NewSpotSettlement(ledger, backend, feeLookup)
+			spot := settlement.NewSpotSettlement(ledger, backend, nil)
+			spot.SetFeeSnapshot(spotFeeSnapshot)
 			spot.SetJournal(fillJournal)
 			spot.SetAccountGuard(futuresSettlement)
 			return spot
@@ -509,7 +513,7 @@ func main() {
 	attachedReg := attached.NewRegistry()
 	attachedDeps := submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations, attachmentOutbox: fillJournal != nil,
 	}
 	attachedCh := bus.Subscribe(10_000)
@@ -577,6 +581,7 @@ func main() {
 	// only the five engines registered above; the frontend may continue to
 	// display other assets until their separate implementation is ready.
 	mux.HandleFunc("/markets", marketsHandler(symbolRegistry))
+	mux.HandleFunc("/spot-fees", requireEngineServiceAuth(spotFeesHandler(spotFeeSnapshot)))
 	mux.HandleFunc("/market-summary", marketSummaryHandler(mdSvc))
 	// /ticker returns real JSON (was plain-text bid/ask/mid/spread with no
 	// mark price, funding, fee, or MMR — insufficient for the trade page's
@@ -724,7 +729,7 @@ func main() {
 	}))
 	mux.HandleFunc("/order", requireEngineServiceAuth(withPersist(orderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
 	}))))
 
@@ -752,7 +757,7 @@ func main() {
 	// route installs a full passive ladder in one engine command.
 	mux.HandleFunc("/market-maker/replace", requireEngineServiceAuth(withPersist(marketMakerReplaceHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFees: feeLookup,
+		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, mmAcctLocks: newMMAccountLocks(),
 	}))))
 
