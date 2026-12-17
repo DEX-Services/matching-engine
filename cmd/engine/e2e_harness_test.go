@@ -119,9 +119,13 @@ func (p *tcpProxy) serve() {
 
 // faultProxy sits between the engine and the backend.
 type faultProxy struct {
-	srv     *httptest.Server
-	backend string
-	client  *http.Client
+	// stopBeforeForward is a test-only interceptor that may stall a request
+	// without letting the authoritative wallet see it. When true it terminates
+	// the request rather than forwarding it after the test releases the stall.
+	stopBeforeForward func(*http.Request) bool
+	srv               *httptest.Server
+	backend           string
+	client            *http.Client
 	// dropAck, when it returns true for a request path, makes the proxy forward
 	// the request, wait for the backend's complete response, and then close the
 	// connection to the caller without writing it.
@@ -134,6 +138,10 @@ type faultProxy struct {
 }
 
 func (f *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
+	if f.stopBeforeForward != nil && f.stopBeforeForward(r) {
+		http.Error(w, "test interrupted request before reaching wallet", http.StatusServiceUnavailable)
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	req, _ := http.NewRequestWithContext(r.Context(), r.Method, f.backend+r.URL.RequestURI(), bytes.NewReader(body))
 	req.Header = r.Header.Clone()

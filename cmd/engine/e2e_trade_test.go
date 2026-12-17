@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,4 +369,77 @@ func TestE2E_TradeLiquidationLostAcknowledgementDoesNotChargeTwice(t *testing.T)
 		t.Fatalf("liquidation replay charged again: before %s/%s; after %s/%s", total, locked, afterTotal, afterLocked)
 	}
 	s.requireConsistent("u-b")
+}
+
+func TestE2E_TradeSpotRejectedFOKCrashBeforeWalletUnlockCommits(t *testing.T) {
+	s := newE2EStack(t)
+	s.startBackend()
+	s.addSpotFixtures()
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("fresh start: %+v", st.Detail)
+	}
+	place := func(acct, side, kind, price, qty, id string) (int, string) {
+		q := tradeFixtureQuery(acct, e2eSpotSymbol, "SPOT", side, kind, price, qty, id)
+		return s.engineDo(http.MethodPost, "/order?"+q.Encode())
+	}
+	code, body := place("u-a", "SELL", "LIMIT", "100", "1", "precommit-maker")
+	mustOK(t, "Spot maker", code, body)
+	code, body = place("u-b", "BUY", "LIMIT", "90", "1", "precommit-unrelated-hold")
+	mustOK(t, "unrelated Spot reserve", code, body)
+	beforeA, beforeB := s.spotRow("u-a"), s.spotRow("u-b")
+	if beforeA[3] == "0" || beforeB[1] == "0" {
+		t.Fatalf("fixture did not establish independent holds: %v %v", beforeA, beforeB)
+	}
+
+	arrived := make(chan struct{})
+	var intercepted atomic.Bool
+	s.fault.stopBeforeForward = func(r *http.Request) bool {
+		if r.URL.Path != "/internal/balance/unlock" ||
+			!strings.HasSuffix(r.Header.Get("Idempotency-Key"), ":reject-unlock") ||
+			!intercepted.CompareAndSwap(false, true) {
+			return false
+		}
+		close(arrived)
+		// The engine dies while this exact request is still waiting before
+		// the wallet. The proxy never sends the stalled request upstream.
+		<-r.Context().Done()
+		return true
+	}
+	requestDone := make(chan struct{})
+	go func() {
+		defer close(requestDone)
+		_, _ = place("u-b", "BUY", "FOK", "100", "2", "precommit-unfillable")
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(20 * time.Second):
+		t.Fatal("unfillable FOK never attempted its wallet unlock")
+	}
+
+	stalled := s.spotRow("u-b")
+	if s.spotFillKeyCount() != 0 || s.spotRejectUnlockCount() != 0 || s.spotRow("u-a") != beforeA ||
+		stalled[0] != beforeB[0] || stalled[1] == beforeB[1] || stalled[2] != beforeB[2] || stalled[3] != beforeB[3] {
+		t.Fatalf("not a genuine pre-commit cleanup crash: before %v, stalled %v, fill and unlock receipts %d/%d",
+			beforeB, stalled, s.spotFillKeyCount(), s.spotRejectUnlockCount())
+	}
+	s.killEngine()
+	<-requestDone
+	if committed := s.spotRejectUnlockCount(); committed != 0 {
+		t.Fatalf("a wallet unlock committed before restart: %d", committed)
+	}
+
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("restart left a proven rejected-order cleanup unrecovered: %+v", st.Detail)
+	}
+	if maker, taker, unlocks, fills := s.spotRow("u-a"), s.spotRow("u-b"), s.spotRejectUnlockCount(), s.spotFillKeyCount(); maker != beforeA || taker != beforeB || unlocks != 1 || fills != 0 {
+		t.Fatalf("cleanup changed assets or unrelated holds: maker %v (expected %v), taker %v (expected %v), unlocks=%d fills=%d",
+			maker, beforeA, taker, beforeB, unlocks, fills)
+	}
+	s.killEngine()
+	if st := s.startEngineVerified(); !st.Verified {
+		t.Fatalf("second restart verification: %+v", st.Detail)
+	}
+	if s.spotRow("u-a") != beforeA || s.spotRow("u-b") != beforeB || s.spotRejectUnlockCount() != 1 || s.spotFillKeyCount() != 0 {
+		t.Fatal("second restart repeated a wallet change")
+	}
 }
