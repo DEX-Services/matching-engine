@@ -17,6 +17,7 @@ type PositionSnapshot struct {
 
 // touchPosition records that a position changed. The caller holds f.mu.
 func (f *FuturesSettlement) touchPosition(key string) {
+	f.trackLiquidationHold(key)
 	if f.posDirty == nil {
 		f.posDirty = make(map[string]uint64)
 	}
@@ -28,6 +29,8 @@ func (f *FuturesSettlement) touchPosition(key string) {
 // since the last drain. Callers that fail to persist the result must return it
 // through RequeuePositions.
 func (f *FuturesSettlement) DrainPositions() []PositionSnapshot {
+	f.settleMu.Lock()
+	defer f.settleMu.Unlock()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.posDirty) == 0 {
@@ -76,6 +79,7 @@ func (f *FuturesSettlement) RestorePositions(snaps []PositionSnapshot) {
 		}
 		cp := s.Position
 		f.positions[s.Key] = &cp
+		f.trackLiquidationHold(s.Key)
 		if s.Ver > f.posVer {
 			f.posVer = s.Ver
 		}

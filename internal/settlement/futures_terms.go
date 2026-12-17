@@ -21,6 +21,9 @@ func sameOpeningTerms(pos *Position, mode string, leverage int) bool {
 // settings are refused. A reversal's new side is a new position and may
 // use the separately selected terms for that side.
 func (f *FuturesSettlement) ResolveOpeningTerms(o *models.Order) error {
+	if !o.ReduceOnly && f.LiquidationHeld(o.AccountID, o.Symbol) {
+		return fmt.Errorf("futures liquidation is pending; use reduce-only to close existing exposure")
+	}
 	mode := strings.ToUpper(strings.TrimSpace(o.MarginMode))
 	if mode != "" && mode != models.MarginCross && mode != models.MarginIsolated {
 		return fmt.Errorf("futures margin mode must be CROSS or ISOLATED")

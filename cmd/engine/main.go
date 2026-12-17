@@ -517,6 +517,10 @@ func main() {
 	// Futures liquidation, funding, and options expiry background loops.
 	liqEngine := liquidation.New(reg, futuresSettlement, mdSvc, symbolRegistry, checker, bus, ledger)
 	liqEngine.SetOptionsSettlement(optionsSettlement)
+	liqEngine.Ready = func() bool {
+		return recovery.ready.Load() && recovery.tradingOpen() && (!recovery.requireProof || recovery.verified.Load())
+	}
+	liqEngine.AccountHeld = holds.Held
 	// Liquidation penalty (feeconfig.KeyLiquidation, e.g. 2%), discount-adjusted
 	// per the confirmed product decision that it IS reduced by a user's fee
 	// tier like any other fee. In-memory-only reads, same as feeLookup above.
@@ -1221,7 +1225,7 @@ func main() {
 				Symbol: p.Symbol, Side: string(p.Side), Size: p.Size.String(),
 				EntryPrice: p.EntryPrice.String(), MarkPrice: mark.String(),
 				Margin: p.Margin.String(), Leverage: p.Leverage, MarginMode: p.EffectiveMarginMode(),
-				UnrealizedPnl: p.PnL(mark).String(),
+				UnrealizedPnl: p.PnL(mark).String(), LiquidationPending: p.LiquidationPending,
 			})
 		}
 		for _, p := range optionsSettlement.AllPositions() {

@@ -5,8 +5,8 @@ import "testing"
 // TestOptionsSlippageToleranceIsWiderThanFutures locks in a deliberate
 // asymmetry that is easy to "tidy up" back into a single shared constant.
 //
-// Both force-close paths try a reduce-only IOC on the real book first and fall
-// back to a theoretical mark for whatever doesn't fill. That fallback settles a
+// Both force-close paths try a reduce-only IOC on the real book first. Only
+// options may then fall back to the theoretical mark. That fallback settles a
 // real liquidation against a MODEL price rather than one anyone traded at,
 // making the exchange the counterparty of last resort — so it should stay a
 // last resort, not the normal path.

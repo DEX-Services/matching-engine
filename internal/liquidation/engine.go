@@ -5,7 +5,6 @@ package liquidation
 import (
 	"context"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
@@ -22,22 +21,13 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// liquidationSlippageTolerance bounds how far a liquidation order's fill
-// price may deviate from the mark price. The reduce-only order is submitted
-// as an IOC limit at this capped price so it cannot fill at an arbitrarily
-// bad level in a thin book; any unfilled remainder is then force-closed at
-// the mark price by settlement.ClosePosition.
-const liquidationSlippageTolerance = 0.01 // 1%
+// Futures liquidation uses an IOC limit bounded to 1% from the mark.
+// Unmatched or unproven exposure is retained, never settled at a model price.
+const liquidationSlippageTolerance = 0.01
+const futuresLiquidationTolerance = fixedpoint.Fixed(liquidationSlippageTolerance * fixedpoint.Scale)
 
-// optionsLiquidationSlippageTolerance is the same cap for OPTIONS force-closes,
-// deliberately much wider than the futures number above.
-//
-// Both paths try a reduce-only IOC on the real book first and fall back to a
-// theoretical mark only for whatever doesn't fill. That fallback is the part
-// worth avoiding: it settles a real liquidation against a MODEL price rather
-// than a price anyone actually traded at, making the exchange — not the
-// market — the counterparty of last resort for that fill. Whoever is on the
-// wrong side of the model's error absorbs the gap.
+// optionsLiquidationSlippageTolerance bounds options force-closes. The legacy
+// theoretical fallback described below applies only to the options path.
 //
 // A 1% cap is reasonable on a deep futures book, where 1% away from mark is
 // still well inside real resting liquidity. Option books here are far thinner
@@ -77,6 +67,10 @@ type Engine struct {
 	// rate for an account — see feeconfig.KeyLiquidation. May be nil (no
 	// liquidation fee charged), e.g. in tests that predate this feature.
 	liquidationFee func(accountID string) fixedpoint.Fixed
+	// Ready and AccountHeld protect Futures liquidation during startup and
+	// when reconciliation has not yet proved the account.
+	Ready       func() bool
+	AccountHeld func(accountID string) bool
 }
 
 // New creates a liquidation Engine.
@@ -123,6 +117,9 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 }
 
 func (e *Engine) sweep() {
+	if e.Ready != nil && !e.Ready() {
+		return
+	}
 	allPositions := e.settlement.AllPositions()
 
 	// Separate positions into isolated (checked per-position) and cross
@@ -135,7 +132,7 @@ func (e *Engine) sweep() {
 	crossGroups := make(map[crossKey][]*settlement.Position)
 
 	for _, pos := range allPositions {
-		if pos.Size.IsZero() {
+		if pos.Size.IsZero() || e.accountHeld(pos.AccountID) {
 			continue
 		}
 		if pos.IsCrossMargin() {
@@ -532,102 +529,71 @@ func (e *Engine) checkIsolated(pos *settlement.Position) {
 		return
 	}
 	if pos.MarginRatio(mark).GreaterThanOrEqual(cfg.MaintenanceMarginRate) {
+		if pos.LiquidationPending {
+			e.settlement.SetLiquidationPending(pos, false)
+		}
 		return
 	}
-	e.forceClose(pos, mark, cfg)
+	e.forceClose(pos, mark)
 }
 
-// checkCross evaluates whether an account's aggregate cross-margin equity
-// has fallen below the total maintenance margin across all its cross
-// positions. If so, it force-closes positions (largest loss first) until the
-// account is safe or all cross positions are closed.
-//
-// Cross equity = sum(position margin) + sum(unrealised PnL) + available
-// balance. The available balance is the free balance (total − reserved −
-// already-debited position margins) which acts as shared collateral for all
-// cross positions on that quote asset.
+// checkCross assesses every Futures position sharing this quote collateral.
+// Realized PnL and released margin after each proven close may restore the
+// portfolio, so reprice and verify the remaining group before the next close.
 func (e *Engine) checkCross(positions []*settlement.Position, accountID, quoteAsset string) {
-	// Fetch mark prices and per-position maintenance margins.
-	marks := make(map[string]fixedpoint.Fixed, len(positions))
-	var totalMargin, totalPnL, totalMM fixedpoint.Fixed
-	for _, pos := range positions {
-		mark := e.markPrice(pos.Symbol)
-		if mark.IsZero() {
-			return // cannot evaluate without a mark price
+	var available, equity, maintenance fixedpoint.Fixed
+	var marks map[string]fixedpoint.Fixed
+	// Each candidate can be tried once per sweep. A dark book for the
+	// largest loss must not starve liquidatable positions on other books.
+	attempted := make(map[string]bool, len(positions))
+	for len(positions) > 0 && !e.accountHeld(accountID) {
+		marks = make(map[string]fixedpoint.Fixed, len(positions))
+		available = e.ledger.Available(accountID, models.Futures, quoteAsset)
+		equity, maintenance = available, 0
+		pending, next := false, -1
+		var nextPnL fixedpoint.Fixed
+		for i, p := range positions {
+			mark := e.markPrice(p.Symbol)
+			cfg, err := e.symbols.Get(p.Symbol, models.Futures)
+			if !mark.IsPositive() || err != nil || !cfg.MaintenanceMarginRate.IsPositive() {
+				return // a missing or stale mark is not proof of safety or loss
+			}
+			marks[p.Symbol] = mark
+			pnl := p.PnL(mark)
+			equity = equity.Add(p.Margin).Add(pnl)
+			maintenance = maintenance.Add(p.MaintenanceMargin(mark, cfg.MaintenanceMarginRate))
+			pending = pending || p.LiquidationPending
+			if !attempted[p.Symbol] && (next == -1 || pnl.LessThan(nextPnL)) {
+				next, nextPnL = i, pnl
+			}
 		}
-		marks[pos.Symbol] = mark
-		totalMargin = totalMargin.Add(pos.Margin)
-		totalPnL = totalPnL.Add(pos.PnL(mark))
-		cfg, err := e.symbols.Get(pos.Symbol, models.Futures)
-		if err != nil || cfg.MaintenanceMarginRate.IsZero() {
+		if equity.GreaterThanOrEqual(maintenance) {
+			if pending {
+				e.settlement.SetCrossLiquidationPending(accountID, quoteAsset, positions, available, false)
+			}
 			return
 		}
-		totalMM = totalMM.Add(pos.MaintenanceMargin(mark, cfg.MaintenanceMarginRate))
-	}
-
-	available := e.ledger.Available(accountID, models.Futures, quoteAsset)
-	equity := totalMargin.Add(totalPnL).Add(available)
-
-	if equity.GreaterThanOrEqual(totalMM) {
-		return // account is adequately capitalised
-	}
-
-	e.log.Warn("cross-margin account under maintenance; liquidating",
-		"account", accountID, "quote", quoteAsset,
-		"equity", equity, "maintenanceMargin", totalMM)
-
-	// Sort by unrealised PnL ascending (most negative / biggest loss first).
-	sort.Slice(positions, func(i, j int) bool {
-		return positions[i].PnL(marks[positions[i].Symbol]).
-			LessThan(positions[j].PnL(marks[positions[j].Symbol]))
-	})
-
-	for _, pos := range positions {
-		// Re-check the account after each close: realising one position's
-		// loss changes the available balance, which may bring the account
-		// back above the (now reduced) maintenance margin.
-		if e.crossSafe(positions, accountID, quoteAsset, marks) {
-			break
+		if next == -1 || !e.settlement.SetCrossLiquidationPending(accountID, quoteAsset, positions, available, true) {
+			return // filled, funded or changed during assessment; start afresh next sweep
 		}
-		// Skip positions already closed by a previous iteration.
-		remaining := e.settlement.GetPosition(pos.AccountID, pos.Symbol)
-		if remaining == nil || remaining.Size.IsZero() {
-			continue
+		p := positions[next]
+		if !pending {
+			e.log.Warn("cross-margin account under maintenance", "account", accountID,
+				"quote", quoteAsset, "equity", equity, "maintenanceMargin", maintenance)
 		}
-		cfg, err := e.symbols.Get(pos.Symbol, models.Futures)
-		if err != nil {
-			continue
+		attempted[p.Symbol] = true
+		e.forceClose(p, marks[p.Symbol])
+		// Refresh only the position just submitted. The next portfolio
+		// verification catches concurrent changes on any other symbol.
+		cur := e.settlement.GetPosition(accountID, p.Symbol)
+		if cur == nil {
+			positions = append(positions[:next], positions[next+1:]...)
+		} else if !cur.IsCrossMargin() || cur.ReduceOnlyGeneration() != p.ReduceOnlyGeneration() {
+			return
+		} else {
+			positions[next] = cur
 		}
-		e.forceClose(pos, marks[pos.Symbol], cfg)
 	}
-}
-
-// crossSafe recomputes cross equity vs total maintenance margin for the
-// account's still-open cross positions and returns true if the account is
-// no longer in liquidation.
-func (e *Engine) crossSafe(positions []*settlement.Position, accountID, quoteAsset string,
-	marks map[string]fixedpoint.Fixed) bool {
-	var totalMargin, totalPnL, totalMM fixedpoint.Fixed
-	for _, pos := range positions {
-		cur := e.settlement.GetPosition(pos.AccountID, pos.Symbol)
-		if cur == nil || cur.Size.IsZero() {
-			continue
-		}
-		mark := marks[pos.Symbol]
-		totalMargin = totalMargin.Add(cur.Margin)
-		totalPnL = totalPnL.Add(cur.PnL(mark))
-		cfg, err := e.symbols.Get(pos.Symbol, models.Futures)
-		if err != nil || cfg.MaintenanceMarginRate.IsZero() {
-			continue
-		}
-		totalMM = totalMM.Add(cur.MaintenanceMargin(mark, cfg.MaintenanceMarginRate))
-	}
-	if totalMM.IsZero() {
-		return true
-	}
-	available := e.ledger.Available(accountID, models.Futures, quoteAsset)
-	equity := totalMargin.Add(totalPnL).Add(available)
-	return equity.GreaterThanOrEqual(totalMM)
 }
 
 // maxLiquidationMarkStaleness bounds how long ago a market's last real trade
@@ -660,78 +626,68 @@ func (e *Engine) markPrice(symbol string) fixedpoint.Fixed {
 	return ticker.MarkPrice
 }
 
-// forceClose submits a reduce-only IOC limit order (capped at mark ±
-// slippage tolerance) to close the position through the matching engine at
-// real fill prices, then force-closes any unfilled remainder at the mark
-// price via settlement.ClosePosition.
-func (e *Engine) forceClose(pos *settlement.Position, markPrice fixedpoint.Fixed, cfg *config.SymbolConfig) {
-	originalSize := pos.Size
+func (e *Engine) accountHeld(accountID string) bool {
+	return e.settlement.AccountBlocked(accountID) || (e.AccountHeld != nil && e.AccountHeld(accountID))
+}
 
-	// closingSide is the opposite side of the held position.
-	closingSide := models.Sell
-	if pos.Side == models.Sell {
-		closingSide = models.Buy
-	}
-
-	// Cap the fill price to mark ± slippage tolerance to protect against
-	// filling at arbitrarily bad prices in a thin book.
-	capPrice := markPrice
-	tol := fixedpoint.MustFromString("0.01")
-	if closingSide == models.Sell {
-		// Closing a long: sell no lower than mark*(1-tol).
-		capPrice = markPrice.Mul(fixedpoint.FromInt64(1).Sub(tol))
-	} else {
-		// Closing a short: buy no higher than mark*(1+tol).
-		capPrice = markPrice.Mul(fixedpoint.FromInt64(1).Add(tol))
-	}
-
-	order := &models.Order{
-		ID:                  uuid.NewString(),
-		AccountID:           pos.AccountID,
-		Symbol:              pos.Symbol,
-		Market:              models.Futures,
-		Side:                closingSide,
-		Type:                models.IOC,
-		Price:               capPrice,
-		Quantity:            originalSize.Abs(),
-		ReduceOnly:          true,
-		TimeInForce:         models.GTC,
-		Status:              models.StatusPending,
-		CreatedAt:           time.Now(),
-		InternalLiquidation: true,
-	}
-
-	if err := e.checker.Check(order); err != nil {
-		e.log.Error("liquidation risk check failed", "account", pos.AccountID, "symbol", pos.Symbol, "error", err)
-	} else if _, err := e.registry.Submit(order); err != nil {
-		e.log.Error("liquidation submit failed", "account", pos.AccountID, "symbol", pos.Symbol, "error", err)
-	}
-
-	// The reduce-only IOC order above already closes the filled portion of
-	// the position through Settle/applyFill at the actual fill prices. Only
-	// force-close the remainder at the mark price if the position still
-	// exists (i.e. the IOC order did not fully fill it). This avoids
-	// realizing PnL twice or at inconsistent prices for the same quantity.
-	if remaining := e.settlement.GetPosition(pos.AccountID, pos.Symbol); remaining != nil && !remaining.Size.IsZero() {
-		fee := fixedpoint.Zero
-		if e.liquidationFee != nil {
-			notional := markPrice.Mul(remaining.Size.Abs())
-			fee = notional.Mul(e.liquidationFee(pos.AccountID))
-		}
-		e.settlement.ClosePosition(order.ID, pos.AccountID, pos.Symbol, cfg.QuoteCurrency, markPrice, fee)
-	}
-
-	// Compute the actual closed size for the event (may be less than the
-	// original if the position was only partially closed due to an error).
-	closedSize := originalSize
-	if remaining := e.settlement.GetPosition(pos.AccountID, pos.Symbol); remaining != nil {
-		closedSize = originalSize.Sub(remaining.Size).Abs()
-	}
-	if closedSize.IsZero() {
+// forceClose submits a bounded, position-generation-specific IOC. An empty
+// book, insufficient collateral, or an unproven wallet outcome is never a
+// reason to discard the remainder. Only committed trades count as liquidation.
+func (e *Engine) forceClose(assessed *settlement.Position, markPrice fixedpoint.Fixed) {
+	if assessed == nil || !markPrice.IsPositive() || e.accountHeld(assessed.AccountID) {
 		return
 	}
-
-	e.log.Warn("position liquidated", "account", pos.AccountID, "symbol", pos.Symbol, "size", closedSize.String())
+	pos := e.settlement.SetLiquidationPending(assessed, true)
+	if pos == nil || !pos.Size.IsPositive() {
+		return
+	}
+	one := fixedpoint.FromInt64(1)
+	side, capPrice := models.Sell, markPrice.Mul(one.Sub(futuresLiquidationTolerance))
+	if pos.Side == models.Sell {
+		side, capPrice = models.Buy, markPrice.Mul(one.Add(futuresLiquidationTolerance))
+	}
+	if !capPrice.IsPositive() {
+		return
+	}
+	order := &models.Order{
+		ID:                   uuid.NewString(),
+		AccountID:            pos.AccountID,
+		Symbol:               pos.Symbol,
+		Market:               models.Futures,
+		Side:                 side,
+		Type:                 models.IOC,
+		Price:                capPrice,
+		Quantity:             pos.Size.Abs(),
+		ReduceOnly:           true,
+		ReduceOnlyGeneration: pos.ReduceOnlyGeneration(),
+		TimeInForce:          models.GTC,
+		Status:               models.StatusPending,
+		CreatedAt:            time.Now(),
+		InternalLiquidation:  true,
+	}
+	if e.liquidationFee != nil {
+		order.LiquidationFeeRate = e.liquidationFee(pos.AccountID)
+	}
+	if err := e.checker.Check(order); err != nil {
+		e.log.Error("liquidation risk check failed; exposure held", "account", pos.AccountID, "symbol", pos.Symbol, "error", err)
+		return
+	}
+	trades, err := e.registry.Submit(order)
+	if err != nil {
+		e.log.Error("liquidation submit did not fully settle; unproven exposure held", "account", pos.AccountID, "symbol", pos.Symbol, "error", err)
+	}
+	var closed, notional fixedpoint.Fixed
+	for _, t := range trades {
+		if t.TakerOrderID == order.ID {
+			closed = closed.Add(t.Quantity)
+			notional = notional.Add(t.Quantity.Mul(t.Price))
+		}
+	}
+	if !closed.IsPositive() {
+		return
+	}
+	partial := closed.LessThan(pos.Size)
+	e.log.Warn("matched liquidation fills", "account", pos.AccountID, "symbol", pos.Symbol, "size", closed.String(), "partial", partial)
 	if e.bus != nil {
 		e.bus.Publish(&models.Event{
 			Type:           models.EventLiquidation,
@@ -739,11 +695,9 @@ func (e *Engine) forceClose(pos *settlement.Position, markPrice fixedpoint.Fixed
 			Market:         string(models.Futures),
 			SequenceNumber: e.bus.NextOutOfBandSequence(),
 			Liquidation: &models.Liquidation{
-				AccountID: pos.AccountID,
-				Symbol:    pos.Symbol,
-				Side:      pos.Side,
-				Size:      closedSize,
-				MarkPrice: markPrice,
+				AccountID: pos.AccountID, Symbol: pos.Symbol, Side: pos.Side,
+				Size: closed, MarkPrice: markPrice, ExecutionPrice: notional.Div(closed),
+				Partial: partial,
 			},
 		})
 	}

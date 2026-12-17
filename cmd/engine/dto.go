@@ -134,15 +134,16 @@ type BalanceResponse struct {
 
 // FuturesPositionDTO is one open futures position in a GET /positions response.
 type FuturesPositionDTO struct {
-	Symbol        string `json:"symbol"`
-	Side          string `json:"side"`
-	Size          string `json:"size"`
-	EntryPrice    string `json:"entryPrice"`
-	MarkPrice     string `json:"markPrice"`
-	Margin        string `json:"margin"`
-	Leverage      int    `json:"leverage"`
-	MarginMode    string `json:"marginMode"`
-	UnrealizedPnl string `json:"unrealizedPnl"`
+	Symbol             string `json:"symbol"`
+	Side               string `json:"side"`
+	Size               string `json:"size"`
+	EntryPrice         string `json:"entryPrice"`
+	MarkPrice          string `json:"markPrice"`
+	Margin             string `json:"margin"`
+	Leverage           int    `json:"leverage"`
+	MarginMode         string `json:"marginMode"`
+	UnrealizedPnl      string `json:"unrealizedPnl"`
+	LiquidationPending bool   `json:"liquidationPending,omitempty"`
 }
 
 // FundingHistoryResponse is the payload for GET /funding-history.

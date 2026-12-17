@@ -194,7 +194,8 @@ type Order struct {
 
 	// InternalLiquidation marks an order forced by the liquidation engine;
 	// such orders bypass pre-trade risk checks (the position is already open).
-	InternalLiquidation bool `json:"-"`
+	InternalLiquidation bool             `json:"-"`
+	LiquidationFeeRate  fixedpoint.Fixed `json:"-"`
 
 	// Submission reservation carried into atomic FOK settlement.
 	FOKReservationAsset string           `json:"-"`

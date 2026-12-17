@@ -39,6 +39,8 @@ type Position struct {
 	// Generation changes only when the position is opened anew. The same
 	// value survives partial closes, additional entries and restart.
 	Generation string `json:"generation,omitempty"`
+	// LiquidationPending retains quarantined exposure until a confirmed fill or healthy risk check.
+	LiquidationPending bool `json:"liquidationPending,omitempty"`
 }
 
 // ReduceOnlyGeneration gives pre-upgrade positions a stable binding too.
@@ -91,20 +93,22 @@ func (p *Position) PnL(markPrice fixedpoint.Fixed) fixedpoint.Fixed {
 // Fields like leverage, mark price, and funding rate are futures-only concerns
 // and are deliberately absent from the core Order/Trade structs.
 type FuturesSettlement struct {
-	ledger    *risk.Ledger
-	backend   *backendclient.Client
-	bus       *events.Bus
-	fees      FeeLookup // maker/taker fee rates, discount-adjusted per account; may be nil (no fees charged)
-	mu        sync.RWMutex
-	settleMu  sync.Mutex           // serializes Settle, funding snapshots and ClosePosition so position rollback is safe
-	positions map[string]*Position // key: accountID+":"+symbol
-	posDirty  map[string]uint64    // positions changed since DrainPositions; guarded by mu
-	posVer    uint64
+	ledger           *risk.Ledger
+	backend          *backendclient.Client
+	bus              *events.Bus
+	fees             FeeLookup // maker/taker fee rates, discount-adjusted per account; may be nil (no fees charged)
+	mu               sync.RWMutex
+	settleMu         sync.Mutex           // serializes Settle, funding snapshots and ClosePosition so position rollback is safe
+	positions        map[string]*Position // key: accountID+":"+symbol
+	posDirty         map[string]uint64    // positions changed since DrainPositions; guarded by mu
+	posVer           uint64
+	liquidationHolds map[string]map[string]bool // account → symbol → cross; guarded by mu
 
-	journal    *settlejournal.Store // nil disables journaling (legacy per-effect path)
-	blockedMu  sync.Mutex
-	blocked    map[string]struct{} // accounts refused until their outcome is reconciled
-	finalizers sync.WaitGroup
+	journal     *settlejournal.Store // nil disables journaling (legacy per-effect path)
+	blockedMu   sync.Mutex
+	blocked     map[string]struct{} // accounts refused until their outcome is reconciled
+	restartHeld map[string]struct{} // forced fills rolled back locally; require state repair
+	finalizers  sync.WaitGroup
 }
 
 // NewFuturesSettlement creates a FuturesSettlement backed by the given ledger.
@@ -146,6 +150,7 @@ type futuresLegs struct {
 	buyerFee                          fixedpoint.Fixed
 	sellerFee                         fixedpoint.Fixed
 	buyerProtection, sellerProtection models.OpenedProtection
+	forced                            bool
 }
 
 func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error) {
@@ -174,7 +179,25 @@ func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error
 	if trade.MakerSide == models.Buy {
 		buyerFee, sellerFee = makerFee, takerFee
 	}
+	forced := false
+	for _, leg := range []struct {
+		order *models.Order
+		fee   *fixedpoint.Fixed
+	}{{trade.BuyOrder, &buyerFee}, {trade.SellOrder, &sellerFee}} {
+		if !leg.order.InternalLiquidation {
+			continue
+		}
+		rate := leg.order.LiquidationFeeRate
+		if !leg.order.ReduceOnly || leg.order.ReduceOnlyGeneration == "" ||
+			leg.order.ID == "" || leg.order.ID != trade.TakerOrderID || leg.order.Type != models.IOC ||
+			rate.IsNegative() || rate.GreaterThan(fixedpoint.FromInt64(1)) {
+			return futuresLegs{}, fmt.Errorf("futures settle: invalid forced-reduction terms")
+		}
+		forced = true
+		*leg.fee = notional.Mul(rate)
+	}
 	return futuresLegs{
+		forced:           forced,
 		trade:            trade,
 		quote:            quote,
 		buyerLeverage:    effectiveLeverage(trade.BuyOrder.Leverage),
@@ -191,7 +214,8 @@ func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error
 // the final commit failed). On error no ledger change, position change,
 // backend write or fee field from the batch is kept. Settlement holds settleMu
 // for the whole batch, so no other position reader or writer can observe an
-// intermediate state.
+// intermediate state. On an uncertain forced wallet result, the in-memory
+// state is rolled back and the durable intent remains held for recovery.
 func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	if len(trades) == 0 {
 		return 0, nil
@@ -200,6 +224,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		return 0, fmt.Errorf("futures wallet settlement requires a durable journal")
 	}
 	legs := make([]futuresLegs, len(trades))
+	forced := false
 	accounts := make([]string, 0, 2*len(trades))
 	for i, t := range trades {
 		l, err := f.prepareLegs(t)
@@ -210,6 +235,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, fmt.Errorf("futures settle: batch mixes symbols %s and %s", trades[0].Symbol, t.Symbol)
 		}
 		legs[i] = l
+		forced = forced || l.forced
 		accounts = append(accounts, t.BuyOrder.AccountID, t.SellOrder.AccountID)
 	}
 	symbol := trades[0].Symbol
@@ -308,6 +334,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			}
 		}
 		post := f.capturePost(trades, accounts, symbol)
+		post.ForcedReduction = forced
 		for i := range post.Orders {
 			for o, remaining := range tx.orderHolds {
 				if o.ID == post.Orders[i].ID {
@@ -319,17 +346,40 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 		}
 		if err := f.journalBegin(effectID, accounts, tradeIDs, post, tx.legs, tx.fees, protection); err != nil {
 			snapshot.rollback(tx.txn)
+			if forced {
+				// The insert might have committed before an acknowledgement
+				// was lost. Do not allow either account to diverge from the
+				// stored intent before recovery can check it.
+				f.holdLiquidationUntilRestart(accounts)
+			}
 			return 0, err
 		}
+		if forced {
+			// A forced close must not publish trades or erase exposure on
+			// an optimistic wallet update. The wallet request never calls
+			// into this engine. Keep the transient position and ledger
+			// hidden behind the transaction lock until proof is durable.
+			if err := f.confirmLiquidationWallet(effectID, tx.legs, tx.fees); err != nil {
+				snapshot.rollback(tx.txn)
+				f.holdLiquidationUntilRestart(accounts)
+				f.markBlocked(effectID, err.Error())
+				return 0, fmt.Errorf("futures liquidation wallet outcome unproven: %w", err)
+			}
+		}
 	}
-	// Release the ledger lock before running backend effects, so an effect
-	// that reads the ledger cannot deadlock. A Commit error means the txn was
-	// already finished, which is a programming error; the ledger is left as
-	// it was and positions are restored so nothing half-applies.
+	// Release the ledger lock before publishing local effects. Voluntary
+	// fills use the existing background finalizer; forced fills are already
+	// proven. A transaction commit error here is a programming error.
 	if err := tx.txn.Commit(); err != nil {
 		snapshot.rollback(nil)
 		if journaled {
-			f.journalAbort(effectID, accounts, err)
+			if forced {
+				// A proven wallet effect must not be aborted. Recovery can
+				// repair its post-state from the applied journal entry.
+				f.holdLiquidationUntilRestart(accounts)
+			} else {
+				f.journalAbort(effectID, accounts, err)
+			}
 		}
 		return len(trades) - 1, fmt.Errorf("futures: commit settlement: %w", err)
 	}
@@ -338,7 +388,7 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 	}
 	tx.commit()
 	taker.FOKReleaseJournaled = journalRelease
-	if journaled {
+	if journaled && !forced {
 		f.finalizeFill(effectID, accounts, tx.legs, tx.fees)
 	}
 
@@ -485,6 +535,9 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 		closeQty = fixedpoint.Min(qty, existing.Size)
 	}
 	openQty := qty.Sub(closeQty)
+	if openQty.IsPositive() && f.liquidationHeld(accountID, symbol) {
+		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures liquidation is pending; only reducing existing exposure is allowed"}
+	}
 	margin := risk.MarginRequired(price.Mul(openQty), leverage)
 	if openQty.IsPositive() && !margin.IsPositive() {
 		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures fill is below the minimum margin precision"}
@@ -507,6 +560,14 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 	}
 
 	if closeQty.IsPositive() {
+		if order.InternalLiquidation && !existing.IsCrossMargin() {
+			released := existing.Margin.Mul(closeQty).Div(existing.Size)
+			pnl := existing.PnL(price).Mul(closeQty).Div(existing.Size)
+			net := released.Add(pnl)
+			if net.LessThan(fee) {
+				return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "isolated liquidation cannot cover its loss and penalty from posted collateral"}
+			}
+		}
 		if err := f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, order.InternalLiquidation); err != nil {
 			if errors.Is(err, risk.ErrUnreservedBalance) {
 				return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the realized futures loss"}
@@ -704,44 +765,34 @@ func (f *FuturesSettlement) AllPositions() []*Position {
 	return out
 }
 
-// ClosePosition removes a position after it has been fully closed (e.g. by
-// liquidation), realizing PnL and released margin to the ledger. If the
-// position was already closed (e.g. its closing fill already ran through
-// Settle/applyFill), this is a no-op — safe to call defensively.
-//
-// liquidationFee, when positive, is charged against the released
-// margin+PnL before crediting the account — the platform's liquidation
-// penalty (see feeconfig.KeyLiquidation). Per the confirmed product
-// decision, this fee IS discount-adjusted the same as any other fee (unlike
-// most exchanges' liquidation penalties); callers compute liquidationFee via
-// the discount-adjusted FeeLookup, same as maker/taker fees elsewhere in this
-// file, so this method itself stays fee-shape-agnostic and just deducts
-// whatever amount it's given.
-func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quoteAsset string, markPrice, liquidationFee fixedpoint.Fixed) {
+// ClosePosition simulates a one-sided close in an offline ledger. Live
+// positions close only through matching, where there is a journaled
+// counterparty and wallet settlement. Never synthesize a production fill.
+func (f *FuturesSettlement) ClosePosition(closeEventID, accountID, symbol, quoteAsset string, markPrice, liquidationFee fixedpoint.Fixed) error {
+	if f.backend.Enabled() || f.journal != nil {
+		return fmt.Errorf("one-sided futures close requires an offline ledger")
+	}
 	f.settleMu.Lock()
 	defer f.settleMu.Unlock()
+	pos := f.position(accountID, symbol)
+	if pos == nil {
+		return nil
+	}
+	tx := &settleTx{txn: f.ledger.Begin()}
+	if err := f.realizeAndCredit(tx, closeEventID, accountID, quoteAsset, pos.Margin, pos.PnL(markPrice).Sub(liquidationFee), !pos.IsCrossMargin()); err != nil {
+		_ = tx.txn.Rollback()
+		return err
+	}
+	if err := tx.txn.Commit(); err != nil {
+		return err
+	}
 	key := accountID + ":" + symbol
 	f.mu.Lock()
-	pos, ok := f.positions[key]
-	if !ok {
-		f.mu.Unlock()
-		return
-	}
-	pnl := pos.PnL(markPrice)
-	margin := pos.Margin
-	crossMargin := pos.IsCrossMargin()
 	delete(f.positions, key)
 	f.touchPosition(key)
 	f.mu.Unlock()
-
-	if liquidationFee.IsPositive() {
-		pnl = pnl.Sub(liquidationFee)
-	}
-	// ClosePosition is a single-step operation with no transaction to roll
-	// back, so a failed ledger step is logged for reconciliation.
-	if err := f.realizeAndCredit(nil, closeEventID, accountID, quoteAsset, margin, pnl, !crossMargin); err != nil {
-		slog.Error("ClosePosition: ledger settlement failed", "account", accountID, "symbol", symbol, "err", err)
-	}
+	// No async backend effects are run by this offline simulator.
+	return nil
 }
 
 func (f *FuturesSettlement) openedProtectionQuantity(o *models.Order, symbol string, side models.OrderSide, qty fixedpoint.Fixed) fixedpoint.Fixed {
@@ -776,6 +827,12 @@ func (f *FuturesSettlement) reduceOnlyCapacity(o *models.Order, symbol string, s
 
 func (f *FuturesSettlement) checkReduceOnlyFill(o *models.Order, symbol string, side models.OrderSide, qty fixedpoint.Fixed) error {
 	if o.ReduceOnly {
+		if o.InternalLiquidation {
+			position := f.position(o.AccountID, symbol)
+			if position == nil || !position.LiquidationPending {
+				return &models.ReduceOnlyUnavailable{OrderID: o.ID}
+			}
+		}
 		available, _ := f.reduceOnlyCapacity(o, symbol, side)
 		if !qty.IsPositive() || qty.GreaterThan(available) {
 			return &models.ReduceOnlyUnavailable{OrderID: o.ID}

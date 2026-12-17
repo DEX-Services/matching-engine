@@ -86,11 +86,13 @@ func TestClosePortion_MarksLiquidationCloses(t *testing.T) {
 	qty := fixedpoint.FromInt64(1)
 	openLong(t, f, ledger, "acct1", symbol, quote, qty, fixedpoint.FromInt64(50000))
 
+	holding := f.SetLiquidationPending(f.GetPosition("acct1", symbol), true)
 	closeTrade := &models.Trade{
-		ID: "liq1", Symbol: symbol, Market: models.Futures,
+		ID: "liq1", Symbol: symbol, Market: models.Futures, TakerOrderID: "liq-order",
 		Price: fixedpoint.FromInt64(49000), Quantity: qty,
-		BuyOrder:  &models.Order{AccountID: "counterparty", Leverage: 10, MarginMode: models.MarginIsolated},
-		SellOrder: &models.Order{AccountID: "acct1", Leverage: 10, MarginMode: models.MarginIsolated, InternalLiquidation: true},
+		BuyOrder: &models.Order{AccountID: "counterparty", Leverage: 10, MarginMode: models.MarginIsolated},
+		SellOrder: &models.Order{ID: "liq-order", AccountID: "acct1", Type: models.IOC, Leverage: 10, MarginMode: models.MarginIsolated,
+			InternalLiquidation: true, ReduceOnly: true, ReduceOnlyGeneration: holding.ReduceOnlyGeneration()},
 	}
 	if err := f.Settle(closeTrade); err != nil {
 		t.Fatalf("liquidation close settle: %v", err)

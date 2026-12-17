@@ -372,3 +372,83 @@ func TestJournaledRecoverKeepsUnprovableRowBlocked(t *testing.T) {
 		t.Errorf("blocked = %q, want buyer,seller", got)
 	}
 }
+
+func TestForcedLiquidationLostWalletAckRollsBackUntilReplayProvesEffect(t *testing.T) {
+	pool := journalTestPool(t)
+	fb := newFakeFillBackend(t)
+	ledger, f := journaledFixture(t, pool, "customer", "peer")
+	open := batchTrade("forced-open", "customer", "peer", 2)
+	if err := f.Settle(open); err != nil {
+		t.Fatal(err)
+	}
+	f.WaitFinalized()
+	old := f.SetLiquidationPending(f.GetPosition("customer", open.Symbol), true)
+	before := ledger.Balance("customer", models.Futures, "USDC")
+	forced := batchTrade("forced-close", "peer", "customer", 1)
+	forced.SellOrder.ID = "forced-ioc"
+	forced.SellOrder.Type = models.IOC
+	forced.SellOrder.ReduceOnly = true
+	forced.SellOrder.InternalLiquidation = true
+	forced.SellOrder.ReduceOnlyGeneration = old.ReduceOnlyGeneration()
+	forced.SellOrder.LiquidationFeeRate = fixedpoint.MustFromString("0.02")
+	forced.TakerOrderID = forced.SellOrder.ID
+	forced.MakerSide = models.Buy
+	fb.mu.Lock()
+	fb.loseAcks = 1
+	fb.mu.Unlock()
+
+	if err := f.Settle(forced); err == nil || !strings.Contains(err.Error(), "outcome unproven") {
+		t.Fatalf("expected an unproven wallet outcome, got %v", err)
+	}
+	if after := f.GetPosition("customer", open.Symbol); after == nil || after.Size != old.Size || !after.LiquidationPending {
+		t.Fatalf("unproven wallet changed position: %#v", after)
+	}
+	if ledger.Balance("customer", models.Futures, "USDC") != before || !f.AccountBlocked("customer") || !f.AccountBlocked("peer") {
+		t.Fatal("unproven wallet changed the ledger or did not quarantine both accounts")
+	}
+	if !forced.TakerFeePaid.IsZero() {
+		t.Fatal("unproven wallet populated a published trade fee")
+	}
+	id := batchEffectID([]*models.Trade{forced})
+	if got := rowState(t, pool, id); got != settlejournal.StateBlocked {
+		t.Fatalf("journal state = %s, want blocked", got)
+	}
+	if err := f.ReplayEffect(context.Background(), id); err == nil || !strings.Contains(err.Error(), "requires restart") {
+		t.Fatalf("running process must not unblock a rolled-back fill: %v", err)
+	}
+	if err := f.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !f.AccountBlocked("customer") || !f.AccountBlocked("peer") {
+		t.Fatal("wallet proof alone released the original process before state repair")
+	}
+	if got := rowState(t, pool, id); got != settlejournal.StateApplied {
+		t.Fatalf("journal state after replay = %s, want applied", got)
+	}
+	reqs := fb.snapshot()
+	if len(reqs) != 3 || reqs[1].Key != id || reqs[2].Key != id {
+		t.Fatalf("forced settle and recovery did not use one stable key: %#v", reqs)
+	}
+	foundPenalty := false
+	for _, fee := range reqs[1].Fees {
+		if fee.PayerUserID == "customer" && fee.Category == "liquidation" && fee.FromAvailable &&
+			fee.Amount == backendclient.ToRawUnits(fixedpoint.FromInt64(1000)) {
+			foundPenalty = true
+		}
+	}
+	if !foundPenalty {
+		t.Fatalf("wrong liquidation fee: %#v", reqs[1].Fees)
+	}
+}
+
+// A later successful voluntary finalizer on the same account must not lift a
+// forced-fill restart hold.
+func TestForcedLiquidationRestartHoldSurvivesOrdinaryUnblock(t *testing.T) {
+	_, f := batchFixture(t, "customer", "peer")
+	f.blockAccounts([]string{"customer"})
+	f.holdLiquidationUntilRestart([]string{"customer", "peer"})
+	f.unblockAccounts([]string{"customer", "peer"})
+	if !f.AccountBlocked("customer") || !f.AccountBlocked("peer") || len(f.BlockedAccounts()) != 2 {
+		t.Fatal("ordinary finalization lifted a forced-fill restart hold")
+	}
+}

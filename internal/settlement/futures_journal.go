@@ -49,6 +49,11 @@ func (f *FuturesSettlement) BlockedAccounts() []string {
 	for a := range f.blocked {
 		out = append(out, a)
 	}
+	for a := range f.restartHeld {
+		if _, seen := f.blocked[a]; !seen {
+			out = append(out, a)
+		}
+	}
 	sort.Strings(out)
 	return out
 }
@@ -58,19 +63,35 @@ func (f *FuturesSettlement) BlockedAccounts() []string {
 func (f *FuturesSettlement) AccountBlocked(account string) bool {
 	f.blockedMu.Lock()
 	defer f.blockedMu.Unlock()
-	_, ok := f.blocked[account]
-	return ok
+	return f.accountBlockedLocked(account)
 }
 
 func (f *FuturesSettlement) checkNotBlocked(accounts []string) error {
 	f.blockedMu.Lock()
 	defer f.blockedMu.Unlock()
 	for _, a := range accounts {
-		if _, ok := f.blocked[a]; ok {
+		if f.accountBlockedLocked(a) {
 			return fmt.Errorf("%w: %s", ErrAccountBlocked, a)
 		}
 	}
 	return nil
+}
+
+func (f *FuturesSettlement) accountBlockedLocked(account string) bool {
+	_, blocked := f.blocked[account]
+	_, needsRepair := f.restartHeld[account]
+	return blocked || needsRepair
+}
+
+func (f *FuturesSettlement) holdLiquidationUntilRestart(accounts []string) {
+	f.blockedMu.Lock()
+	defer f.blockedMu.Unlock()
+	if f.restartHeld == nil {
+		f.restartHeld = make(map[string]struct{})
+	}
+	for _, account := range accounts {
+		f.restartHeld[account] = struct{}{}
+	}
 }
 
 func (f *FuturesSettlement) blockAccounts(accounts []string) {
@@ -108,8 +129,9 @@ type intentPayload struct {
 
 // PostState is the order and position state after an effect.
 type PostState struct {
-	Orders    []PostOrder    `json:"orders"`
-	Positions []PostPosition `json:"positions"`
+	Orders          []PostOrder    `json:"orders"`
+	Positions       []PostPosition `json:"positions"`
+	ForcedReduction bool           `json:"forced_reduction,omitempty"`
 }
 
 // PostOrder is an order's fill state after an effect.
@@ -284,6 +306,19 @@ func (f *FuturesSettlement) ReplayEffect(ctx context.Context, effectID string) e
 	}
 	if e.State == settlejournal.StateApplied || e.State == settlejournal.StateAborted {
 		return fmt.Errorf("settlement replay: effect %s is %s", effectID, e.State)
+	}
+	if !strings.HasPrefix(e.EffectID, spotJournalPrefix) {
+		_, post, decodeErr := DecodeIntent(e.Payload)
+		if decodeErr != nil {
+			return fmt.Errorf("settlement replay: cannot validate post-state: %w", decodeErr)
+		}
+		if post != nil && post.ForcedReduction {
+			// A running engine may have rolled back this fill and its
+			// maker/position state. Only startup can atomically prove the
+			// wallet effect, backfill balances and repair the saved state.
+			f.holdLiquidationUntilRestart(e.Accounts)
+			return fmt.Errorf("forced settlement requires restart to prove wallet and repair engine state")
+		}
 	}
 	if err := f.replayTradeEffect(e); err != nil {
 		f.blockAccounts(e.Accounts)

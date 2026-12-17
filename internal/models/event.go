@@ -97,11 +97,13 @@ type MarginCallInfo struct {
 
 // Liquidation describes a forced position close.
 type Liquidation struct {
-	AccountID string           `json:"accountId"`
-	Symbol    string           `json:"symbol"`
-	Side      OrderSide        `json:"side"`
-	Size      fixedpoint.Fixed `json:"size"`
-	MarkPrice fixedpoint.Fixed `json:"markPrice"`
+	AccountID      string           `json:"accountId"`
+	Symbol         string           `json:"symbol"`
+	Side           OrderSide        `json:"side"`
+	Size           fixedpoint.Fixed `json:"size"`
+	MarkPrice      fixedpoint.Fixed `json:"markPrice"`
+	ExecutionPrice fixedpoint.Fixed `json:"executionPrice,omitempty"`
+	Partial        bool             `json:"partial,omitempty"`
 }
 
 // Funding describes a funding payment applied to a position.
