@@ -13,6 +13,8 @@
 // refusing the event) for anyone else's — the same event still carries
 // price/quantity/symbol data other consumers (market-wide depth/ticker
 // listeners) may legitimately want, just not whose order it was.
+// Private funding payments are an exception: the hub only sends them to
+// the authenticated account, never as a redacted public message.
 package wsauth
 
 import (

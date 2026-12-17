@@ -28,10 +28,10 @@ type client struct {
 	sendCh   chan []byte
 	overflow atomic.Bool
 	// accountID is the verified session's UserID (see wsauth), or "" for an
-	// unauthenticated connection. Used only to decide whether this specific
-	// client may see an event's real AccountID instead of a redacted one —
-	// see hub.go's broadcast/redactAccountID.
+	// unauthenticated connection. The funding stream additionally requires
+	// that the owner session has not expired.
 	accountID string
+	authUntil time.Time
 
 	// mu guards the subscription set below. The hub's broadcast loops iterate
 	// clients under the hub lock; per-client subscription changes arrive from

@@ -76,9 +76,8 @@ type Hub struct {
 }
 
 // NewHub creates a Hub that reads events from eventCh. auth may be nil (or
-// its zero value/disabled), in which case every connection is treated as
-// unauthenticated — every AccountID is redacted for every client, which is
-// the safe default rather than a hard failure.
+// its zero value/disabled), in which case all connections are anonymous:
+// public events redact account IDs and private funding events are omitted.
 func NewHub(eventCh <-chan *models.Event, auth *wsauth.Verifier) *Hub {
 	return &Hub{
 		clients: make(map[*client]struct{}),
@@ -120,8 +119,8 @@ func (h *Hub) ClientCount() int {
 // An optional ?token=<session JWT> query param identifies which account this
 // connection belongs to (verified against the same secret Dex-Backend issued
 // it with) — see wsauth and broadcast's redaction. A missing or invalid token
-// is NOT an error: the connection still succeeds, just with every account's
-// AccountID redacted from what it receives, same as before this existed.
+// is NOT an error: the connection still succeeds with only public events
+// and redacted AccountID values.
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -129,14 +128,19 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	accountID := ""
+	var authUntil time.Time
 	if h.auth != nil && h.auth.Enabled() {
 		if token := r.URL.Query().Get("token"); token != "" {
 			if claims, err := h.auth.Verify(token); err == nil {
 				accountID = claims.UserID
+				if claims.ExpiresAt != nil {
+					authUntil = claims.ExpiresAt.Time
+				}
 			}
 		}
 	}
 	c := newClient(conn, accountID)
+	c.authUntil = authUntil
 	h.register(c)
 	go c.writePump()
 	go h.readPump(c)
@@ -147,16 +151,30 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 // readPump) only receives events for its subscribed "symbol|market" streams;
 // clients with no subscriptions get the legacy full broadcast.
 //
-// AccountID redaction: /ws has no per-client access control, so an event
-// naming an account (order/liquidation/funding/realized-PnL/margin-call) is
-// only sent with that field intact to a connection that authenticated AS
-// that account (see wsauth) — every other connection gets the same event
-// with AccountID blanked out. This used to leak every account's trading
-// activity to any visitor with the page open, no login required. The
-// redacted payload is the common case (marshaled once, sent to everyone);
-// the full payload is only additionally marshaled and sent if the owning
-// account happens to be connected right now.
+// Public events preserve the legacy account ID redaction. Funding payments
+// are not market data: neither their amount nor their occurrence should be
+// sent to anyone except their authenticated owner.
 func (h *Hub) broadcast(evt *models.Event) {
+	if evt.Type == models.EventFunding || evt.Funding != nil {
+		if evt.Type != models.EventFunding || evt.Funding == nil || evt.Funding.AccountID == "" {
+			return
+		}
+		payload, err := json.Marshal(evt)
+		if err != nil {
+			return
+		}
+		now := time.Now()
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		for c := range h.clients {
+			if c.accountID == evt.Funding.AccountID && now.Before(c.authUntil) {
+				// Private history covers all of this user's instruments,
+				// independent of their public market subscriptions.
+				c.send(payload)
+			}
+		}
+		return
+	}
 	redacted, ownerID := redactAccountID(evt)
 	redactedPayload, err := json.Marshal(redacted)
 	if err != nil {
@@ -202,12 +220,6 @@ func redactAccountID(evt *models.Event) (*models.Event, string) {
 		l := *evt.Liquidation
 		l.AccountID = ""
 		out.Liquidation = &l
-		return &out, id
-	case evt.Funding != nil:
-		id := evt.Funding.AccountID
-		f := *evt.Funding
-		f.AccountID = ""
-		out.Funding = &f
 		return &out, id
 	case evt.RealizedPnl != nil:
 		id := evt.RealizedPnl.AccountID
