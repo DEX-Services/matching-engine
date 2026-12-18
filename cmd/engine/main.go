@@ -757,6 +757,10 @@ func main() {
 	mux.HandleFunc("/cancel", requireEngineServiceAuth(withPersist(cancelHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 	}))))
+	mux.HandleFunc("/amend", requireEngineServiceAuth(withPersist(amendHandler(submitDeps{
+		reg: reg, ledger: ledger, backend: backend, symbolRegistry: symbolRegistry,
+		futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
+	}))))
 	// Internal market-maker batch replacement. Unlike /order and /cancel this
 	// route installs a full passive ladder in one engine command.
 	mux.HandleFunc("/market-maker/replace", requireEngineServiceAuth(withPersist(marketMakerReplaceHandler(submitDeps{

@@ -64,8 +64,15 @@ func (b *Book) Restore(orders []*models.Order) error {
 	}
 	sorted := append([]*models.Order(nil), orders...)
 	sort.SliceStable(sorted, func(i, j int) bool {
-		if !sorted[i].CreatedAt.Equal(sorted[j].CreatedAt) {
-			return sorted[i].CreatedAt.Before(sorted[j].CreatedAt)
+		a, z := sorted[i].CreatedAt, sorted[j].CreatedAt
+		if !sorted[i].PriorityAt.IsZero() {
+			a = sorted[i].PriorityAt
+		}
+		if !sorted[j].PriorityAt.IsZero() {
+			z = sorted[j].PriorityAt
+		}
+		if !a.Equal(z) {
+			return a.Before(z)
 		}
 		return sorted[i].ID < sorted[j].ID
 	})

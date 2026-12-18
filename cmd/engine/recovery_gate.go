@@ -19,6 +19,7 @@ const overrideAccept = "I_ACCEPT_UNVERIFIED_ORDERS_AND_POSITIONS"
 // a known order can always be reduced.
 var tradePaths = map[string]bool{
 	"/order":                true,
+	"/amend":                true,
 	"/spot-budget-buy":      true,
 	"/attached-order":       true,
 	"/market-maker/replace": true,

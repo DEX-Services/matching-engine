@@ -9,6 +9,7 @@ type EventType string
 const (
 	EventOrderAccepted  EventType = "ORDER_ACCEPTED"
 	EventOrderOpen      EventType = "ORDER_OPEN"
+	EventOrderAmended   EventType = "ORDER_AMENDED"
 	EventOrderFilled    EventType = "ORDER_FILLED"
 	EventOrderPartial   EventType = "ORDER_PARTIALLY_FILLED"
 	EventOrderCancelled EventType = "ORDER_CANCELLED"

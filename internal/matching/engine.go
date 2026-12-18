@@ -25,6 +25,7 @@ const (
 	reqSubmit reqKind = iota
 	reqCancel
 	reqModify
+	reqAmendPassive
 	reqAllOrders
 	reqOrderByID
 	reqDepth
@@ -72,18 +73,20 @@ func (e *Engine) collectState(trades []*models.Trade) {
 }
 
 type request struct {
-	kind        reqKind
-	order       *models.Order    // reqSubmit
-	orderID     string           // reqCancel / reqModify
-	newPrice    fixedpoint.Fixed // reqModify
-	newQty      fixedpoint.Fixed // reqModify
-	levels      int              // reqDepth
-	account     string           // reqReplaceAccountOrders
-	orders      []*models.Order  // reqReplaceAccountOrders
-	snapshot    bool             // reqSubmit: also populate result.orderSnapshot
-	markPrice   fixedpoint.Fixed // reqCheckMarkPriceTriggers
-	confirmSpot func([]*models.Order) error
-	resultCh    chan<- result
+	kind         reqKind
+	order        *models.Order    // reqSubmit
+	orderID      string           // reqCancel / reqModify
+	newPrice     fixedpoint.Fixed // reqModify
+	newQty       fixedpoint.Fixed // reqModify
+	levels       int              // reqDepth
+	account      string           // reqReplaceAccountOrders
+	orders       []*models.Order  // reqReplaceAccountOrders
+	snapshot     bool             // reqSubmit: also populate result.orderSnapshot
+	markPrice    fixedpoint.Fixed // reqCheckMarkPriceTriggers
+	confirmSpot  func([]*models.Order) error
+	amend        orderbook.PassiveAmend
+	confirmAmend func(*models.Order, *models.Order) error
+	resultCh     chan<- result
 }
 
 type result struct {
@@ -302,6 +305,16 @@ func (e *Engine) Modify(orderID string, newPrice, newQty fixedpoint.Fixed) (*mod
 	return r.order, r.trades, r.err
 }
 
+// AmendPassive serializes validation, reservation and the same-ID mutation
+// with fills and cancels on this symbol.
+func (e *Engine) AmendPassive(a orderbook.PassiveAmend, confirm func(*models.Order, *models.Order) error) (*models.Order, error) {
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqAmendPassive, amend: a, confirmAmend: confirm, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.order, r.err
+}
+
 // CheckMarkPriceTriggers evaluates every resting stop order (this is how
 // futures TP/SL legs rest on the book, alongside manually-placed stops)
 // against markPrice, activating any whose trigger level has been crossed —
@@ -471,6 +484,8 @@ func (e *Engine) handle(req request) {
 			if o, found := e.book.OrderByID(req.orderID); found {
 				account = o.AccountID
 			}
+		case reqAmendPassive:
+			account = req.amend.Account
 		case reqReplaceAccountOrders:
 			account = req.account
 		}
@@ -550,6 +565,17 @@ func (e *Engine) handle(req request) {
 			if errors.As(err, &sf) {
 				e.postProcessAndCancel(order, trades, cancelled, sf)
 			}
+		}
+
+	case reqAmendPassive:
+		if e.halted.Load() {
+			res.err = orderbook.ErrBookHalted
+			break
+		}
+		var changed bool
+		res.order, changed, res.err = e.book.AmendPassive(req.amend, req.confirmAmend)
+		if changed {
+			e.publishEvent(models.EventOrderAmended, res.order, nil)
 		}
 
 	case reqCheckMarkPriceTriggers:
@@ -680,7 +706,7 @@ func (e *Engine) handle(req request) {
 		res.err = e.book.Restore(req.orders)
 	}
 	switch req.kind {
-	case reqSubmit, reqCancel, reqModify, reqCheckMarkPriceTriggers, reqReplaceAccountOrders, reqProtection:
+	case reqSubmit, reqCancel, reqModify, reqAmendPassive, reqCheckMarkPriceTriggers, reqReplaceAccountOrders, reqProtection:
 		e.collectState(res.trades)
 	}
 	req.resultCh <- res

@@ -1,6 +1,10 @@
 package main
 
-import "github.com/dex/matching-engine/internal/models"
+import (
+	"time"
+
+	"github.com/dex/matching-engine/internal/models"
+)
 
 // DepthLevel is one aggregated price level in an order book snapshot.
 type DepthLevel struct {
@@ -73,6 +77,7 @@ type OpenOrderDTO struct {
 	Qty           string `json:"qty"`
 	Filled        string `json:"filled"`
 	Status        string `json:"status"`
+	AmendVersion  string `json:"amendVersion,omitempty"`
 	// GroupID/GroupRole are set only for a take-profit or stop-loss leg
 	// belonging to an attached order group (see internal/attached), so the
 	// frontend can show its TP/SL lifecycle instead of listing it as an
@@ -95,6 +100,10 @@ func openOrderDTO(o *models.Order) OpenOrderDTO {
 	}
 	if o.Type == models.Stop {
 		dto.StopPrice = o.StopPrice.String()
+	}
+	if o.Market == models.Spot && o.Type == models.Limit && o.SpotHold != nil &&
+		!dto.HasProtection && !o.ReduceOnly && !o.IsMarketMaker && !o.UpdatedAt.IsZero() {
+		dto.AmendVersion = o.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return dto
 }

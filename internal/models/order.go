@@ -148,6 +148,8 @@ type Order struct {
 	Status    OrderStatus `json:"status"`
 	CreatedAt time.Time   `json:"createdAt"`
 	UpdatedAt time.Time   `json:"updatedAt"`
+	// PriorityAt is set when a same-ID amendment forfeits time priority.
+	PriorityAt time.Time `json:"priorityAt,omitzero"`
 
 	// Stop price for stop orders; zero otherwise.
 	StopPrice fixedpoint.Fixed `json:"stopPrice,omitempty"`

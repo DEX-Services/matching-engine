@@ -406,7 +406,7 @@ func eventStmts(evt *models.Event) ([]eventStmt, error) {
 		sql: `INSERT INTO events (symbol, market, sequence_number, type, payload)
 		      VALUES ($1, $2, $3, $4, $5)
 		      ON CONFLICT (symbol, sequence_number) DO NOTHING`,
-		args: []any{evt.Symbol, evt.Market, evt.SequenceNumber, string(evt.Type), payload},
+		args: []any{evt.Symbol, evt.Market, evt.SequenceNumber, string(evt.Type), string(payload)},
 	})
 
 	// Upsert order if the event carries one.
@@ -417,10 +417,13 @@ func eventStmts(evt *models.Event) ([]eventStmt, error) {
 			                    time_in_force, price, quantity, filled, status, reject_reason, created_at, updated_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 			ON CONFLICT (id) DO UPDATE SET
+			    price         = EXCLUDED.price,
+			    quantity      = EXCLUDED.quantity,
 			    filled        = EXCLUDED.filled,
 			    status        = EXCLUDED.status,
 			    reject_reason = EXCLUDED.reject_reason,
-			    updated_at    = EXCLUDED.updated_at`,
+			    updated_at    = EXCLUDED.updated_at
+			 WHERE orders.updated_at <= EXCLUDED.updated_at`,
 			args: []any{o.ID, o.ClientOrderID, o.AccountID, o.Symbol, string(o.Market),
 				string(o.Side), string(o.Type), string(o.TimeInForce),
 				o.Price.ToDecimal(), o.Quantity.ToDecimal(), o.Filled.ToDecimal(), string(o.Status), nullableString(o.RejectReason), o.CreatedAt, o.UpdatedAt},
