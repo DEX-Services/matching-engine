@@ -264,10 +264,12 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, err
 		}
 		l.buyerProtection.Quantity = f.openedProtectionQuantity(t.BuyOrder, symbol, models.Buy, t.Quantity)
-		if err := f.applyFill(tx, t.ID, t.BuyOrder, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, l.buyerFee); err != nil {
+		buyerFee, err := f.applyFill(tx, t.ID, t.BuyOrder, symbol, l.quote, models.Buy, t.Quantity, t.Price, l.buyerLeverage, l.buyerMarginMode, l.buyerFee)
+		if err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply buyer fill: %w", err)
 		}
+		l.buyerFee = buyerFee
 		if l.buyerProtection.Quantity.IsPositive() {
 			l.buyerProtection.Generation = f.position(buyerID, symbol).ReduceOnlyGeneration()
 		}
@@ -279,10 +281,12 @@ func (f *FuturesSettlement) SettleBatch(trades []*models.Trade) (int, error) {
 			return i, err
 		}
 		l.sellerProtection.Quantity = f.openedProtectionQuantity(t.SellOrder, symbol, models.Sell, t.Quantity)
-		if err := f.applyFill(tx, t.ID, t.SellOrder, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, l.sellerFee); err != nil {
+		sellerFee, err := f.applyFill(tx, t.ID, t.SellOrder, symbol, l.quote, models.Sell, t.Quantity, t.Price, l.sellerLeverage, l.sellerMarginMode, l.sellerFee)
+		if err != nil {
 			snapshot.rollback(tx.txn)
 			return i, fmt.Errorf("futures: apply seller fill: %w", err)
 		}
+		l.sellerFee = sellerFee
 		if l.sellerProtection.Quantity.IsPositive() {
 			l.sellerProtection.Generation = f.position(sellerID, symbol).ReduceOnlyGeneration()
 		}
@@ -523,12 +527,14 @@ func (s *settlementSnapshot) rollback(txn *risk.Txn) {
 // applyFill realizes closing equity, then charges the fee from funds that
 // are actually spendable. Only this order's hold can be freed or spent on
 // newly posted margin; an unrelated reservation is never a fee source.
+// Returns the amount actually collected, which can be less than the
+// calculated penalty on a collateral-solvent isolated forced close.
 func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *models.Order, symbol, quoteAsset string, side models.OrderSide,
-	qty, price fixedpoint.Fixed, leverage int, marginMode string, fee fixedpoint.Fixed) error {
+	qty, price fixedpoint.Fixed, leverage int, marginMode string, fee fixedpoint.Fixed) (fixedpoint.Fixed, error) {
 	accountID := order.AccountID
 	existing := f.position(accountID, symbol)
 	if existing != nil && existing.Side == side && !sameOpeningTerms(existing, marginMode, leverage) {
-		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures position uses different margin mode or leverage; close it before changing those terms"}
+		return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures position uses different margin mode or leverage; close it before changing those terms"}
 	}
 	closeQty := fixedpoint.Zero
 	if existing != nil && existing.Side != side {
@@ -536,23 +542,40 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 	}
 	openQty := qty.Sub(closeQty)
 	if openQty.IsPositive() && f.liquidationHeld(accountID, symbol) {
-		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures liquidation is pending; only reducing existing exposure is allowed"}
+		return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures liquidation is pending; only reducing existing exposure is allowed"}
+	}
+	if closeQty.IsPositive() && order.InternalLiquidation && !existing.IsCrossMargin() {
+		released, pnl := closingTerms(existing, closeQty, price)
+		net := released.Add(pnl)
+		// Preserve the forced-close bad-debt guard. Forgoing some or all
+		// of the penalty cannot fund a trading loss beyond the collateral.
+		if net.IsNegative() {
+			return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "isolated liquidation cannot cover its loss from posted collateral"}
+		}
+		// Do not fund this fee with available funds, remaining position
+		// margin, or other holds. The matching journal routes only the
+		// actual collectible amount, at the wallet's precision.
+		collected, err := toWalletPrecision(fixedpoint.Min(fee, net))
+		if err != nil {
+			return 0, err
+		}
+		fee = collected
 	}
 	margin := risk.MarginRequired(price.Mul(openQty), leverage)
 	if openQty.IsPositive() && !margin.IsPositive() {
-		return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures fill is below the minimum margin precision"}
+		return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "futures fill is below the minimum margin precision"}
 	}
 
 	if order.FuturesHold != nil {
 		if err := tx.applyFuturesHold(order, quoteAsset, qty, margin, fee); err != nil {
-			return err
+			return 0, err
 		}
 	} else if margin.IsPositive() {
 		// Compatibility for old, already-resting orders written before
 		// the order-specific hold was introduced. New orders always
 		// carry their own hold, and reduce-only orders never post margin.
 		if err := tx.debit(f.ledger, accountID, models.Futures, quoteAsset, margin); err != nil {
-			return err
+			return 0, err
 		}
 		if tx.isJournaled() {
 			tx.legs = append(tx.legs, backendclient.FillLeg{UserID: accountID, Market: string(models.Futures), Asset: quoteAsset, Op: "settle_locked", Amount: backendclient.ToRawUnits(margin)})
@@ -560,24 +583,16 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 	}
 
 	if closeQty.IsPositive() {
-		if order.InternalLiquidation && !existing.IsCrossMargin() {
-			released := existing.Margin.Mul(closeQty).Div(existing.Size)
-			pnl := existing.PnL(price).Mul(closeQty).Div(existing.Size)
-			net := released.Add(pnl)
-			if net.LessThan(fee) {
-				return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "isolated liquidation cannot cover its loss and penalty from posted collateral"}
-			}
-		}
 		if err := f.closePortion(tx, tradeID, accountID, symbol, quoteAsset, price, closeQty, order.InternalLiquidation); err != nil {
 			if errors.Is(err, risk.ErrUnreservedBalance) {
-				return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the realized futures loss"}
+				return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the realized futures loss"}
 			}
-			return err
+			return 0, err
 		}
 	}
 	if fee.IsPositive() {
 		if err := tx.txn.DebitAvailable(accountID, models.Futures, quoteAsset, fee); err != nil {
-			return &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the futures fee"}
+			return 0, &models.FuturesCapacityUnavailable{OrderID: order.ID, Reason: "insufficient available funds for the futures fee"}
 		}
 		category := "futures"
 		if order.InternalLiquidation {
@@ -591,7 +606,18 @@ func (f *FuturesSettlement) applyFill(tx *settleTx, tradeID string, order *model
 	if openQty.IsPositive() {
 		f.updatePosition(accountID, symbol, side, openQty, price, margin, leverage, marginMode)
 	}
-	return nil
+	return fee, nil
+}
+
+func closingTerms(p *Position, qty, price fixedpoint.Fixed) (released, pnl fixedpoint.Fixed) {
+	return p.Margin.Mul(qty).Div(p.Size), p.PnL(price).Mul(qty).Div(p.Size)
+}
+
+// toWalletPrecision keeps the debit, credit and reported fee at the exact
+// integer precision supported by Dex-Backend. In particular, a positive
+// sub-unit fee must not produce a wallet leg with amount "0".
+func toWalletPrecision(amount fixedpoint.Fixed) (fixedpoint.Fixed, error) {
+	return backendclient.FromRawUnits(backendclient.ToRawUnits(amount))
 }
 
 // closePortion realizes PnL and releases a proportional slice of margin for
@@ -609,8 +635,7 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 		return nil
 	}
 
-	pnl := pos.PnL(price).Mul(closeQty).Div(pos.Size)
-	releaseMargin := pos.Margin.Mul(closeQty).Div(pos.Size)
+	releaseMargin, pnl := closingTerms(pos, closeQty, price)
 	crossMargin := pos.IsCrossMargin()
 
 	pos.Size = pos.Size.Sub(closeQty)
@@ -622,7 +647,18 @@ func (f *FuturesSettlement) closePortion(tx *settleTx, tradeID, accountID, symbo
 	f.touchPosition(key)
 	f.mu.Unlock()
 
-	if err := f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin); err != nil {
+	if isLiquidation && !crossMargin {
+		// applyFill has already proved this slice is not insolvent. Mirror
+		// exactly the credit the wallet can store, so a fee never uses
+		// another source of collateral, even across multiple partial fills.
+		credit, err := toWalletPrecision(releaseMargin.Add(pnl))
+		if err != nil {
+			return err
+		}
+		if err := f.applyRealizedSettlement(tx, tradeID, accountID, quoteAsset, credit); err != nil {
+			return err
+		}
+	} else if err := f.realizeAndCredit(tx, tradeID, accountID, quoteAsset, releaseMargin, pnl, !crossMargin); err != nil {
 		return err
 	}
 
@@ -666,6 +702,10 @@ func (f *FuturesSettlement) realizeAndCredit(tx *settleTx, tradeID, accountID, q
 			"margin", margin, "pnl", pnl, "shortfall", settlement.Neg())
 		settlement = fixedpoint.Zero
 	}
+	return f.applyRealizedSettlement(tx, tradeID, accountID, quoteAsset, settlement)
+}
+
+func (f *FuturesSettlement) applyRealizedSettlement(tx *settleTx, tradeID, accountID, quoteAsset string, settlement fixedpoint.Fixed) error {
 	if settlement.IsPositive() {
 		if err := tx.credit(f.ledger, accountID, models.Futures, quoteAsset, settlement); err != nil {
 			return fmt.Errorf("realize pnl credit: %w", err)
