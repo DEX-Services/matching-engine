@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 
 	"github.com/dex/matching-engine/internal/config"
@@ -17,7 +19,7 @@ import (
 // previously inlined in the handler only; both surfaces must return identical
 // fields (mark price, futures index/funding preview, real fee/MMR config) so
 // the frontend can consume either interchangeably.
-func buildTickerResponse(mdSvc *marketdata.Service, symbols *config.Registry, sym string, mkt models.MarketType) (*TickerResponse, error) {
+func buildTickerResponse(mdSvc *marketdata.Service, symbols *config.Registry, sym string, mkt models.MarketType, interest map[string]string) (*TickerResponse, error) {
 	ticker, err := mdSvc.Ticker(sym, mkt)
 	if err != nil {
 		return nil, err
@@ -32,6 +34,13 @@ func buildTickerResponse(mdSvc *marketdata.Service, symbols *config.Registry, sy
 		resp.MakerFeePct = cfg.MakerFee.Mul(fixedpoint.FromInt64(100)).String()
 		resp.TakerFeePct = cfg.TakerFee.Mul(fixedpoint.FromInt64(100)).String()
 		if mkt == models.Futures {
+			if interest != nil {
+				value, exists := interest[ticker.Symbol]
+				if !exists {
+					value = "0"
+				}
+				resp.OpenInterestQuantity = value
+			}
 			resp.MaintenanceMarginRatePct = cfg.MaintenanceMarginRate.Mul(fixedpoint.FromInt64(100)).String()
 			if cfg.UnderlyingSymbol != "" {
 				if indexTicker, ierr := mdSvc.Ticker(cfg.UnderlyingSymbol, models.Spot); ierr == nil && indexTicker.MarkPrice.IsPositive() {
@@ -70,10 +79,45 @@ type TickerUpdate struct {
 // bytes out to every connected client, so per-client cost is a single socket
 // write regardless of how many markets exist. Frames are skipped entirely
 // when no client is connected.
-func runTickerBroadcaster(mdSvc *marketdata.Service, symbols *config.Registry, hub *ws.Hub, every time.Duration) {
+type openInterestFrame struct {
+	quantities map[string]string
+	at         time.Time
+}
+type openInterestFeed struct {
+	current atomic.Pointer[openInterestFrame]
+	ready   func() bool
+	capture func() map[string]string
+}
+
+func (f *openInterestFeed) refresh() {
+	var quantities map[string]string
+	if f.ready() {
+		quantities = f.capture()
+	}
+	f.current.Store(&openInterestFrame{quantities: quantities, at: time.Now()})
+}
+func (f *openInterestFeed) values() map[string]string {
+	if !f.ready() {
+		return nil
+	}
+	latest := f.current.Load()
+	if latest == nil || time.Since(latest.at) > 3*time.Second {
+		return nil
+	}
+	return latest.quantities
+}
+
+func runTickerBroadcaster(ctx context.Context, mdSvc *marketdata.Service, symbols *config.Registry, hub *ws.Hub, every time.Duration, interest *openInterestFeed) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		interest.refresh()
+		quantities := interest.values()
 		if hub.ClientCount() == 0 {
 			continue
 		}
@@ -83,7 +127,7 @@ func runTickerBroadcaster(mdSvc *marketdata.Service, symbols *config.Registry, h
 		}
 		tickers := make([]TickerResponse, 0, len(keys))
 		for _, k := range keys {
-			resp, err := buildTickerResponse(mdSvc, symbols, k.Symbol, k.Market)
+			resp, err := buildTickerResponse(mdSvc, symbols, k.Symbol, k.Market, quantities)
 			if err != nil {
 				// A book vanishing between Symbols() and Ticker() is
 				// benign (unregister race); skip it for this frame.

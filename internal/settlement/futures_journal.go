@@ -215,8 +215,10 @@ func (f *FuturesSettlement) journalAbort(effectID string, accounts []string, cau
 // leaving the in-memory ledger and backend silently diverged.
 func (f *FuturesSettlement) finalizeFill(effectID string, accounts []string, legs []backendclient.FillLeg, fees []backendclient.FillFee) {
 	f.finalizers.Add(1)
+	f.openInterestPending.Add(1)
 	go func() {
 		defer f.finalizers.Done()
+		defer f.openInterestPending.Add(-1)
 		err := f.sendFill(effectID, legs, fees)
 		if err == nil {
 			f.markApplied(effectID, accounts)

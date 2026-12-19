@@ -575,7 +575,18 @@ func main() {
 	// fanned out to every connected WebSocket client (see ticker.go). This
 	// is what lets the trade UI drop its per-second /ticker and 5s
 	// per-market /market-summary polling without losing its 1s cadence.
-	go runTickerBroadcaster(mdSvc, symbolRegistry, hub, time.Second)
+	openInterest := &openInterestFeed{
+		ready: func() bool {
+			return recovery.ready.Load() && recovery.tradingOpen() && (!recovery.requireProof || recovery.verified.Load())
+		},
+		capture: func() map[string]string {
+			if len(holds.List()) != 0 {
+				return nil
+			}
+			return futuresSettlement.OpenInterestSnapshot()
+		},
+	}
+	go runTickerBroadcaster(ctx, mdSvc, symbolRegistry, hub, time.Second, openInterest)
 	mux.HandleFunc("/ws", hub.ServeWS)
 	// /markets is the authoritative executable-market catalogue. It contains
 	// only the five engines registered above; the frontend may continue to
@@ -596,7 +607,7 @@ func main() {
 		mkt := models.MarketType(r.URL.Query().Get("market"))
 		// Shares its body with the periodic TICKER WS frame (see ticker.go)
 		// so the HTTP fallback and the push stream can never drift apart.
-		resp, err := buildTickerResponse(mdSvc, symbolRegistry, sym, mkt)
+		resp, err := buildTickerResponse(mdSvc, symbolRegistry, sym, mkt, openInterest.values())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

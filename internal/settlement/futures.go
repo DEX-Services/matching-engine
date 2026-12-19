@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -104,11 +105,12 @@ type FuturesSettlement struct {
 	posVer           uint64
 	liquidationHolds map[string]map[string]bool // account → symbol → cross; guarded by mu
 
-	journal     *settlejournal.Store // nil disables journaling (legacy per-effect path)
-	blockedMu   sync.Mutex
-	blocked     map[string]struct{} // accounts refused until their outcome is reconciled
-	restartHeld map[string]struct{} // forced fills rolled back locally; require state repair
-	finalizers  sync.WaitGroup
+	journal             *settlejournal.Store // nil disables journaling (legacy per-effect path)
+	blockedMu           sync.Mutex
+	blocked             map[string]struct{} // accounts refused until their outcome is reconciled
+	restartHeld         map[string]struct{} // forced fills rolled back locally; require state repair
+	finalizers          sync.WaitGroup
+	openInterestPending atomic.Int64 // journal effects not yet confirmed
 }
 
 // NewFuturesSettlement creates a FuturesSettlement backed by the given ledger.

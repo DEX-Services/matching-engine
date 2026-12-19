@@ -285,11 +285,13 @@ type OptionChainResponse struct {
 // track rolling windows; the frontend gets those from the price-fetcher's
 // Redis-backed index feed instead (see bots' /index/{base} endpoint).
 type TickerResponse struct {
-	Symbol   string `json:"symbol"`
-	Market   string `json:"market"`
-	BestBid  string `json:"bestBid"`
-	BestAsk  string `json:"bestAsk"`
-	MidPrice string `json:"midPrice"`
+	// Futures-only matched position size, in base units. Empty is unavailable.
+	OpenInterestQuantity string `json:"openInterestQuantity,omitempty"`
+	Symbol               string `json:"symbol"`
+	Market               string `json:"market"`
+	BestBid              string `json:"bestBid"`
+	BestAsk              string `json:"bestAsk"`
+	MidPrice             string `json:"midPrice"`
 	// MarkPrice is the blended price liquidation and funding are computed
 	// against — order-book mid for spot, exchange-standard blend for
 	// futures. Equal to MidPrice for markets where no separate blend exists.
