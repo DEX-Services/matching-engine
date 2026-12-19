@@ -56,6 +56,15 @@ func (t *settleTx) applyFuturesHold(o *models.Order, asset string, qty, margin, 
 	return nil
 }
 
+// MaxOrderFeeRate reserves the ordinary worst-case fee only for a paying
+// order. The official desk still has to reserve the full initial margin.
+func (f *FuturesSettlement) MaxOrderFeeRate(o *models.Order) fixedpoint.Fixed {
+	if o.TradingFeeExemptMarketMaker() {
+		return 0
+	}
+	return f.MaxFeeRate(o.Symbol, o.AccountID)
+}
+
 // MaxFeeRate conservatively reserves either maker or taker fees. The exact
 // fill still uses the account's tier and role at settlement.
 func (f *FuturesSettlement) MaxFeeRate(symbol, accountID string) fixedpoint.Fixed {

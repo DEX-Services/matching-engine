@@ -183,14 +183,16 @@ func (d submitDeps) initSpotHold(o *models.Order) error {
 		return nil
 	}
 	var maker, taker fixedpoint.Fixed
-	if d.spotFeeSnapshot != nil {
-		rates, err := d.spotFeeSnapshot()
-		if err != nil || rates == nil {
-			return settlement.ErrSpotFeesUnavailable
+	if !o.TradingFeeExemptMarketMaker() {
+		if d.spotFeeSnapshot != nil {
+			rates, err := d.spotFeeSnapshot()
+			if err != nil || rates == nil {
+				return settlement.ErrSpotFeesUnavailable
+			}
+			maker, taker = rates(o.AccountID)
+		} else if d.spotFees != nil {
+			maker, taker = d.spotFees(o.Symbol, models.Spot, o.AccountID)
 		}
-		maker, taker = rates(o.AccountID)
-	} else if d.spotFees != nil {
-		maker, taker = d.spotFees(o.Symbol, models.Spot, o.AccountID)
 	}
 	if o.ReduceOnly && o.GroupID != "" {
 		return nil
@@ -271,7 +273,10 @@ func prepareBudgetOrder(d submitDeps, o *models.Order) error {
 	if pos := d.futuresSettlement.GetPosition(o.AccountID, o.Symbol); pos != nil && pos.Side != o.Side {
 		return errors.New("budget orders cannot reduce or flip an open position; use a quantity order")
 	}
-	o.BudgetFeeRate = d.futuresSettlement.TakerFeeRate(o.Symbol, o.AccountID)
+	o.BudgetFeeRate = 0
+	if !o.TradingFeeExemptMarketMaker() {
+		o.BudgetFeeRate = d.futuresSettlement.TakerFeeRate(o.Symbol, o.AccountID)
+	}
 	o.BudgetLotSize = cfg.LotSize
 	return nil
 }
@@ -693,7 +698,7 @@ func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.O
 		if err := d.futuresSettlement.ResolveOpeningTerms(o); err != nil {
 			return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, err)
 		}
-		o.FuturesHold = &models.FuturesOrderHold{FeeRate: d.futuresSettlement.MaxFeeRate(o.Symbol, o.AccountID)}
+		o.FuturesHold = &models.FuturesOrderHold{FeeRate: d.futuresSettlement.MaxOrderFeeRate(o)}
 	}
 	if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
 		return rejectPipeline(d, o, err.Error(), http.StatusBadRequest, fmt.Errorf("invalid order: %w", err))

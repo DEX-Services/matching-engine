@@ -118,18 +118,25 @@ func (s *SpotSettlement) prepareLegsFor(trade *models.Trade, snapshot SpotFeeRat
 	sellerID := trade.SellOrder.AccountID
 
 	// Resolve fees. Maker fee applies to the resting side, taker to the aggressor.
-	makerAccountID, takerAccountID := sellerID, buyerID
+	maker, taker := trade.SellOrder, trade.BuyOrder
 	if trade.MakerSide == models.Buy {
-		makerAccountID, takerAccountID = buyerID, sellerID
+		maker, taker = trade.BuyOrder, trade.SellOrder
 	}
 	var makerFee, takerFee fixedpoint.Fixed
 	var makerRate, takerRate fixedpoint.Fixed
-	if snapshot != nil {
-		makerRate, _ = snapshot(makerAccountID)
-		_, takerRate = snapshot(takerAccountID)
-	} else if s.fees != nil {
-		makerRate, _ = s.fees(trade.Symbol, trade.Market, makerAccountID)
-		_, takerRate = s.fees(trade.Symbol, trade.Market, takerAccountID)
+	lookup := snapshot
+	if lookup == nil && s.fees != nil {
+		lookup = func(accountID string) (fixedpoint.Fixed, fixedpoint.Fixed) {
+			return s.fees(trade.Symbol, trade.Market, accountID)
+		}
+	}
+	if lookup != nil {
+		if !maker.TradingFeeExemptMarketMaker() {
+			makerRate, _ = lookup(maker.AccountID)
+		}
+		if !taker.TradingFeeExemptMarketMaker() {
+			_, takerRate = lookup(taker.AccountID)
+		}
 	}
 	if trade.BuyOrder.SpotBudgetBuy {
 		if trade.TakerOrderID != trade.BuyOrder.ID || trade.MakerSide != models.Sell ||
@@ -138,7 +145,9 @@ func (s *SpotSettlement) prepareLegsFor(trade *models.Trade, snapshot SpotFeeRat
 		}
 		// Use the same authoritative admission snapshot throughout this IOC
 		// batch. A fee refresh must not change the arithmetic after planning.
-		takerRate = trade.BuyOrder.BudgetFeeRate
+		if !taker.TradingFeeExemptMarketMaker() {
+			takerRate = trade.BuyOrder.BudgetFeeRate
+		}
 		n, fee, ok := risk.SpotBudgetFillCost(trade.Price, trade.Quantity, takerRate)
 		if !ok || n != notional || !n.IsPositive() {
 			return spotLegs{}, errors.New("invalid Spot budget fill cost")

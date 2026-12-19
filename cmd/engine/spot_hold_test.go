@@ -146,7 +146,6 @@ func TestSpotLadderConfirmsBeforePublishing(t *testing.T) {
 			d, eng := spotHoldFixture(t)
 			d.mmAcctLocks = newMMAccountLocks()
 			n := fixedpoint.FromInt64
-			fx := fixedpoint.MustFromString
 			const desk = "mm:BI2X:spot"
 			require.NoError(t, d.ledger.Deposit(desk, models.Spot, "BI2XUSD", n(1000)))
 			require.NoError(t, d.ledger.Deposit(desk, models.Spot, "BI2X", n(5)))
@@ -165,15 +164,15 @@ func TestSpotLadderConfirmsBeforePublishing(t *testing.T) {
 			}
 			require.Equal(t, 200, replace(1, false).Code)
 			require.Len(t, eng.AllOrders(), 10)
-			require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+			require.Equal(t, n(485), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
 			require.Equal(t, n(5), d.ledger.Reserved(desk, models.Spot, "BI2X"))
 			old := eng.AllOrders()[0]
 			switch tc {
 			case "success":
 				submitHeld(t, d, heldSpotOrder("sell", models.Sell, models.Limit, 99, 1, 0))
-				require.Equal(t, fx("387.737"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Equal(t, n(386), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
 				require.Equal(t, 200, replace(1, false).Code)
-				require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Equal(t, n(485), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
 				require.Equal(t, 200, replace(0, true).Code)
 				require.Empty(t, eng.AllOrders())
 				require.Zero(t, d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
@@ -202,13 +201,13 @@ func TestSpotLadderConfirmsBeforePublishing(t *testing.T) {
 			case "unrelated lock":
 				require.NoError(t, d.ledger.Reserve(desk, models.Spot, "BI2XUSD", n(1)))
 				require.Equal(t, 409, replace(0, true).Code)
-				require.Equal(t, fx("488.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+				require.Equal(t, n(486), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
 				return
 			}
 			_, found := eng.OrderByID(old.ID)
 			require.True(t, found)
 			require.Len(t, eng.AllOrders(), 10)
-			require.Equal(t, fx("487.1825"), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
+			require.Equal(t, n(485), d.ledger.Reserved(desk, models.Spot, "BI2XUSD"))
 			require.Equal(t, n(5), d.ledger.Reserved(desk, models.Spot, "BI2X"))
 		})
 	}

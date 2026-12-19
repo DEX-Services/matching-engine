@@ -31,7 +31,8 @@ func spotBudgetRequest(q url.Values, name string) (*models.Order, error) {
 	}
 	return &models.Order{ID: uuid.NewString(), AccountID: account, ClientOrderID: q.Get("clientOrderId"),
 		Symbol: symbol, Market: models.Spot, Side: models.Buy, Type: models.Market, TimeInForce: models.IOCInForce,
-		Budget: budget, SpotBudgetBuy: true, Status: models.StatusPending, CreatedAt: time.Now()}, nil
+		Budget: budget, SpotBudgetBuy: true, Status: models.StatusPending, CreatedAt: time.Now(),
+		IsMarketMaker: models.IsMarketMakerAccount(account)}, nil
 }
 
 func prepareSpotBudget(d submitDeps, o *models.Order) (string, error) {
@@ -51,16 +52,18 @@ func prepareSpotBudget(d submitDeps, o *models.Order) (string, error) {
 	o.SpotBudgetMaxQty = cfg.MaxQuantity
 	o.SpotBudgetMinNotional = cfg.MinNotional
 	var rate fixedpoint.Fixed
-	if d.spotFeeSnapshot != nil {
-		rates, err := d.spotFeeSnapshot()
-		if err != nil || rates == nil {
+	if !o.TradingFeeExemptMarketMaker() {
+		if d.spotFeeSnapshot != nil {
+			rates, err := d.spotFeeSnapshot()
+			if err != nil || rates == nil {
+				return "", settlement.ErrSpotFeesUnavailable
+			}
+			_, rate = rates(o.AccountID)
+		} else if d.spotFees != nil {
+			_, rate = d.spotFees(o.Symbol, models.Spot, o.AccountID)
+		} else {
 			return "", settlement.ErrSpotFeesUnavailable
 		}
-		_, rate = rates(o.AccountID)
-	} else if d.spotFees != nil {
-		_, rate = d.spotFees(o.Symbol, models.Spot, o.AccountID)
-	} else {
-		return "", settlement.ErrSpotFeesUnavailable
 	}
 	if rate < 0 || rate >= fixedpoint.FromInt64(1) {
 		return "", settlement.ErrSpotFeesUnavailable

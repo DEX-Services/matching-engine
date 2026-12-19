@@ -276,6 +276,21 @@ func IsMarketMakerAccount(accountID string) bool {
 	return strings.HasPrefix(accountID, "mm:")
 }
 
+// TradingFeeExemptMarketMaker reports a platform-owned Spot/Futures order.
+// The engine sets IsMarketMaker on trusted order-entry paths and persists it
+// with the order. Bind that marker to the desk wallet for this specific
+// market and base asset: an event-routing flag or a bare mm: prefix is not
+// sufficient. Forced liquidation penalties are a separate policy.
+func (o *Order) TradingFeeExemptMarketMaker() bool {
+	if o == nil || !o.IsMarketMaker || o.InternalLiquidation ||
+		(o.Market != Spot && o.Market != Futures) {
+		return false
+	}
+	base, quote, ok := strings.Cut(o.Symbol, "-")
+	return ok && base != "" && quote != "" &&
+		o.AccountID == "mm:"+strings.ToUpper(base)+":"+strings.ToLower(string(o.Market))
+}
+
 // Copy isolates mutable hold and protection snapshots from the live book.
 func (o *Order) Copy() *Order {
 	if o == nil {

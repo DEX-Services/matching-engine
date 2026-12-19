@@ -163,19 +163,21 @@ func (f *FuturesSettlement) prepareLegs(trade *models.Trade) (futuresLegs, error
 	if err != nil {
 		return futuresLegs{}, err
 	}
-	buyerID := trade.BuyOrder.AccountID
-	sellerID := trade.SellOrder.AccountID
 	notional := trade.Price.Mul(trade.Quantity)
-	makerAccountID, takerAccountID := sellerID, buyerID
+	maker, taker := trade.SellOrder, trade.BuyOrder
 	if trade.MakerSide == models.Buy {
-		makerAccountID, takerAccountID = buyerID, sellerID
+		maker, taker = trade.BuyOrder, trade.SellOrder
 	}
 	var makerFee, takerFee fixedpoint.Fixed
 	if f.fees != nil {
-		makerRate, _ := f.fees(trade.Symbol, trade.Market, makerAccountID)
-		_, takerRate := f.fees(trade.Symbol, trade.Market, takerAccountID)
-		makerFee = notional.Mul(makerRate)
-		takerFee = notional.Mul(takerRate)
+		if !maker.TradingFeeExemptMarketMaker() {
+			makerRate, _ := f.fees(trade.Symbol, trade.Market, maker.AccountID)
+			makerFee = notional.Mul(makerRate)
+		}
+		if !taker.TradingFeeExemptMarketMaker() {
+			_, takerRate := f.fees(trade.Symbol, trade.Market, taker.AccountID)
+			takerFee = notional.Mul(takerRate)
+		}
 	}
 	buyerFee, sellerFee := takerFee, makerFee
 	if trade.MakerSide == models.Buy {

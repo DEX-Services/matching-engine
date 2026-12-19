@@ -125,7 +125,7 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
-				o.FuturesHold = &models.FuturesOrderHold{Price: o.Price, FeeRate: d.futuresSettlement.MaxFeeRate(o.Symbol, o.AccountID)}
+				o.FuturesHold = &models.FuturesOrderHold{Price: o.Price, FeeRate: d.futuresSettlement.MaxOrderFeeRate(o)}
 			}
 			if err := validateOrderConfig(d.symbolRegistry, o); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -171,7 +171,7 @@ func marketMakerReplaceHandler(d submitDeps) http.HandlerFunc {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			// Do not publish new fee-bearing Spot orders against the old wallet
+			// Do not publish new Spot orders against the old wallet
 			// lock, or replace that lock while its old quotes can still trade.
 			removed, accepted, err := eng.ReplaceSpotLadder(req.Account, orders, func(previous []*models.Order) error {
 				return d.swapSpotHolds(r, req, previous, targets)
