@@ -1,0 +1,344 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+	"time"
+
+	fp "github.com/dex/matching-engine/internal/fixedpoint"
+	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
+	"github.com/dex/matching-engine/internal/models"
+)
+
+type ownedFixtureDisk struct {
+	Orders                map[string]standardV2OwnedOrder
+	Placed                map[string]futuresV2Outcome
+	Cancels               map[string]standardV2CancelRecord
+	Applied               map[string]standardV2CommittedExecution
+	Commands              map[string]wallet.Command
+	Released, PositionRaw int64
+}
+type ownedFixture struct {
+	path  string
+	epoch futuresV2Scope
+	t     *testing.T
+	ownedFixtureDisk
+	proof                                   standardV2ExecutionCandidate
+	digest                                  string
+	releaseTooMuch, lostCancel, lostReserve bool
+}
+
+func newOwnedFixture(t *testing.T, path string, scope futuresV2Scope) *ownedFixture {
+	m := &ownedFixture{t: t, path: path, epoch: scope, ownedFixtureDisk: ownedFixtureDisk{Orders: map[string]standardV2OwnedOrder{}, Placed: map[string]futuresV2Outcome{}, Cancels: map[string]standardV2CancelRecord{}, Applied: map[string]standardV2CommittedExecution{}, Commands: map[string]wallet.Command{}}}
+	if raw, e := os.ReadFile(path); e == nil {
+		if e := json.Unmarshal(raw, &m.ownedFixtureDisk); e != nil {
+			t.Fatal(e)
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		t.Fatal(e)
+	}
+	return m
+}
+func (m *ownedFixture) save() error {
+	raw, e := json.Marshal(m.ownedFixtureDisk)
+	if e != nil {
+		return e
+	}
+	tmp := m.path + ".next"
+	if e = os.WriteFile(tmp, raw, 0600); e != nil {
+		return e
+	}
+	return os.Rename(tmp, m.path)
+}
+func (m *ownedFixture) AssertCurrent(_ context.Context, s futuresV2Scope) error {
+	if s != m.epoch {
+		return errV2LaneAuthority
+	}
+	return nil
+}
+func (m *ownedFixture) ReadBook(_ context.Context, s futuresV2Scope) (standardV2OwnedSnapshot, error) {
+	out := standardV2OwnedSnapshot{Scope: s}
+	for _, r := range m.Orders {
+		if r.Status == models.StatusPending {
+			out.UnresolvedEffects++
+		}
+		if restingFuturesV2(r.Status) {
+			out.Orders = append(out.Orders, r)
+		}
+	}
+	sort.Slice(out.Orders, func(i, j int) bool { return out.Orders[i].ID < out.Orders[j].ID })
+	return out, m.AssertCurrent(context.Background(), s)
+}
+func (m *ownedFixture) RecoverCutover(ctx context.Context, s futuresV2Scope) (standardV2CutoverCheckpoint, error) {
+	snap, e := m.ReadBook(ctx, s)
+	out := standardExecutionCheckpoint()
+	out.Scope = s
+	out.CanonicalBookDigest = standardV2Hash(snap.Orders)
+	return out, e
+}
+func (m *ownedFixture) AuthorizeGateway(_ context.Context, s futuresV2Scope, r futuresV2Request, proof string) error {
+	if s != m.epoch || proof != "local-account:"+r.Account {
+		return errV2LaneAuthority
+	}
+	return nil
+}
+func (m *ownedFixture) ReadPlacement(_ context.Context, s futuresV2Scope, id string) (futuresV2Outcome, bool, error) {
+	got, ok := m.Placed[id]
+	if ok {
+		got.Scope = s
+	} // new generation, original durable outcome
+	return got, ok, nil
+}
+func (m *ownedFixture) ReservePolicy(_ context.Context, s futuresV2Scope, r futuresV2Request) (standardV2ReservePolicy, error) {
+	// Synthetic risk only: 100 BI2XUSD price, 10x, exact cash atoms.
+	return standardV2ReservePolicy{ID: "fixture-isolated-v1", RiskRaw: int64(r.Qty) / 10, MaxPriceRaw: int64(r.Price)}, nil
+}
+func (m *ownedFixture) ReadOwnedOrder(_ context.Context, s futuresV2Scope, account, id string) (standardV2OwnedOrder, bool, error) {
+	// Deliberately give the matcher the row even for a wrong owner so its own
+	// output cannot leak or release another account's balance.
+	r, ok := m.Orders[id]
+	return r, ok, nil
+}
+func (m *ownedFixture) SealPlacement(_ context.Context, s futuresV2Scope, out futuresV2Outcome) (futuresV2Outcome, error) {
+	r, ok := m.Orders[out.OrderID]
+	if !ok || r.Filled != out.Filled || r.Place != out.Request {
+		return out, errV2LaneAuthority
+	}
+	if r.Status == models.StatusPending && out.Status == models.StatusOpen {
+		r.Status = out.Status
+	}
+	if r.Status != out.Status {
+		return out, errV2LaneAuthority
+	}
+	m.Orders[out.OrderID], m.Placed[out.OrderID] = r, out
+	return out, m.save()
+}
+func (m *ownedFixture) PrepareExecution(_ context.Context, c standardV2ExecutionCandidate, d string) (standardV2PreparedExecution, error) {
+	m.proof, m.digest = c, d
+	return standardV2PreparedExecution{Fence: c.Scope, CandidateDigest: d, EffectID: c.effectID(), EvidenceID: "fixture-book-proof"}, nil
+}
+func (m *ownedFixture) ConfirmExecution(_ context.Context, s futuresV2Scope, id string) (standardV2CommittedExecution, error) {
+	f, ok := m.Applied[id]
+	if !ok {
+		return f, errV2LaneAuthority
+	}
+	return f, nil
+}
+func (m *ownedFixture) ConfirmCancel(_ context.Context, s futuresV2Scope, id string) (standardV2CancelRecord, error) {
+	r, ok := m.Cancels[id]
+	if !ok {
+		return r, errV2LaneAuthority
+	}
+	if m.releaseTooMuch {
+		r.ReleasedRaw++
+	}
+	return r, nil
+}
+func (m *ownedFixture) Execute(_ context.Context, _ wallet.Lease, c wallet.Command) (wallet.Receipt, error) {
+	r := wallet.Receipt{EffectID: c.EffectID, Symbol: c.Symbol, Kind: c.Kind, EvidenceID: c.EvidenceID, Status: "applied", Version: 1}
+	if c.ValidateEnvelope() != nil || c.Symbol != m.epoch.Symbol {
+		return r, &wallet.Rejected{Status: 409}
+	}
+	if previous, ok := m.Commands[c.EffectID]; ok {
+		if previous != c {
+			return r, &wallet.Rejected{Status: 409}
+		}
+		r.Replayed = true
+		return r, nil
+	}
+	switch c.Kind {
+	case "reserve":
+		side := models.Buy
+		if c.Side == "SHORT" {
+			side = models.Sell
+		}
+		// The fixture's client identifiers are deliberately independent of the
+		// order hash; simulate canonical application-policy proof, not parsing
+		// an untrusted client identifier out of the money request.
+		client := "maker"
+		if c.UserID == "seller" {
+			client = "taker"
+		}
+		p := futuresV2Request{Operation: futuresV2Place, Symbol: c.Symbol, Account: c.UserID, ClientID: client,
+			Side: side, Price: fp.Fixed(c.LimitPriceRaw), Qty: fp.Fixed(c.QtyRaw), Leverage: int(c.Leverage)}
+		if standardV2OrderID(m.epoch, p) != c.OrderID || c.RiskRaw != c.QtyRaw/10 {
+			return r, &wallet.Rejected{Status: 409}
+		}
+		m.Orders[c.OrderID] = standardV2OwnedOrder{ID: c.OrderID, Place: p, CreatedNS: time.Now().UnixNano(), HeldRaw: c.RiskRaw, Version: r.Version, Status: models.StatusPending}
+	case "execute":
+		if c.EffectID != m.proof.effectID() || c.EvidenceID != "fixture-book-proof" {
+			return r, &wallet.Rejected{Status: 409}
+		}
+		terms := []standardV2OrderTerms{m.proof.Buyer, m.proof.Seller}
+		for _, term := range terms {
+			o, ok := m.Orders[term.ID]
+			if !ok || o.Place.Account != term.Account || int64(o.Filled) != term.FillRaw || o.HeldRaw < m.proof.QtyRaw/10 {
+				return r, &wallet.Rejected{Status: 409}
+			}
+		}
+		for _, term := range terms {
+			o := m.Orders[term.ID]
+			o.Version++
+			o.Filled += fp.Fixed(m.proof.QtyRaw)
+			o.HeldRaw -= m.proof.QtyRaw / 10
+			m.PositionRaw += m.proof.QtyRaw / 10
+			o.Status = models.StatusPartiallyFilled
+			if o.Filled == o.Place.Qty {
+				o.Status = models.StatusFilled
+			}
+			m.Orders[o.ID] = o
+		}
+		m.Applied[c.EffectID] = standardV2CommittedExecution{Fence: m.epoch, CandidateDigest: m.digest, EffectID: c.EffectID, EvidenceID: c.EvidenceID, TradeID: m.proof.TradeID}
+	case "cancel":
+		o, ok := m.Orders[c.OrderID]
+		if !ok || o.Place.Account != c.UserID || o.Version != c.ExpectedVersion || !restingFuturesV2(o.Status) {
+			return r, &wallet.Rejected{Status: 409}
+		}
+		o.Version++
+		r.Version = o.Version
+		m.Released += o.HeldRaw
+		cancel := standardV2CancelRecord{ReleasedRaw: o.HeldRaw}
+		o.HeldRaw, o.Status = 0, models.StatusCancelled
+		cancel.Order = o
+		m.Orders[c.OrderID], m.Cancels[c.EffectID] = o, cancel
+	default:
+		return r, &wallet.Rejected{Status: 409}
+	}
+	m.Commands[c.EffectID] = c
+	if e := m.save(); e != nil {
+		return r, e
+	}
+	if (m.lostCancel && c.Kind == "cancel") || (m.lostReserve && c.Kind == "reserve") {
+		return r, wallet.ErrUnknown
+	}
+	return r, nil
+}
+
+func TestStandardV2OwnedBookNativeReservePartialCancelAndRecovery(t *testing.T) {
+	for _, scenario := range []string{"normal", "lost cancel reply", "over-release evidence", "lost reserve reply"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("DEX_BACKEND_ENGINE_SECRET", dispatchService)
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "canonical-fixture.json")
+			s := standardExecutionScope()
+			b := newOwnedFixture(t, path, s)
+			var lane *standardV2OwnedBook
+			open := func() *futuresV2OrderDispatch {
+				t.Helper()
+				lane = &standardV2OwnedBook{ctx: ctx, scope: s, a: b, exec: b}
+				t.Cleanup(lane.Close)
+				d, e := recoverFuturesV2OrderDispatch(ctx, dispatchRegistry(t), map[string]futuresV2OrderLane{s.Symbol: lane})
+				if e != nil {
+					t.Fatal(e)
+				}
+				return d
+			}
+			d := open()
+			legacy := 0
+			send := func(op futuresV2Operation, q url.Values, want int) OrderResponse {
+				t.Helper()
+				r := dispatchHTTP(d, op, q.Encode(), true, &legacy)
+				if r.Code != want {
+					t.Fatalf("HTTP %d not %d: %s", r.Code, want, r.Body)
+				}
+				var got OrderResponse
+				if want == 200 && op != futuresV2Status {
+					if e := json.Unmarshal(r.Body.Bytes(), &got); e != nil {
+						t.Fatal(e)
+					}
+				}
+				return got
+			}
+			if scenario == "lost reserve reply" {
+				b.lostReserve = true
+				send(futuresV2Place, dispatchParams("buyer", "maker"), 503)
+				if len(b.Commands) != 1 || len(lane.ref.AllOrders()) != 0 {
+					t.Fatal("ambiguous reserve entered the Book")
+				}
+				send(futuresV2Place, dispatchParams("buyer", "maker"), 503)
+				lane.Close()
+				b = newOwnedFixture(t, path, s)
+				blocked := &standardV2OwnedBook{ctx: ctx, scope: s, a: b, exec: b}
+				if _, e := blocked.Recover(ctx, s.Symbol); !errors.Is(e, errV2LaneAuthority) || legacy != 0 {
+					t.Fatal("restart opened an unresolved reserve")
+				}
+				return
+			}
+			maker := send(futuresV2Place, dispatchParams("buyer", "maker"), 200)
+			self := dispatchParams("buyer", "self-cross")
+			self.Set("side", "SELL")
+			send(futuresV2Place, self, 409)
+			if len(b.Commands) != 1 || len(lane.ref.AllOrders()) != 1 || b.Orders[maker.OrderID].HeldRaw != 10_000_000 {
+				t.Fatal("native legacy self-trade handling changed canonically owned state")
+			}
+			q := dispatchParams("seller", "taker")
+			q.Set("side", "SELL")
+			q.Set("qty", "0.25")
+			taker := send(futuresV2Place, q, 200)
+			if taker.Status != "FILLED" || taker.Filled != "0.25" || len(taker.TradeIDs) != 1 ||
+				b.Orders[maker.OrderID].Version != 2 || b.Orders[maker.OrderID].HeldRaw != 7_500_000 || b.PositionRaw != 5_000_000 ||
+				len(b.Commands) != 3 || len(b.Applied) != 1 {
+				t.Fatal("native partial did not leave exact remaining custody")
+			}
+			lane.Close()
+			s.Epoch++
+			s.Writer = "writer-b"
+			b = newOwnedFixture(t, path, s)
+			d = open()
+			if r := send(futuresV2Place, q, 200); r.Status != taker.Status || len(r.TradeIDs) != 1 || r.TradeIDs[0] != taker.TradeIDs[0] || len(b.Commands) != 3 {
+				t.Fatal("changed-generation exact replay submitted again")
+			}
+			q.Set("qty", "0.5")
+			send(futuresV2Place, q, 409)
+			cancel := url.Values{"market": {"FUTURES"}, "symbol": {s.Symbol}, "account": {"seller"}, "order_id": {maker.OrderID}}
+			send(futuresV2Cancel, cancel, 404)
+			if len(b.Commands) != 3 || b.Released != 0 {
+				t.Fatal("foreign account attempted a wallet write")
+			}
+			cancel.Set("account", "buyer")
+			b.lostCancel = scenario == "lost cancel reply"
+			b.releaseTooMuch = scenario == "over-release evidence"
+			want := 200
+			if b.lostCancel || b.releaseTooMuch {
+				want = 503
+			}
+			send(futuresV2Cancel, cancel, want)
+			if b.Commands["cancel-"+maker.OrderID].ExpectedVersion != 2 || b.Released != 7_500_000 || b.PositionRaw != 5_000_000 ||
+				len(b.Commands) != 4 || len(lane.ref.AllOrders()) != map[bool]int{true: 0, false: 1}[want == 200] {
+				t.Fatal("incorrect cancel custody or unsafe mirror mutation")
+			}
+			lane.Close()
+			s.Epoch++
+			s.Writer = "writer-c"
+			b = newOwnedFixture(t, path, s)
+			d = open()
+			again := send(futuresV2Cancel, cancel, 200)
+			if again.Status != "CANCELLED" || again.Filled != "0.25" || b.Released != 7_500_000 || len(b.Commands) != 4 ||
+				len(lane.ref.AllOrders()) != 0 || len(b.Applied) != 1 || legacy != 0 {
+				t.Fatal("restart repeated settlement/release or fell back")
+			}
+		})
+	}
+}
+
+func TestStandardV2OwnedBookRejectsCrossedAuthoritativeSnapshot(t *testing.T) {
+	ctx := context.Background()
+	s := standardExecutionScope()
+	b := newOwnedFixture(t, filepath.Join(t.TempDir(), "canonical-fixture.json"), s)
+	for _, side := range []models.OrderSide{models.Buy, models.Sell} {
+		r := futuresV2Request{Operation: futuresV2Place, Symbol: s.Symbol, Account: "account-" + string(side), ClientID: "order", Side: side,
+			Price: fp.FromInt64(100), Qty: fp.FromInt64(1), Leverage: 10}
+		id := standardV2OrderID(s, r)
+		b.Orders[id] = standardV2OwnedOrder{ID: id, Place: r, Version: 1, HeldRaw: 10_000_000, CreatedNS: time.Now().UnixNano(), Status: models.StatusOpen}
+	}
+	lane := &standardV2OwnedBook{ctx: ctx, scope: s, a: b, exec: b}
+	if _, e := lane.Recover(ctx, s.Symbol); !errors.Is(e, errV2LaneAuthority) || lane.ref != nil || len(b.Commands) != 0 {
+		t.Fatal("restored a crossed canonical book or ran a recovery match")
+	}
+}
