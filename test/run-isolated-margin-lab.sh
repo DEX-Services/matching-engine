@@ -23,8 +23,11 @@ printf "\nlisten_addresses = ''\nunix_socket_directories = '%s'\nport=55473\n" "
 "$pg/pg_ctl" -D "$work/data" -l "$work/pg.log" -w start
 "$pg/createdb" -h "$work" -p 55473 -U bitdx_lab_owner bitdx_isolated_lab_flow
 export DEX_ISOLATED_LAB_PG_URL="host=$work port=55473 dbname=bitdx_isolated_lab_flow user=bitdx_lab_owner sslmode=disable"
+if [ "${BITDX_LAB_BROWSER_RUN:-}" = "1" ]; then
+  printf '%s\n' "Browser fixture will appear at $work/browser-fixture.json"
+fi
 export DEX_ISOLATED_LAB_TEST_PGCTL="$pg/pg_ctl"
 if [ -f "../Dex-Backend/go.mod" ]; then
   export BITDX_LAB_BACKEND_CHECKOUT="$(cd "../Dex-Backend" && pwd)"
 fi
-GOTOOLCHAIN=local go test -p 1 -race -count=1 "$@" ./internal/isolatedlab ./internal/isolatedlabadmin ./internal/isolatedlabflow ./internal/isolatedlabstore
+GOTOOLCHAIN=local go test -p 1 -race -count=1 "$@" ./internal/isolatedlab ./internal/isolatedlabadmin ./internal/isolatedlabflow ./internal/isolatedlabstore ./internal/isolatedlabhttp

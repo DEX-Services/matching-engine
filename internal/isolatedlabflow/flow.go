@@ -34,11 +34,13 @@ type Lot struct {
 	Version  uint64
 }
 type Scenario struct {
-	Contract  string
-	Orders    map[string]Held
-	Lots      map[string]Lot
-	Incidents map[string]Incident
-	Matches   map[string]MatchProof
+	Contract         string
+	Orders           map[string]Held
+	Lots             map[string]Lot
+	Incidents        map[string]Incident
+	Matches          map[string]MatchProof
+	NativeReceipts   map[string]NativeOpeningReceipt
+	NativeReductions map[string]NativeReduction
 }
 
 // MatchProof is immutable lab-owned execution evidence. It is not inferred
