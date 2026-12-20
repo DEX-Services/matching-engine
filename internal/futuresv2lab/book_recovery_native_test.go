@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -147,7 +148,7 @@ func TestV2ReleaseBookProcessChild(t *testing.T) {
 	}
 	defer c.Close()
 	snap, e := c.FetchBookRecovery(ctx, releaseSymbol)
-	if e != nil {
+	if e != nil || snap.Seal == nil || snap.Seal.EventCount != len(snap.Receipts) {
 		t.Fatalf("signed authoritative recovery snapshot: %v", e)
 	}
 	book, e := RestoreVerifiedBook(ctx, snap, pgProofs{db}, c)
@@ -380,7 +381,11 @@ func TestNativeFuturesV2ReleaseRebuildAcrossMatcherProcesses(t *testing.T) {
 	proxy := httputil.NewSingleHostReverseProxy(backend)
 	released := make(chan struct{})
 	var ackTaken atomic.Bool
+	var recoveryContinuations atomic.Int64
 	proxy.ModifyResponse = func(res *http.Response) error {
+		if res.Request.URL.Path == BookRecoveryPath && res.StatusCode == http.StatusOK && res.Request.Header.Get(recoveryCursorHead) != "" {
+			recoveryContinuations.Add(1)
+		}
 		if res.StatusCode == 200 && res.Request.Method == http.MethodPost &&
 			strings.HasPrefix(res.Request.Header.Get("Idempotency-Key"), "v2-fill:") &&
 			ackTaken.CompareAndSwap(false, true) {
@@ -420,10 +425,7 @@ func TestNativeFuturesV2ReleaseRebuildAcrossMatcherProcesses(t *testing.T) {
 		}
 		cmd := exec.CommandContext(ctx, executable, "-test.run", "^TestV2ReleaseBookProcessChild$", "-test.v")
 		cmd.Dir = dir
-		childOrigin := origin
-		if phase == "first" {
-			childOrigin = withheld.URL
-		}
+		childOrigin := withheld.URL
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_RELEASE_BOOK_CHILD=" + phase, "BITDX_V2_WALLET_DIR=" + dir,
 			"BITDX_V2_WALLET_DSN=" + releaseDSN, "BITDX_V2_WALLET_SECRET=" + key, "BITDX_V2_RELEASE_WALLET_TEST=" + childOrigin}
 		var output bytes.Buffer
@@ -474,6 +476,55 @@ func TestNativeFuturesV2ReleaseRebuildAcrossMatcherProcesses(t *testing.T) {
 			t.Log(strings.TrimSpace(output.String()))
 		}
 	}
+	if n := recoveryContinuations.Load(); n < 30 {
+		t.Fatalf("native recovery did not actually traverse many small signed pages: %d", n)
+	}
+	// Deliberately violate the fixture's single-writer assumption between
+	// page zero and the remaining data using an actual wallet cancellation.
+	// Later pages are drawn from the frozen cut; seal must fence the complete
+	// stale cut, and the next fresh discovery sees the committed cancellation.
+	raceProxy := httputil.NewSingleHostReverseProxy(backend)
+	var injected atomic.Bool
+	var pinnedPages atomic.Int64
+	raceProxy.ModifyResponse = func(res *http.Response) error {
+		if res.Request.URL.Path != BookRecoveryPath || res.StatusCode != http.StatusOK {
+			return nil
+		}
+		if res.Request.Header.Get(recoveryCursorHead) != "" {
+			pinnedPages.Add(1)
+			return nil
+		}
+		if !injected.CompareAndSwap(false, true) {
+			return errors.New("unexpected second fresh scan")
+		}
+		c := Command{Version: 2, Kind: "cancel", EffectID: "recovery-race-cancel", Symbol: releaseSymbol,
+			OrderID: "order-release-depth-00", UserID: "release-depth-00", ExpectedVersion: 1}
+		_, e := signed.Execute(res.Request.Context(), c)
+		return e
+	}
+	racing := httptest.NewServer(raceProxy)
+	defer racing.Close()
+	staleReader, e := NewClient(racing.URL, key)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer staleReader.Close()
+	stale, e := staleReader.FetchBookRecovery(ctx, releaseSymbol)
+	var drift *HTTPError
+	if !errors.As(e, &drift) || drift.Status != http.StatusConflict || !reflect.DeepEqual(stale, RecoverySnapshot{}) ||
+		!injected.Load() || pinnedPages.Load() < 5 {
+		t.Fatalf("interleaved genuine writer did not fence signed pages at seal: %v pinned=%d", e, pinnedPages.Load())
+	}
+	fresh, e := signed.FetchBookRecovery(ctx, releaseSymbol)
+	if e != nil || !fresh.Verified || fresh.Seal == nil || len(fresh.Orders) != 29 {
+		t.Fatalf("fresh discovery failed to see durable cancellation after fenced scan: %v", e)
+	}
+	for _, o := range fresh.Orders {
+		if o.OrderID == "order-release-depth-00" {
+			t.Fatal("fresh signed cut still included the cancelled order")
+		}
+	}
+
 	// Last isolation proof: new unresolved immutable evidence must fence
 	// another restart, not be silently dropped, refunded, or published.
 	if _, e = db.Exec(ctx, `INSERT INTO futures_v2_evidence(evidence_id,kind,payload) VALUES('release-proof-unsettled','matching',jsonb_build_object('symbol',$1::text))`, releaseSymbol); e != nil {

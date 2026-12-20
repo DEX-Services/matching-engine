@@ -27,6 +27,16 @@ type RecoverySnapshot struct {
 	Orders          []RecoveryOrder   `json:"orders"`
 	Lots            []RecoveryLot     `json:"lots"`
 	Receipts        []RecoveryReceipt `json:"receipts"`
+	Seal            *RecoverySeal     `json:"seal,omitempty"`
+}
+
+// RecoverySeal records the exact attested audit/custody view. It is not a
+// lease: callers must maintain their exclusive owner fence through readiness.
+type RecoverySeal struct {
+	SnapshotID  string `json:"snapshotId"`
+	StateDigest string `json:"stateDigest"`
+	EventCount  int    `json:"eventCount"`
+	ExpiresUnix int64  `json:"expiresUnix"`
 }
 
 type RecoveryReceipt struct {
