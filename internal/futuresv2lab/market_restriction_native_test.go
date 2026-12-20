@@ -152,19 +152,30 @@ func checkNativeMarketRestriction(t *testing.T, ctx context.Context, origin, key
 		t.Fatalf("wrong-window write: %d %v", n, e)
 	}
 	auth.state = window
-	if n, e := m.Enforce(ctx); n != 27 || e != nil || auth.last.Load() != 27 {
-		t.Fatalf("verified synthetic sweep did not cancel exact same-contract remainders: %d %v", n, e)
+	checkNativeAuthoritativeWindowRisk(t, ctx, origin, key, db)
+	w, e := wallet.CurrentRestrictedWindow(ctx, releaseSymbol)
+	if e != nil {
+		t.Fatalf("actual signed exact window: %v", e)
+	}
+	m.reader, m.sweep = wallet, wallet
+	// A stale guarded write may never use the valid member's scope.
+	stale := Command{Version: 2, Kind: "cancel", EffectID: "stale-window-authority-nothing-changed", Symbol: releaseSymbol,
+		OrderID: "order-release-depth-02", UserID: "release-depth-02", ExpectedVersion: 1, WindowID: w.ID, WindowVersion: w.Revision + 1}
+	if _, e = wallet.Execute(ctx, stale); e == nil {
+		t.Fatal("wrong window version accepted")
+	}
+	window = w
+	if n, e := m.Enforce(ctx); n != 27 || e != nil {
+		t.Fatalf("durable exact-window sweep did not cancel exact same-contract remainders: %d %v", n, e)
 	}
 	if len(m.engine.AllOrders()) != 0 || !m.engine.IsHalted() {
 		t.Fatal("sweep left executable liquidity or resumed")
 	}
-	verified, e := wallet.FetchBookRecovery(ctx, releaseSymbol)
-	if e != nil || len(verified.Orders) != 0 || len(verified.Lots) != 2 {
-		t.Fatalf("durable sweep touched existing position lots or left orders: %v", e)
-	}
-	auth.state.Revision = 1
-	if n, e := m.Enforce(ctx); n != 0 || !errors.Is(e, ErrMarketWindowProof) {
-		t.Fatalf("stale window proof accepted: %d %v", n, e)
+	var lots, canceled int
+	if e = db.QueryRow(ctx, `SELECT (SELECT count(*) FROM futures_v2_lots WHERE symbol=$1 AND qty_raw>0),
+ (SELECT count(*) FROM futures_v2_receipts WHERE receipt->>'symbol'=$1 AND receipt->>'kind'='cancel' AND receipt->>'windowId'=$2)`,
+		releaseSymbol, window.ID).Scan(&lots, &canceled); e != nil || lots != 2 || canceled != 27 {
+		t.Fatalf("durable sweep did not preserve lots/exact window scope: %d/%d %v", lots, canceled, e)
 	}
 }
 

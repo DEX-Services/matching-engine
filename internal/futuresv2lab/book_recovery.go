@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
@@ -87,9 +88,12 @@ func ReleaseOpeningLotBase(symbol, account, orderID string) string {
 }
 
 type RecoveredBook struct {
-	Engine     *matching.Engine
-	Settlement *Settlement
-	lots       map[string]RecoveryLot
+	markedMu     sync.Mutex
+	markedLatest time.Time
+	markedPrice  fixedpoint.Fixed
+	Engine       *matching.Engine
+	Settlement   *Settlement
+	lots         map[string]RecoveryLot
 }
 
 func (r *RecoveredBook) RecoveredLot(lot string) (RecoveryLot, bool) {

@@ -540,7 +540,6 @@ func TestNativeFuturesV2ReleaseRebuildAcrossMatcherProcesses(t *testing.T) {
 
 	checkNativeRestrictionCrash(t, ctx, executable, dir, releaseDSN, origin, key, db)
 	checkNativeMarketRestriction(t, ctx, origin, key, db)
-	checkNativeAuthoritativeWindowRisk(t, ctx, origin, key, db)
 
 	// Last isolation proof: new unresolved immutable evidence must fence
 	// another restart, not be silently dropped, refunded, or published.

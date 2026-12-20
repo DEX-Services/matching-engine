@@ -32,6 +32,9 @@ type MatchEvidence struct {
 	ForcedSide               string `json:"forcedSide,omitempty"`
 	NormalExecutionExhausted bool   `json:"normalExecutionExhausted,omitempty"`
 	IncidentID               string `json:"incidentId,omitempty"`
+	MarkPriceRaw             int64  `json:"markPriceRaw,omitempty"`
+	ObservedAtUnixNano       int64  `json:"observedAtUnixNano,omitempty"`
+	PolicyID                 string `json:"policyId,omitempty"`
 }
 
 // EvidenceWriter is a trusted matcher fixture channel separate from the
@@ -52,13 +55,15 @@ type Binding struct {
 // Settlement only holds native order metadata. All money and durable lot
 // transitions occur in the real V2 standard wallet, not a matching-side ledger.
 type Settlement struct {
-	ctx    context.Context
-	symbol string
-	writer EvidenceWriter
-	wallet *Client
-	mu     sync.Mutex
-	bound  map[string]Binding
-	force  *struct {
+	ctx          context.Context
+	symbol       string
+	writer       EvidenceWriter
+	wallet       *Client
+	mu           sync.Mutex
+	bound        map[string]Binding
+	markIntent   *markedGapIntent
+	windowIntent *restrictedReductionIntent
+	force        *struct {
 		incident, buy, sell string
 		side                models.OrderSide
 	}
@@ -165,7 +170,28 @@ func (s *Settlement) Settle(t *models.Trade) error {
 		return e
 	}
 	incident := ""
-	if a := s.force; a != nil {
+	var windowID string
+	var windowVersion int64
+	if a := s.windowIntent; a != nil {
+		if s.markIntent != nil || s.force != nil || !a.window.ExpiresAt.After(time.Now()) || a.window.Symbol != s.symbol ||
+			t.MakerOrderID != a.maker || t.TakerOrderID != a.taker || t.Quantity != a.qty || t.Price != a.price ||
+			!x.BuyReduce || !x.SellReduce || x.BuyLotID != a.buyLot || x.SellLotID != a.sellLot {
+			return ErrMarketFundingHalt
+		}
+		windowID, windowVersion = a.window.ID, a.window.Revision
+	} else if a := s.markIntent; a != nil {
+		if s.force != nil || t.MakerOrderID != a.maker || t.TakerOrderID != a.taker ||
+			t.Quantity != a.quantity || t.Price != a.actualPrice || !x.BuyReduce || !x.SellReduce ||
+			!id.MatchString(a.incident) || !a.expires.After(time.Now()) ||
+			(a.side == models.Sell && (x.SellLotID != a.forcedLot || x.BuyLotID != a.oppositeLot)) ||
+			(a.side == models.Buy && (x.BuyLotID != a.forcedLot || x.SellLotID != a.oppositeLot)) {
+			return ErrMarkedGapDenied
+		}
+		x.Mode, x.ForcedSide = a.mode, string(a.side)
+		x.NormalExecutionExhausted = a.mode == "bankruptcy-adl"
+		x.IncidentID, incident = a.incident, a.incident
+		x.MarkPriceRaw, x.ObservedAtUnixNano, x.PolicyID = int64(a.markPrice), a.observed.UnixNano(), a.policy
+	} else if a := s.force; a != nil {
 		if !id.MatchString(a.incident) || a.buy != t.BuyOrder.ID || a.sell != t.SellOrder.ID ||
 			!x.BuyReduce || !x.SellReduce || (a.side != models.Buy && a.side != models.Sell) {
 			return errors.New("unexpected fill in the armed bankruptcy fixture")
@@ -179,7 +205,7 @@ func (s *Settlement) Settle(t *models.Trade) error {
 	if e = s.writer.RecordMatch(ctx, t.ID, x); e != nil {
 		return e
 	}
-	if _, e = s.wallet.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effectFor(t.ID), Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident}); e != nil {
+	if _, e = s.wallet.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effectFor(t.ID), Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident, WindowID: windowID, WindowVersion: windowVersion}); e != nil {
 		return e
 	}
 	for _, key := range []string{t.BuyOrder.ID, t.SellOrder.ID} {

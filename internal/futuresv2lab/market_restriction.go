@@ -55,6 +55,7 @@ type RestrictedMarket struct {
 	symbol     string
 	engine     *matching.Engine
 	settlement *Settlement
+	recovered  *RecoveredBook
 	wallet     *Client
 	reader     RestrictedWindowReader
 	sweep      RestrictedWindowCancellation
@@ -102,7 +103,7 @@ func restrictOwnedBook(b *RecoveredBook, c *Client, reader RestrictedWindowReade
 		return nil, ErrMarketScope
 	}
 	b.Engine.Halt()
-	return &RestrictedMarket{symbol: b.Settlement.symbol, engine: b.Engine, settlement: b.Settlement, wallet: c, reader: reader,
+	return &RestrictedMarket{symbol: b.Settlement.symbol, engine: b.Engine, settlement: b.Settlement, recovered: b, wallet: c, reader: reader,
 		sweep: sweep, confirmed: make(map[restrictedCancelKey]Result)}, nil
 }
 
@@ -219,9 +220,16 @@ func (m *RestrictedMarket) cancel(ctx context.Context, k restrictedCancelKey, wi
 	}
 	// Shared by the owner and automatic paths. The exact owner/market/order/
 	// revision cancellation always reconciles under the same effect identity.
-	h := sha256.Sum256([]byte(m.symbol + "\x00" + k.account + "\x00" + k.order + "\x00" + strconv.FormatInt(k.version, 10)))
-	cmd := Command{Version: 2, Kind: "cancel", EffectID: "risk-cancel:" + hex.EncodeToString(h[:]), Symbol: m.symbol,
-		OrderID: k.order, UserID: k.account, ExpectedVersion: k.version}
+	ident := m.symbol + "\x00" + k.account + "\x00" + k.order + "\x00" + strconv.FormatInt(k.version, 10)
+	cmd := Command{Version: 2, Kind: "cancel", Symbol: m.symbol, OrderID: k.order, UserID: k.account, ExpectedVersion: k.version}
+	if win != nil {
+		// A guarded sweep and an owner-initiated cancellation are distinct
+		// immutable commands, even when the target order is the same.
+		cmd.WindowID, cmd.WindowVersion = win.ID, win.Revision
+		ident += "\x00" + win.ID + "\x00" + strconv.FormatInt(win.Revision, 10)
+	}
+	h := sha256.Sum256([]byte(ident))
+	cmd.EffectID = "risk-cancel:" + hex.EncodeToString(h[:])
 	var r Result
 	var e error
 	if win == nil {
@@ -230,7 +238,7 @@ func (m *RestrictedMarket) cancel(ctx context.Context, k restrictedCancelKey, wi
 		r, e = m.sweep.CommitWindowCancellation(ctx, *win, cmd)
 	}
 	if e != nil || r.EffectID != cmd.EffectID || r.Symbol != cmd.Symbol || r.Kind != cmd.Kind ||
-		r.Version != k.version+1 || r.Status != "applied" || r.IncidentID != "" || r.EvidenceID != "" || r.WindowID != "" {
+		r.Version != k.version+1 || r.Status != "applied" || r.IncidentID != "" || r.EvidenceID != "" || r.WindowID != cmd.WindowID {
 		return Result{}, ErrMarketCancellationPending
 	}
 	// Wallet is already confirmed; if local cancel fails, no new matching
