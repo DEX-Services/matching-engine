@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +19,15 @@ import (
 )
 
 func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
+	testNativeOrdinaryPnL(t, false)
+}
+
+func TestNativeFuturesV2NonzeroPnLWithDedicatedFunding(t *testing.T) {
+	testNativeOrdinaryPnL(t, true)
+}
+
+func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
+	t.Helper()
 	dsn, dir := os.Getenv("BITDX_V2_WALLET_DSN"), os.Getenv("BITDX_V2_WALLET_DIR")
 	if dsn == "" || dir == "" {
 		t.Skip("requires private native V2 runner")
@@ -38,11 +48,15 @@ func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	if _, err = admin.Exec(ctx, "CREATE DATABASE bitdx_wallet_v2_nonzero"); err != nil {
+	name := "bitdx_wallet_v2_nonzero"
+	if prefunded {
+		name = "bitdx_wallet_v2_normal_prefund"
+	}
+	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 		t.Fatal(err)
 	}
-	cfg.ConnConfig.Database = "bitdx_wallet_v2_nonzero"
-	testDSN := fmt.Sprintf("host=%s port=%d dbname=bitdx_wallet_v2_nonzero user=bitdx_wallet_v2 sslmode=disable", dir, cfg.ConnConfig.Port)
+	cfg.ConnConfig.Database = name
+	testDSN := fmt.Sprintf("host=%s port=%d dbname=%s user=bitdx_wallet_v2 sslmode=disable", dir, cfg.ConnConfig.Port, name)
 	origin, key, stopWallet := startWallet(t, ctx, dir, testDSN)
 	defer stopWallet()
 	db, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -59,6 +73,24 @@ func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
  (policy_id,symbol,max_leverage,open_maker_rate,open_taker_rate,bankruptcy_rate,reserve_rate,profit_cap_rate,profit_enabled,maintenance_rate)
  VALUES ($1,$2,50,45000,45000,2000000,2000000,20000000,true,500000)`, policy, testSymbol); err != nil {
 		t.Fatal(err)
+	}
+	const clearing = "native-25"
+	if prefunded {
+		if err = seed(ctx, db, clearing); err != nil {
+			t.Fatal(err)
+		}
+		helper := exec.CommandContext(ctx, os.Getenv("BITDX_V2_WALLET_HELPER"), "-test.run", "^TestIsolatedLabFuturesV2AllocateOrdinaryClearingSubprocess$")
+		helper.Dir = dir
+		helper.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_ORDINARY_ALLOC_TEST=1",
+			"BITDX_V2_WALLET_DSN=" + testDSN, "BITDX_V2_WALLET_USERS=" + strings.Join([]string{clearing, "native-26", "native-27", "native-28", "native-29"}, ","),
+			"BITDX_V2_ORDINARY_SYMBOL=" + testSymbol, "BITDX_V2_ORDINARY_OWNER=" + clearing, "BITDX_V2_ORDINARY_AMOUNT_RAW=20000000"}
+		if out, e := helper.CombinedOutput(); e != nil {
+			t.Fatalf("ordinary synthetic custodian setup: %v %s", e, out)
+		}
+		tt, ll, e := walletRow(ctx, db, clearing)
+		if e != nil || tt != 100_000_000 || ll != 20_000_000 {
+			t.Fatalf("clearing allocation did not hold exactly 20: %d %d %v", tt, ll, e)
+		}
 	}
 	c, err := NewClient(origin, key)
 	if err != nil {
@@ -82,9 +114,13 @@ func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
 			order, user, dir string
 			side             models.OrderSide
 		}{{ask, seller, "SHORT", models.Sell}, {bid, buyer, "LONG", models.Buy}} {
+			leverage := int64(10)
+			if prefunded && leg.user == C {
+				leverage = 2
+			}
 			cm := Command{Version: 2, Kind: "reserve", EffectID: "reserve:" + leg.order, Symbol: testSymbol, PolicyID: policy, OrderID: leg.order,
-				UserID: leg.user, Side: leg.dir, Leverage: 10, QtyRaw: int64(q), LimitPriceRaw: int64(px), MaxPriceRaw: int64(px),
-				RiskRaw: price * 100_000, FeeRaw: price * 20_000, OpeningRaw: price * 450}
+				UserID: leg.user, Side: leg.dir, Leverage: leverage, QtyRaw: int64(q), LimitPriceRaw: int64(px), MaxPriceRaw: int64(px),
+				RiskRaw: price * 1_000_000 / leverage, FeeRaw: price * 20_000, OpeningRaw: price * 450}
 			if _, err = c.Execute(ctx, cm); err != nil {
 				t.Fatal(err)
 			}
@@ -124,6 +160,47 @@ func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
 	y := order(aSell, A, models.Sell, "1", false, true)
 	y.Price = x.Price
 	trades, _, rejected := book.SubmitSnapshot(y)
+	if prefunded {
+		if rejected != nil || len(trades) != 1 || trades[0].Price != fixedpoint.FromInt64(110) {
+			t.Fatalf("prefunded true match: %v, %d", rejected, len(trades))
+		}
+		effect := effectFor(trades[0].ID)
+		r, e := c.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effect, Symbol: testSymbol, EvidenceID: trades[0].ID})
+		if e != nil || !r.Replayed {
+			t.Fatalf("ordinary funding receipt did not replay: %+v %v", r, e)
+		}
+		assertBalance := func(user string, want, lock int64) {
+			t.Helper()
+			tt, ll, e := walletRow(ctx, db, user)
+			if e != nil || tt != want || ll != lock {
+				t.Fatalf("%s got %d/%d want %d/%d: %v", user, tt, ll, want, lock, e)
+			}
+		}
+		assertBalance(clearing, 80_000_000, 0)
+		assertBalance(A, 129_914_500, 0)
+		assertBalance(B, 89_905_500, 0)
+		const cBuy, dSell = "later-c-reduce", "later-d-reduce"
+		if e = s.Bind(Binding{cBuy, C, shortC, models.Buy, 1, q, true}); e != nil {
+			t.Fatal(e)
+		}
+		if e = s.Bind(Binding{dSell, D, longD, models.Sell, 1, q, true}); e != nil {
+			t.Fatal(e)
+		}
+		cp := order(cBuy, C, models.Buy, "1", true, true)
+		cp.Price = x.Price
+		dp := order(dSell, D, models.Sell, "1", false, true)
+		dp.Price = x.Price
+		if ts, o, e := book.SubmitSnapshot(cp); e != nil || len(ts) != 0 || o == nil || o.Status != models.StatusOpen {
+			t.Fatalf("later prefunded maker: %v", e)
+		}
+		if ts, _, e := book.SubmitSnapshot(dp); e != nil || len(ts) != 1 {
+			t.Fatalf("later actual positive clearing leg: %v %d", e, len(ts))
+		}
+		assertBalance(clearing, 100_000_000, 20_000_000)
+		assertBalance(C, 69_914_500, 0)
+		assertBalance(D, 109_905_500, 0)
+		return
+	}
 	var h *HTTPError
 	if len(trades) != 0 || !errors.As(rejected, &h) || h.Status != 409 {
 		t.Fatalf("ordinary cross-entry exit published trades or skipped wallet funding gate: %v, %d", rejected, len(trades))
