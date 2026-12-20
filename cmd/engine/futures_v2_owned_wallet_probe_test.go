@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -125,7 +126,8 @@ func TestStandardWalletOwnedBookInteropProbe(t *testing.T) {
 	}
 	var cfg struct {
 		walletBookProbePlan
-		Phase, Release, Checkpoint, TradeID string
+		Phase, Release, Checkpoint, TradeID, EffectID, EvidenceID string
+		FeeRaw                                                    int64
 	}
 	dec := json.NewDecoder(bytes.NewReader(walletBookPrivateFile(t, dir, "owned-probe.json")))
 	dec.DisallowUnknownFields()
@@ -218,6 +220,23 @@ func TestStandardWalletOwnedBookInteropProbe(t *testing.T) {
 		}
 		t.Log("same-generation cancel and exact lost-ACK retry completed")
 	case "recover":
+		// The original execution, not merely its display receipt, is
+		// replayed through the actual private wallet client and its newer
+		// lease. A changed proof cannot incur a second opening fee.
+		if cfg.EffectID == "" || cfg.EvidenceID == "" || cfg.FeeRaw < 0 {
+			t.Fatal("recovery requires the original canonical execution")
+		}
+		wire := wallet.Command{Version: wallet.Version, Kind: "execute", Symbol: s.Symbol, EffectID: cfg.EffectID, EvidenceID: cfg.EvidenceID}
+		receipt, e := client.Execute(ctx, lease, wire)
+		if e != nil || !receipt.Replayed || receipt.EffectID != wire.EffectID || receipt.EvidenceID != wire.EvidenceID ||
+			receipt.RevenueRaw != cfg.FeeRaw || receipt.WriterEpoch != 7 {
+			t.Fatalf("recovery did not return the original exact execution fee: %+v %v", receipt, e)
+		}
+		wire.EvidenceID = "changed-cold-execution-evidence"
+		var denied *wallet.Rejected
+		if _, e = client.Execute(ctx, lease, wire); !errors.As(e, &denied) || denied.Status != 409 {
+			t.Fatalf("wallet accepted different cold execution evidence: %v", e)
+		}
 		got := send(futuresV2Cancel, qc, 200)
 		if got.Status != "CANCELLED" || got.Filled != "0.25" || len(lane.ref.AllOrders()) != 0 {
 			t.Fatal("restart changed the terminal order")
