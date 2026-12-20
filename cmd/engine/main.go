@@ -54,6 +54,14 @@ func main() {
 		slog.Info("no .env file, using env vars")
 	}
 
+	// Normal startup has no V2 order-router/production-wallet integration.
+	// Never accept an activation toggle that would silently keep using V1.
+	// Check before opening PostgreSQL, starting workers, or binding a port.
+	if err := requireSupportedFuturesV2LiveMode(os.Getenv(futuresV2LiveModeEnv)); err != nil {
+		slog.Error("Futures V2 admission refused", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
