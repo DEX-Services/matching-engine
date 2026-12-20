@@ -63,6 +63,7 @@ func (c releaseCmd) request() Command {
 func submitNativeRelease(ctx context.Context, t *testing.T, c *Client, b *RecoveredBook, o releaseCmd) string {
 	t.Helper()
 	req := o.request()
+	req.Symbol = b.Settlement.symbol
 	// A recoverable GTC must be passive at the serialized native handoff.
 	// Neither a marketable GTC nor a nonresting IOC is restorable.
 	if o.timeInForce == "GTC" {
@@ -77,10 +78,10 @@ func submitNativeRelease(ctx context.Context, t *testing.T, c *Client, b *Recove
 		t.Fatalf("new signed release order was not committed: %v", e)
 	}
 	plain := order(o.oid, o.actor, o.side, o.qty, o.timeInForce == "GTC", false)
-	plain.Symbol = releaseSymbol
+	plain.Symbol = req.Symbol
 	plain.Price = fixedpoint.Fixed(req.LimitPriceRaw)
 	plain.CreatedAt = time.Now().UTC()
-	if e = b.Settlement.Bind(Binding{o.oid, o.actor, ReleaseOpeningLotBase(releaseSymbol, o.actor, o.oid), o.side, r.Version, plain.Quantity, false}); e != nil {
+	if e = b.Settlement.Bind(Binding{o.oid, o.actor, ReleaseOpeningLotBase(req.Symbol, o.actor, o.oid), o.side, r.Version, plain.Quantity, false}); e != nil {
 		t.Fatal(e)
 	}
 	trades, snapshot, e := b.Engine.SubmitSnapshot(plain)

@@ -191,6 +191,11 @@ func TestNativeV2MarkedGapUsesActualPriceAndTreasury(t *testing.T) {
 
 func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Context, *pgxpool.Pool, *Client, func()) {
 	t.Helper()
+	return setupNativeMarkedGapSymbol(t, name, releaseSymbol, fund)
+}
+
+func setupNativeMarkedGapSymbol(t *testing.T, name, symbol string, fund int64) (context.Context, *pgxpool.Pool, *Client, func()) {
+	t.Helper()
 	dsn, dir := os.Getenv("BITDX_V2_WALLET_DSN"), os.Getenv("BITDX_V2_WALLET_DIR")
 	if dsn == "" || dir == "" {
 		t.Skip("requires private native V2 runner")
@@ -219,7 +224,7 @@ func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Contex
 	users := releaseUsers()[:5]
 	leaseScope := ""
 	if name == "writer-lease" || name == "writer-publication" {
-		leaseScope = releaseSymbol
+		leaseScope = symbol
 	}
 	origin, key, walletDone := startWalletWithFencedScope(t, ctx, dir, dsn, leaseScope, users...)
 	t.Cleanup(walletDone)
@@ -244,13 +249,13 @@ func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Contex
 		t.Fatal(e)
 	}
 	if _, e = db.Exec(ctx, `INSERT INTO futures_v2_policies(policy_id,symbol,max_leverage,open_maker_rate,open_taker_rate,bankruptcy_rate,reserve_rate,profit_cap_rate,profit_enabled,maintenance_rate)
- VALUES($1,$2,50,45000,45000,2000000,2000000,20000000,true,500000)`, releasePolicy, releaseSymbol); e != nil {
+ VALUES($1,$2,50,45000,45000,2000000,2000000,20000000,true,500000)`, releasePolicy, symbol); e != nil {
 		t.Fatal(e)
 	}
 	act := exec.CommandContext(ctx, os.Getenv("BITDX_V2_WALLET_HELPER"), "-test.run", "^TestIsolatedLabFuturesV2ActivateManifestSubprocess$")
 	act.Dir = dir
 	act.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_RELEASE_ACTIVATION_TEST=1", "BITDX_V2_WALLET_DSN=" + dsn,
-		"BITDX_V2_RELEASE_MANIFEST_TEST=" + releaseManifest, "BITDX_V2_RELEASE_SYMBOL_TEST=" + releaseSymbol,
+		"BITDX_V2_RELEASE_MANIFEST_TEST=" + releaseManifest, "BITDX_V2_RELEASE_SYMBOL_TEST=" + symbol,
 		"BITDX_V2_RELEASE_POLICY_TEST=" + releasePolicy, "BITDX_V2_WALLET_USERS=" + strings.Join(users, ",")}
 	if raw, e := act.CombinedOutput(); e != nil {
 		t.Fatalf("native gate activation: %v %s", e, raw)
@@ -267,17 +272,17 @@ func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Contex
 		s string
 		a []any
 	}{
-		{`INSERT INTO futures_v2_window_scopes(symbol) VALUES($1)`, []any{releaseSymbol}},
-		{`INSERT INTO futures_v2_window_gap_scopes(symbol) VALUES($1)`, []any{releaseSymbol}},
+		{`INSERT INTO futures_v2_window_scopes(symbol) VALUES($1)`, []any{symbol}},
+		{`INSERT INTO futures_v2_window_gap_scopes(symbol) VALUES($1)`, []any{symbol}},
 		{`INSERT INTO futures_v2_windows(window_id,symbol,first_seq,through_seq,cap_version,cap_raw,state,version)
- VALUES($1,$2,1,1000,1,20000000,'OPEN',1)`, []any{wid, releaseSymbol}},
+ VALUES($1,$2,1,1000,1,20000000,'OPEN',1)`, []any{wid, symbol}},
 	} {
 		if _, e = tx.Exec(ctx, q.s, q.a...); e != nil {
 			t.Fatal(e)
 		}
 	}
 	if fund > 0 {
-		d, _ := json.Marshal(map[string]any{"windowId": wid, "symbol": releaseSymbol, "account": owner, "kind": "treasury", "sourceRef": "native-explicit-mark-test-funding", "sequence": 1, "fundedRaw": fund, "treasuryAllocation": true})
+		d, _ := json.Marshal(map[string]any{"windowId": wid, "symbol": symbol, "account": owner, "kind": "treasury", "sourceRef": "native-explicit-mark-test-funding", "sequence": 1, "fundedRaw": fund, "treasuryAllocation": true})
 		if _, e = tx.Exec(ctx, `INSERT INTO futures_v2_evidence(evidence_id,kind,payload) VALUES($1,'window-funding',$2)`, fid, d); e != nil {
 			t.Fatal(e)
 		}
@@ -304,6 +309,11 @@ func sealAndPayNativeMarkedGap(t *testing.T, ctx context.Context, db *pgxpool.Po
 }
 
 func sealAndPayNativeMarkedGapWithOwnedPosition(t *testing.T, ctx context.Context, db *pgxpool.Pool, c *Client, winner string, gap, totalBefore, otherLock int64) {
+	t.Helper()
+	sealAndPayNativeMarkedGapSymbol(t, ctx, db, c, releaseSymbol, winner, gap, totalBefore, otherLock)
+}
+
+func sealAndPayNativeMarkedGapSymbol(t *testing.T, ctx context.Context, db *pgxpool.Pool, c *Client, symbol, winner string, gap, totalBefore, otherLock int64) {
 	t.Helper()
 	const window, owner = "native-mark-window", "release-maker-second"
 	original, _, e := walletRow(ctx, db, winner)
@@ -345,7 +355,7 @@ func sealAndPayNativeMarkedGapWithOwnedPosition(t *testing.T, ctx context.Contex
 		t.Fatal(e)
 	}
 	defer throughLoss.Close()
-	cmd := Command{Version: 2, Kind: "recover-window", EffectID: effect, Symbol: releaseSymbol, WindowID: window, ExpectedVersion: 2}
+	cmd := Command{Version: 2, Kind: "recover-window", EffectID: effect, Symbol: symbol, WindowID: window, ExpectedVersion: 2}
 	r, e := throughLoss.Execute(ctx, cmd)
 	if e != nil || !lost.Load() || !r.Replayed || r.WindowID != window {
 		t.Fatalf("signed paid-window retry after a lost response: %+v %v", r, e)

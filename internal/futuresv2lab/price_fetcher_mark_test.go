@@ -136,6 +136,79 @@ func TestTrustedMarkPriceFetcherWire(t *testing.T) {
 	}
 }
 
+func TestTrustedMarkPriceFetcherParityMarkets(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	for _, base := range []string{"BTC", "ETH", "AVAX", "LINK", "SOL", "DOGE", "TAO", "ADA", "XRP", "BI2X", "UNKNOWN"} {
+		t.Run(base, func(t *testing.T) {
+			cfg := priceFetcherFixtureConfig()
+			cfg.BaseAsset, cfg.ContractQuote, cfg.Symbol = base, "BI2XUSD", base+"-BI2XUSD"
+			get := func(context.Context, string) (string, error) { return "", nil }
+			if _, err := newPriceFetcherMarkPublisher(cfg, get); !errors.Is(err, ErrPriceFetcherMarkConfig) {
+				t.Fatal("parity enabled without policy")
+			}
+			cfg.QuotePolicy = PriceFetcherBI2XUSDUSDTParity
+			p, err := newPriceFetcherMarkPublisher(cfg, get)
+			if base == "BI2X" || base == "UNKNOWN" {
+				if !errors.Is(err, ErrPriceFetcherMarkConfig) {
+					t.Fatal("unapproved market allowed")
+				}
+				return
+			}
+			if err != nil || p.key != "price:"+base {
+				t.Fatalf("market mapping: %v", err)
+			}
+			for _, source := range []string{"binance:" + strings.ToLower(base) + "usdt", "coinbase:" + strings.ToLower(base) + "-usdt"} {
+				m, ok := p.decode(priceFetcherFrame(base, source, "USDT", "123.00000001", now.UnixMilli()), now)
+				if !ok || m.Symbol != cfg.Symbol || m.MarkPrice != "123.00000001" || !m.ObservedAt.Equal(now) {
+					t.Fatalf("exact quote parity and original timestamp not preserved: %+v", m)
+				}
+				if _, ok := p.decode(priceFetcherFrame(base, source, "USD", "123", now.UnixMilli()), now); ok {
+					t.Fatal("USD index accepted as USDT")
+				}
+				if _, ok := p.decode(priceFetcherFrame(base, source, "USDT", "123", now.Add(-5*time.Second).UnixMilli()), now); ok {
+					t.Fatal("stale index accepted")
+				}
+			}
+			_, trust := syntheticMarkTLS(t, p)
+			trust.Symbol, trust.MaxAge = cfg.Symbol, cfg.MaxAge
+			if f, err := newTrustedMarkFeed(trust, func(context.Context, TrustedMark) bool { return true }); err != nil || f == nil {
+				t.Fatalf("trusted peer could not scope to %s: %v", cfg.Symbol, err)
+			}
+		})
+	}
+}
+
+func TestTrustedMarkPriceFetcherBI2XNativeOnly(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	cfg := PriceFetcherMarkConfig{KeyPrefix: "v2mark", Symbol: "BI2X-BI2XUSD", BaseAsset: "BI2X",
+		IndexQuote: "BI2XUSD", ContractQuote: "BI2XUSD", QuotePolicy: PriceFetcherBI2XNativeQuote,
+		Issuer: markTestIssuer, Epoch: markTestEpoch, MaxAge: priceFetcherMaxAge}
+	get := func(context.Context, string) (string, error) { return "", nil }
+	p, err := newPriceFetcherMarkPublisher(cfg, get)
+	if err != nil || p.key != "v2mark:BI2X" {
+		t.Fatalf("dedicated native mark config: %v", err)
+	}
+	valid := priceFetcherFrame("BI2X", "bitdxfeed:BI2X", "BI2XUSD", "8.285", now.UnixMilli())
+	if m, ok := p.decode(valid, now); !ok || m.MarkPrice != "8.285" || m.Symbol != cfg.Symbol || m.Sequence != now.UnixMilli() {
+		t.Fatalf("valid native mark changed: %+v", m)
+	}
+	for _, bad := range []string{
+		priceFetcherFrame("BI2X", "bitdxfeed:BI2X", "BIUSDB", "8.285", now.UnixMilli()),
+		priceFetcherFrame("BI2X", "bitdxfeed:BI2X", "", "8.285", now.UnixMilli()),
+		priceFetcherFrame("BI2X", "binance:bi2xusdt", "BI2XUSD", "8.285", now.UnixMilli()),
+		priceFetcherFrame("BI2X", "", "BI2XUSD", "8.285", now.UnixMilli()),
+		priceFetcherFrame("BI2X", "bitdxfeed:BI2X", "BI2XUSD", "8.285", now.Add(-4*time.Second).UnixMilli()),
+	} {
+		if _, ok := p.decode(bad, now); ok {
+			t.Fatal("wrong, unquoted, or expired native mark accepted")
+		}
+	}
+	cfg.KeyPrefix = "price"
+	if _, err := newPriceFetcherMarkPublisher(cfg, get); !errors.Is(err, ErrPriceFetcherMarkConfig) {
+		t.Fatal("legacy polling namespace accepted as trusted")
+	}
+}
+
 func TestTrustedMarkPriceFetcherNativeRedis(t *testing.T) {
 	bin := os.Getenv("BITDX_PRICE_FETCHER_TEST_REDIS_BIN")
 	dir := os.Getenv("BITDX_V2_WALLET_DIR")

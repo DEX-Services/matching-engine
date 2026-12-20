@@ -33,10 +33,25 @@ var (
 	ErrPriceFetcherMarkConfig = errors.New("Price-Fetcher risk mark transport or contract scope is not approved")
 )
 
-// PriceFetcherMarkConfig is a server-owned single-contract allowlist. The
-// current Coinbase/Binance selector publishes only USDT crypto indexes. In
-// this adapter a contract is usable only if it is itself USDT-denominated.
+// Current Binance/Coinbase indexes are USDT. The explicit parity policy
+// preserves the amount when the approved BitDx contract settles in BI2XUSD.
+const (
+	PriceFetcherBI2XUSDUSDTParity = "bitdx-v2-bi2xusd-usdt-1to1"
+	PriceFetcherBI2XNativeQuote   = "bitdx-v2-bi2x-native-bi2xusd"
+)
+
+func priceFetcherCryptoMarket(asset string) bool {
+	switch asset {
+	case "BTC", "ETH", "AVAX", "LINK", "SOL", "DOGE", "TAO", "ADA", "XRP":
+		return true
+	default:
+		return false
+	}
+}
+
+// PriceFetcherMarkConfig binds one approved index to one settlement contract.
 type PriceFetcherMarkConfig struct {
+	QuotePolicy                                                            string
 	KeyPrefix, Symbol, BaseAsset, IndexQuote, ContractQuote, Issuer, Epoch string
 	MaxAge                                                                 time.Duration
 }
@@ -85,11 +100,19 @@ func NewPriceFetcherMarkPublisher(cfg PriceFetcherMarkConfig, redisClient *redis
 }
 
 func newPriceFetcherMarkPublisher(cfg PriceFetcherMarkConfig, get func(context.Context, string) (string, error)) (*priceFetcherMarkPublisher, error) {
+	sameQuote := cfg.IndexQuote == "USDT" && cfg.ContractQuote == "USDT" && cfg.QuotePolicy == ""
+	parity := cfg.KeyPrefix == "price" && cfg.IndexQuote == "USDT" && cfg.ContractQuote == "BI2XUSD" &&
+		cfg.QuotePolicy == PriceFetcherBI2XUSDUSDTParity && priceFetcherCryptoMarket(cfg.BaseAsset)
+	native := cfg.KeyPrefix == "v2mark" && cfg.BaseAsset == "BI2X" && cfg.IndexQuote == "BI2XUSD" &&
+		cfg.ContractQuote == "BI2XUSD" && cfg.QuotePolicy == PriceFetcherBI2XNativeQuote
 	if !indexPrefix.MatchString(cfg.KeyPrefix) || !assetCode.MatchString(cfg.BaseAsset) ||
-		cfg.IndexQuote != "USDT" || cfg.ContractQuote != cfg.IndexQuote || cfg.Symbol != cfg.BaseAsset+"-"+cfg.ContractQuote ||
+		(!sameQuote && !parity && !native) || cfg.Symbol != cfg.BaseAsset+"-"+cfg.ContractQuote ||
 		!bookRecoverySymbol.MatchString(cfg.Symbol) || !recoveryID(cfg.Issuer) || !recoveryID(cfg.Epoch) ||
 		cfg.MaxAge <= 0 || cfg.MaxAge > priceFetcherMaxAge || get == nil {
 		return nil, ErrPriceFetcherMarkConfig
+	}
+	if native {
+		return &priceFetcherMarkPublisher{cfg: cfg, key: "v2mark:BI2X", primary: "bitdxfeed:BI2X", get: get}, nil
 	}
 	base := strings.ToLower(cfg.BaseAsset)
 	return &priceFetcherMarkPublisher{cfg: cfg, key: cfg.KeyPrefix + ":" + cfg.BaseAsset,
@@ -99,7 +122,8 @@ func newPriceFetcherMarkPublisher(cfg PriceFetcherMarkConfig, get func(context.C
 // NewPriceFetcherTrustedMarkFeed is the matching-side peer of this adapter.
 // Its tighter expiry persists through matching, not just the Redis read.
 func NewPriceFetcherTrustedMarkFeed(cfg TrustedMarkConfig, journal *pgxpool.Pool) (*TrustedMarkFeed, error) {
-	if !strings.HasSuffix(cfg.Symbol, "-USDT") || !assetCode.MatchString(strings.TrimSuffix(cfg.Symbol, "-USDT")) ||
+	base, quote, ok := strings.Cut(cfg.Symbol, "-")
+	if !ok || !assetCode.MatchString(base) || (quote != "USDT" && !(quote == "BI2XUSD" && (priceFetcherCryptoMarket(base) || base == "BI2X"))) ||
 		cfg.MaxAge <= 0 || cfg.MaxAge > priceFetcherMaxAge {
 		return nil, ErrPriceFetcherMarkConfig
 	}
@@ -183,7 +207,7 @@ func (p *priceFetcherMarkPublisher) decode(raw string, now time.Time) (priceFetc
 	m, err = d.Token()
 	if err != nil || m != json.Delim('}') || d.Decode(new(any)) != io.EOF || len(values) != 9 ||
 		values["asset"] != p.cfg.BaseAsset || values["quote_asset"] != p.cfg.IndexQuote ||
-		(values["source"] != p.primary && values["source"] != p.backup) {
+		(values["source"] != p.primary && (p.backup == "" || values["source"] != p.backup)) {
 		return priceFetcherTrustedReply{}, false
 	}
 	ts, err := values["timestamp_ms"].(json.Number).Int64()
