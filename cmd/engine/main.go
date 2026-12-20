@@ -658,7 +658,11 @@ func main() {
 			store: stateStore, backend: ls, led: ledger, fut: futuresSettlement,
 			gate: recovery, holds: holds, tolerance: tol,
 			restore: func(symbol string, market models.MarketType, orders []*models.Order) error {
-				return reg.GetOrCreate(symbol, market).Restore(orders)
+				eng, err := reg.GetOrCreate(symbol, market)
+				if err != nil {
+					return err
+				}
+				return eng.Restore(orders)
 			},
 			onBook: func(symbol string, market models.MarketType, id string) bool {
 				eng, gerr := reg.Get(symbol, market)
@@ -1751,7 +1755,10 @@ func validateAndPrepareOption(ctx context.Context, pool *pgxpool.Pool, symbols *
 
 	// Create a dedicated matching engine for this instrument if one does
 	// not already exist. Each option contract gets its own order book.
-	eng := reg.GetOrCreate(o.Symbol, o.Market)
+	eng, err := reg.GetOrCreate(o.Symbol, o.Market)
+	if err != nil {
+		return err
+	}
 
 	// Register the engine with market data so /ticker and /depth endpoints
 	// work for option instruments too.
@@ -1795,7 +1802,10 @@ func validateAndPrepareCombo(ctx context.Context, pool *pgxpool.Pool, reg *match
 		}
 	}
 
-	eng := reg.GetOrCreate(o.Symbol, o.Market)
+	eng, err := reg.GetOrCreate(o.Symbol, o.Market)
+	if err != nil {
+		return err
+	}
 	mdSvc.Register(o.Symbol, o.Market, eng)
 	return nil
 }

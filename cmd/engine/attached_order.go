@@ -197,6 +197,11 @@ func attachedOrderHandler(d submitDeps, attachedReg *attached.Registry) http.Han
 			SpotMaxPrice:  q.Get("spotMaxPrice"), SpotMaxSpend: q.Get("spotMaxSpend"),
 		}
 
+		if err := d.checkLegacyFuturesBook(entry); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+
 		// SPOT TP/SL added 2026-09-16 (previously FUTURES-only — see git
 		// history/session notes for why: it was never that spot couldn't
 		// support this, just that OCO reservation needed its own design,

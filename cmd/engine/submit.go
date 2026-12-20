@@ -301,6 +301,9 @@ func submitOrderPipeline(ctx context.Context, d submitDeps, o *models.Order, sli
 //
 // Requests without a client order ID bypass this gate and are not protected.
 func submitOrderPipelineWith(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, ex clientorder.Extras) (*models.Order, []*models.Trade, int, error) {
+	if err := d.checkLegacyFuturesBook(o); err != nil {
+		return nil, nil, http.StatusServiceUnavailable, err
+	}
 	if o.ClientOrderID == "" {
 		return submitOrderPipelineUnchecked(ctx, d, o, slippageBps)
 	}
@@ -342,6 +345,9 @@ type orderRun func() (*models.Order, []*models.Trade, int, error)
 // submitOrderReplayableWith is submitOrderReplayable with the matching step
 // injected. The run function runs at most once per clientOrderId.
 func submitOrderReplayableWith(ctx context.Context, d submitDeps, o *models.Order, slippageBps string, render orderRender, run orderRun) (int, []byte) {
+	if err := d.checkLegacyFuturesBook(o); err != nil {
+		return render(nil, nil, http.StatusServiceUnavailable, err)
+	}
 	if o.ClientOrderID == "" {
 		snap, trades, status, perr := run()
 		return render(snap, trades, status, perr)
@@ -561,7 +567,19 @@ func validateClientOrderID(id string) error {
 	return fmt.Errorf("invalid clientOrderId: must be 1-64 characters of [A-Za-z0-9._:-]")
 }
 
+// checkLegacyFuturesBook refuses an assigned-away V1 order before claiming an
+// order ID, writing a rejection event, or inspecting and changing V1 balances.
+func (d submitDeps) checkLegacyFuturesBook(o *models.Order) error {
+	if d.reg == nil || o == nil || o.Market != models.Futures {
+		return nil
+	}
+	return d.reg.CheckLegacyBook(o.Symbol, o.Market)
+}
+
 func submitOrderPipelineUnchecked(ctx context.Context, d submitDeps, o *models.Order, slippageBps string) (*models.Order, []*models.Trade, int, error) {
+	if err := d.checkLegacyFuturesBook(o); err != nil {
+		return nil, nil, http.StatusServiceUnavailable, err
+	}
 	// Admission gate: an account whose settlement outcome is uncertain may not
 	// reserve funds or match until reconciliation clears it. This runs before
 	// any reservation, so nothing is locked for a blocked account.

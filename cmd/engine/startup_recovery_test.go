@@ -106,7 +106,11 @@ func newRecProc(t *testing.T, pool *pgxpool.Pool, locks *fakeLocks) *recProc {
 	p.mgr = &recoveryManager{
 		store: store, backend: locks, led: led, fut: fut, gate: gate, holds: p.holds,
 		restore: func(symbol string, market models.MarketType, orders []*models.Order) error {
-			return reg.GetOrCreate(symbol, market).Restore(orders)
+			eng, err := reg.GetOrCreate(symbol, market)
+			if err != nil {
+				return err
+			}
+			return eng.Restore(orders)
 		},
 		onBook: func(symbol string, market models.MarketType, id string) bool {
 			eng, gerr := reg.Get(symbol, market)

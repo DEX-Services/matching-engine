@@ -41,6 +41,7 @@ type SeqLookup func(symbol string) uint64
 type Registry struct {
 	mu      sync.RWMutex
 	engines map[SymbolKey]*Engine
+	held    HeldFuturesContracts
 
 	pub       EventPublisher
 	factory   SettlementFactory
@@ -62,8 +63,15 @@ type Registry struct {
 // be nil (every engine then starts its sequence counter at 0, the prior
 // behavior) — see SeqLookup's doc comment.
 func NewRegistry(pub EventPublisher, factory SettlementFactory, release ReleaseFunc, seqLookup SeqLookup) *Registry {
+	return NewRegistryWithHeldFutures(pub, factory, release, seqLookup, HeldFuturesContracts{})
+}
+
+// NewRegistryWithHeldFutures prevents eager and lazy construction of any held
+// legacy book. Holds are fixed at construction; no live unhold or V2 fallback.
+func NewRegistryWithHeldFutures(pub EventPublisher, factory SettlementFactory, release ReleaseFunc, seqLookup SeqLookup, held HeldFuturesContracts) *Registry {
 	return &Registry{
 		engines:   make(map[SymbolKey]*Engine),
+		held:      held,
 		pub:       pub,
 		factory:   factory,
 		release:   release,
@@ -74,6 +82,9 @@ func NewRegistry(pub EventPublisher, factory SettlementFactory, release ReleaseF
 // Register creates an engine for the given symbol/market.
 // Returns an error if the symbol is already registered.
 func (r *Registry) Register(symbol string, market models.MarketType) (*Engine, error) {
+	if err := r.CheckLegacyBook(symbol, market); err != nil {
+		return nil, err
+	}
 	key := SymbolKey{symbol, market}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -96,6 +107,9 @@ func (r *Registry) MustRegister(symbol string, market models.MarketType) *Engine
 
 // Get returns the engine for the given symbol/market, or an error if not found.
 func (r *Registry) Get(symbol string, market models.MarketType) (*Engine, error) {
+	if err := r.CheckLegacyBook(symbol, market); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	eng, ok := r.engines[SymbolKey{symbol, market}]
@@ -106,16 +120,19 @@ func (r *Registry) Get(symbol string, market models.MarketType) (*Engine, error)
 }
 
 // GetOrCreate returns the existing engine or creates a new one.
-func (r *Registry) GetOrCreate(symbol string, market models.MarketType) *Engine {
+func (r *Registry) GetOrCreate(symbol string, market models.MarketType) (*Engine, error) {
+	if err := r.CheckLegacyBook(symbol, market); err != nil {
+		return nil, err
+	}
 	key := SymbolKey{symbol, market}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if eng, ok := r.engines[key]; ok {
-		return eng
+		return eng, nil
 	}
 	eng := r.newEngine(symbol, market)
 	r.engines[key] = eng
-	return eng
+	return eng, nil
 }
 
 // SubmitSnapshot routes an order to the correct engine and also returns a
