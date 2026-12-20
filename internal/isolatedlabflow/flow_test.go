@@ -264,7 +264,7 @@ func TestNativeCompletedFillDeficitWaterfall(t *testing.T) {
 		first, second, treasury int64
 		ready                   bool
 	}{
-		{"8-plus-12", 40, 60, 0, true}, {"12-plus-8-treasury", 0, 60, 8, true}, {"12-plus-5-unfunded", 0, 60, 5, false},
+		{"8-plus-12", 40, 60, 0, true}, {"12-plus-8-treasury", 0, 60, 8, true}, {"12-plus-5-unfunded", 0, 60, 5, false}, {"12-plus-0-unfunded", 0, 60, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := prefix()
@@ -335,7 +335,8 @@ func TestNativeCompletedFillDeficitWaterfall(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.ready {
-				if e == nil || n.Version != 0 || n.Balances[benefit(id)] != 0 || state.Incidents[id].Completion != nil {
+				wantOpen := fmt.Sprintf("%d cash", (20-12-tc.treasury)*dollar)
+				if e == nil || !strings.Contains(e.Error(), wantOpen) || n.Version != 0 || n.Balances[benefit(id)] != 0 || state.Incidents[id].Completion != nil {
 					t.Fatal("unfunded cash was finalized", n, e)
 				}
 				for k, v := range b {
@@ -360,6 +361,24 @@ func TestNativeCompletedFillDeficitWaterfall(t *testing.T) {
 			}
 			if n.Balances[Wallet("giver1")] != 148*dollar {
 				t.Fatal("second donor cash net")
+			}
+			if n.Balances[Funds(p+"-giver1")] != 0 || n.Balances[treasury(p+"-treasury")] != 0 || n.Balances[Wallet("debtor")] != 0 {
+				t.Fatalf("donor or treasury commitments not reconciled: %v", n.Balances)
+			}
+			committed, _, e := db.ReadEffect(ctx, p, c.ID)
+			if e != nil {
+				t.Fatal(e)
+			}
+			paid := make(map[string]int64)
+			for _, tr := range committed.Transfers {
+				if tr.To == benefit(id) {
+					paid[tr.From] += tr.Atoms
+				}
+			}
+			if len(paid) != 2 || paid[Funds(p+"-giver1")] != 12*dollar ||
+				(tc.first > 0 && paid[Funds(p+"-giver0")] != 8*dollar) ||
+				(tc.treasury > 0 && paid[treasury(p+"-treasury")] != 8*dollar) {
+				t.Fatalf("durable benefit sources were not the proven profit / funded treasury: %v", paid)
 			}
 			replay, e := Run(ctx, db, p, c)
 			if e != nil || !replay.Replayed {
@@ -437,5 +456,45 @@ func TestNativePartialNormalThenRankedADLTwoDirections(t *testing.T) {
 				t.Fatalf("native ranked recovery %+v", plan)
 			}
 		})
+	}
+}
+
+func TestNativeAdverseFourUnitProposalCannotSpendFeeLock(t *testing.T) {
+	ctx, db := env(t)
+	s := schedule(t)
+	p := prefix()
+	l := lab.OpenLot{Qty: 4 * dollar, EntryNotional: 400 * dollar, RiskMargin: 40 * dollar, ForcedReserve: 8 * dollar}
+	draft, e := lab.PlanClose(l, s, lab.Long, lab.Liquidation, 4*dollar, 85*dollar, false)
+	if e != nil || draft.PnL != -60*dollar || draft.TradingDeficit != 20*dollar || draft.ForcedFee != 8*dollar {
+		t.Fatalf("incorrect hypothetical adverse close: %+v %v", draft, e)
+	}
+	now := time.Now()
+	matchID, incident := p+"-adverse", p+"-incident"
+	fixture := Scenario{Contract: contract,
+		Lots: map[string]Lot{"at-risk": {Account: "debtor", Side: lab.Long, Schedule: s, Open: l, Version: 1}},
+		Matches: map[string]MatchProof{matchID: {Kind: Close, Account: "debtor", Contract: contract, LotID: "at-risk", IncidentID: incident, Quantity: 4 * dollar, Price: 85 * dollar, Mark: 85 * dollar,
+			CloseKind: lab.Liquidation, ObservedAt: now, ExpiresAt: now.Add(time.Minute), ExpectedLotVersion: 1}},
+	}
+	b := map[string]int64{Wallet("debtor"): 0, Risk("at-risk"): 40 * dollar, Reserve("at-risk"): 8 * dollar, feeTreasury: 0, clearing: 0, benefit(incident): 0}
+	if e = Seed(ctx, db, p, fixture, b); e != nil {
+		t.Fatal(e)
+	}
+	c := Command{Kind: Close, ID: p + "-bad-fill", Account: "debtor", LotID: "at-risk", IncidentID: incident, ProofID: matchID}
+	for i := 0; i < 2; i++ {
+		if _, e = Run(ctx, db, p, c); e == nil || !strings.Contains(e.Error(), "unfunded trading deficit") {
+			t.Fatalf("unfunded proposal accepted: %v", e)
+		}
+	}
+	n, recovered, e := info(ctx, db, p)
+	if e != nil || n.Version != 0 || recovered.Lots["at-risk"].Open != l {
+		t.Fatalf("unfunded proposal mutated the position or ledger: %v", e)
+	}
+	for account, v := range b {
+		if n.Balances[account] != v {
+			t.Fatalf("unfunded entry mutated %s", account)
+		}
+	}
+	if _, _, e = db.ReadEffect(ctx, p, c.ID); !errors.Is(e, j.ErrNotFound) {
+		t.Fatalf("unfunded proposal wrote a successful receipt: %v", e)
 	}
 }
