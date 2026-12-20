@@ -86,3 +86,26 @@ The fixture schema and workload are synthetic. Standard startup remains
 disabled; no actual broker, WebSocket delivery, approved operational receiver,
 payload retrieval service, live writer/custody evidence or capacity/ordering
 guarantee is established by this test.
+
+## Private owned order admission and native opening proof
+
+The separate private owned-authority client carries an independently issued
+gateway ticket only on admission. It verifies the exact canonical reserve
+receipt's order/effect, stored command digest and original writer generation;
+an empty commitment or mixed response is unknown, not a funded admission.
+RESTING/FILLED placement seals bind the exact deterministic owned order ID and
+version. Opening preparation binds the actual native Book candidate, canonical
+candidate bytes, the deterministic effect and derived evidence ID. Preparation
+is not execution or a publish acknowledgement.
+
+The payload's release epoch and the header's writer lease generation are
+independent. The native fixture uses release epoch 11 with writer generation
+14, then uses a replacement private endpoint and generation 15 to replay the
+original generation-14 reserve. This is an isolated single-host test. An
+independent canonical wallet procedure commits the precise Book-generated
+effect after the matcher has stopped before accepting/publishing it, and only
+then can the next owned call verify the final placement seal. Normal matcher
+initialization still does not use these write clients: operator-issued gateway
+capabilities, the complete canonical authority provider, live custody, signed
+held-market migration, and the approved publication destination remain
+separate prerequisites.
