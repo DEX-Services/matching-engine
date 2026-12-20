@@ -21,14 +21,15 @@ import (
 // signed wallet reader. Verified is not a client order or an approval flag. A
 // single runtime owner must fence other writers before it fetches this snapshot.
 type RecoverySnapshot struct {
-	Version         int               `json:"version"`
-	Symbol          string            `json:"symbol"`
-	ThroughSequence int64             `json:"throughSequence"`
-	Verified        bool              `json:"verified"`
-	Orders          []RecoveryOrder   `json:"orders"`
-	Lots            []RecoveryLot     `json:"lots"`
-	Receipts        []RecoveryReceipt `json:"receipts"`
-	Seal            *RecoverySeal     `json:"seal,omitempty"`
+	Version         int                  `json:"version"`
+	Symbol          string               `json:"symbol"`
+	ThroughSequence int64                `json:"throughSequence"`
+	Verified        bool                 `json:"verified"`
+	Orders          []RecoveryOrder      `json:"orders"`
+	Lots            []RecoveryLot        `json:"lots"`
+	Receipts        []RecoveryReceipt    `json:"receipts"`
+	Seal            *RecoverySeal        `json:"seal,omitempty"`
+	Restriction     *RecoveryRestriction `json:"restriction,omitempty"`
 }
 
 // RecoverySeal records the exact attested audit/custody view. It is not a
@@ -38,6 +39,22 @@ type RecoverySeal struct {
 	StateDigest string `json:"stateDigest"`
 	EventCount  int    `json:"eventCount"`
 	ExpiresUnix int64  `json:"expiresUnix"`
+}
+
+// RecoveryRestriction is attested only on the dedicated pending-scope
+// transcript. It is never an ordinary Book readiness flag or a payout.
+type RecoveryRestriction struct {
+	WindowID      string `json:"windowId"`
+	WindowVersion int64  `json:"windowVersion"`
+	PendingCount  int64  `json:"pendingCount"`
+	LiabilityRaw  int64  `json:"liabilityRaw"`
+	EscrowRaw     int64  `json:"escrowRaw"`
+	ProofDigest   string `json:"proofDigest"`
+}
+
+func (r RecoveryRestriction) valid(through int64) bool {
+	return recoveryID(r.WindowID) && r.WindowVersion > 0 && r.PendingCount > 0 && r.PendingCount <= through && r.LiabilityRaw > 0 &&
+		r.EscrowRaw >= r.LiabilityRaw && recoveryHex64.MatchString(r.ProofDigest)
 }
 
 type RecoveryReceipt struct {
@@ -130,6 +147,16 @@ func recoveryID(s string) bool { return len(s) <= 101 && id.MatchString(s) }
 // native book sorts by time priority; epoch+nanos is a deterministic encoding of
 // the durable monotonic priority rank (not a customer wall-clock timestamp).
 func RestoreVerifiedBook(ctx context.Context, s RecoverySnapshot, writer EvidenceWriter, client *Client) (*RecoveredBook, error) {
+	if s.Restriction != nil {
+		return nil, ErrMarketWindowProof
+	}
+	return restoreVerifiedBook(ctx, s, writer, client, false)
+}
+
+func restoreVerifiedBook(ctx context.Context, s RecoverySnapshot, writer EvidenceWriter, client *Client, halted bool) (*RecoveredBook, error) {
+	if (s.Restriction != nil) != halted || (halted && (s.Seal == nil || s.Seal.ExpiresUnix <= time.Now().Unix() || !s.Restriction.valid(s.ThroughSequence))) {
+		return nil, ErrMarketWindowProof
+	}
 	if !s.Verified || s.Version != 2 || !recoveryID(s.Symbol) || s.ThroughSequence < 0 || s.ThroughSequence >= math.MaxInt64 || len(s.Orders) > 20000 || len(s.Lots) > 20000 {
 		return nil, errors.New("unverified V2 book snapshot")
 	}
@@ -203,6 +230,9 @@ func RestoreVerifiedBook(ctx context.Context, s RecoverySnapshot, writer Evidenc
 	// Wallet journal sequence orders its financial transitions. It is not the
 	// native event sequence, so no event/stream restart claim is made here.
 	b := x.NewBook()
+	if halted {
+		b.Halt()
+	}
 	if e = b.Restore(orders); e != nil {
 		b.Stop()
 		return nil, e

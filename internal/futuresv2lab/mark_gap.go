@@ -44,15 +44,45 @@ type markedGapIntent struct {
 	policy                                               string
 }
 
-// ExecuteMarkedGap reads the actual marketdata ticker, evaluates MMR, and
-// sends a bounded reduce-only IOC against a real native resting reduction.
-// An index/mark, liquidity indication, canceled order or rejected settlement
-// is never reconstructed as a historical execution. The genuine signed
-// wallet must derive and fund any eligible gap in its own transaction.
-// Caller must already have exclusive ownership of this Book and writer.
-// This scoped mode does not bypass a halted matcher or invent counterparties.
-func (b *RecoveredBook) ExecuteMarkedGap(ctx context.Context, market *marketdata.Service, policy MarkRiskReader, plan MarkedGapPlan) ([]*models.Trade, error) {
-	if b == nil || b.Engine == nil || b.Settlement == nil || ctx == nil || market == nil || policy == nil ||
+type scopedMark struct {
+	price             fixedpoint.Fixed
+	observed, expires time.Time
+}
+
+// ExecuteTrustedMarkedGap is explicitly opt-in and uses only the concrete
+// mutually authenticated, durably sequenced feed. Denied samples never
+// fall back to local prices. Wallet decides actual price, funding, custody.
+// Caller still owns the isolated matcher and trusted coordinator plan.
+func (b *RecoveredBook) ExecuteTrustedMarkedGap(ctx context.Context, feed *TrustedMarkFeed, policy MarkRiskReader, plan MarkedGapPlan) ([]*models.Trade, error) {
+	if feed == nil {
+		return nil, ErrTrustedMarkDenied
+	}
+	return b.executeMarkedGap(ctx, policy, plan, func(ctx context.Context, symbol string) (scopedMark, error) {
+		v, e := feed.ReadTrustedMark(ctx, symbol)
+		if e != nil || v.Symbol != symbol || !recoveryID(v.Issuer) || !recoveryID(v.Epoch) || v.Sequence < 1 {
+			return scopedMark{}, ErrTrustedMarkDenied
+		}
+		return scopedMark{v.MarkPrice, v.ObservedAt, v.ExpiresAt}, nil
+	})
+}
+
+// executeFixtureMarkedGap is only used by explicit native fixtures. A local
+// ticker is not an authenticated upstream feed or a production fallback.
+func (b *RecoveredBook) executeFixtureMarkedGap(ctx context.Context, market *marketdata.Service, policy MarkRiskReader, plan MarkedGapPlan) ([]*models.Trade, error) {
+	if market == nil {
+		return nil, ErrMarkedGapDenied
+	}
+	return b.executeMarkedGap(ctx, policy, plan, func(_ context.Context, symbol string) (scopedMark, error) {
+		v, e := market.Ticker(symbol, models.Futures)
+		if e != nil || v == nil || v.Symbol != symbol || v.Market != models.Futures {
+			return scopedMark{}, ErrMarkedGapDenied
+		}
+		return scopedMark{v.MarkPrice, v.LastTradeAt, v.LastTradeAt.Add(30 * time.Second)}, nil
+	})
+}
+
+func (b *RecoveredBook) executeMarkedGap(ctx context.Context, policy MarkRiskReader, plan MarkedGapPlan, read func(context.Context, string) (scopedMark, error)) ([]*models.Trade, error) {
+	if b == nil || b.Engine == nil || b.Settlement == nil || ctx == nil || read == nil || policy == nil ||
 		!recoveryID(plan.IncidentID) || !recoveryID(plan.RestingOrderID) || !recoveryID(plan.ForcedLotID) {
 		return nil, ErrMarkedGapDenied
 	}
@@ -72,20 +102,24 @@ func (b *RecoveredBook) ExecuteMarkedGap(ctx context.Context, market *marketdata
 		p.ExpiresAt.Sub(now) > time.Minute || p.MaintenanceRate <= 0 || p.MaintenanceRate >= releaseRateScale {
 		return nil, ErrMarkedGapDenied
 	}
-	tick, e := market.Ticker(s.symbol, models.Futures)
-	if e != nil || tick == nil || tick.Symbol != s.symbol || tick.Market != models.Futures || tick.MarkPrice <= 0 ||
-		tick.LastTradeAt.IsZero() || tick.LastTradeAt.After(now) || now.Sub(tick.LastTradeAt) > 30*time.Second {
+	tick, e := read(ctx, s.symbol)
+	now = time.Now()
+	if e != nil {
+		return nil, e
+	}
+	if tick.price <= 0 || tick.observed.IsZero() || tick.observed.After(now) || !tick.expires.After(now) ||
+		tick.expires.Sub(tick.observed) > 30*time.Second || !p.ExpiresAt.After(now) {
 		return nil, ErrMarkedGapDenied
 	}
 	// Use monotonically observed trade timestamps within this exact owned
 	// Book. A late earlier tick cannot regain authority merely because its
 	// timestamp is still within the maximum age. This is not yet a durable
 	// external-feed source sequence across matcher restarts.
-	if tick.LastTradeAt.Before(b.markedLatest) || (tick.LastTradeAt.Equal(b.markedLatest) && tick.MarkPrice != b.markedPrice) {
+	if tick.observed.Before(b.markedLatest) || (tick.observed.Equal(b.markedLatest) && tick.price != b.markedPrice) {
 		return nil, ErrMarkedGapDenied
 	}
-	b.markedLatest, b.markedPrice = tick.LastTradeAt, tick.MarkPrice
-	n, e := releaseProduct(l.QuantityRaw, int64(tick.MarkPrice), releaseNotionalDen, false, false)
+	b.markedLatest, b.markedPrice = tick.observed, tick.price
+	n, e := releaseProduct(l.QuantityRaw, int64(tick.price), releaseNotionalDen, false, false)
 	if e != nil || n <= 0 {
 		return nil, ErrMarkedGapDenied
 	}
@@ -101,7 +135,7 @@ func (b *RecoveredBook) ExecuteMarkedGap(ctx context.Context, market *marketdata
 		side = models.Sell
 		tol = fixedpoint.MustFromString("0.99")
 	}
-	bound := tick.MarkPrice.Mul(tol)
+	bound := tick.price.Mul(tol)
 	if bound <= 0 {
 		return nil, ErrMarkedGapDenied
 	}
@@ -153,8 +187,8 @@ func (b *RecoveredBook) ExecuteMarkedGap(ctx context.Context, market *marketdata
 		return nil, ErrMarkedGapDenied
 	}
 	s.markIntent = &markedGapIntent{maker: maker.ID, taker: oid, forcedLot: l.LotID, oppositeLot: other.LotID, mode: "bankruptcy-gap",
-		incident: plan.IncidentID, side: side, actualPrice: maker.Price, quantity: order.Quantity, expires: minTime(p.ExpiresAt, tick.LastTradeAt.Add(30*time.Second)),
-		markPrice: tick.MarkPrice, observed: tick.LastTradeAt, policy: p.PolicyID}
+		incident: plan.IncidentID, side: side, actualPrice: maker.Price, quantity: order.Quantity, expires: minTime(p.ExpiresAt, tick.expires),
+		markPrice: tick.price, observed: tick.observed, policy: p.PolicyID}
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.markIntent = nil; s.mu.Unlock() }()
 	if e = s.Bind(binding); e != nil {

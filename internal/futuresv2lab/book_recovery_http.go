@@ -20,17 +20,19 @@ import (
 )
 
 const BookRecoveryPath = "/internal/v2/futures/book-recovery"
+const RestrictedBookRecoveryPath = "/internal/v2/futures/restricted-book-recovery"
 
 const (
-	recoveryPageAuth    = "BitDx Futures V2 recovery page v3\x00"
-	recoveryNonceHead   = "X-Bitdx-Recovery-Nonce"
-	recoveryCursorHead  = "X-Bitdx-Recovery-Cursor"
-	recoverySigHead     = "X-Bitdx-Recovery-Signature"
-	recoveryMaxPage     = 2 << 20
-	recoveryMaxBytes    = 64 << 20
-	recoveryMaxRequests = 1024
-	recoveryMaxRows     = 20000
-	recoveryMaxReceipts = 100000
+	recoveryPageAuth           = "BitDx Futures V2 recovery page v3\x00"
+	restrictedRecoveryPageAuth = "BitDx Futures V2 restricted recovery page v3\x00"
+	recoveryNonceHead          = "X-Bitdx-Recovery-Nonce"
+	recoveryCursorHead         = "X-Bitdx-Recovery-Cursor"
+	recoverySigHead            = "X-Bitdx-Recovery-Signature"
+	recoveryMaxPage            = 2 << 20
+	recoveryMaxBytes           = 64 << 20
+	recoveryMaxRequests        = 1024
+	recoveryMaxRows            = 20000
+	recoveryMaxReceipts        = 100000
 )
 
 var (
@@ -55,12 +57,13 @@ type recoveryIdentity struct {
 }
 type recoveryPage struct {
 	recoveryIdentity
-	Offset     int               `json:"offset"`
-	NextCursor string            `json:"nextCursor"`
-	Sealed     bool              `json:"sealed"`
-	Orders     []RecoveryOrder   `json:"orders"`
-	Lots       []RecoveryLot     `json:"lots"`
-	Receipts   []RecoveryReceipt `json:"receipts"`
+	Offset      int               `json:"offset"`
+	NextCursor  string            `json:"nextCursor"`
+	Sealed      bool              `json:"sealed"`
+	Orders      []RecoveryOrder   `json:"orders"`
+	Lots        []RecoveryLot     `json:"lots"`
+	Receipts    []RecoveryReceipt `json:"receipts"`
+	Restriction json.RawMessage   `json:"restriction,omitempty"`
 }
 
 func (i recoveryIdentity) valid(symbol, nonce string, unix int64) bool {
@@ -80,7 +83,11 @@ func (i recoveryIdentity) total() int { return i.OrderCount + i.LotCount + i.Rec
 // transcript always returns an empty snapshot: no partial orders or funds
 // can be published before the service seals the still-current exact watermark.
 func (c *Client) FetchBookRecovery(ctx context.Context, symbol string) (RecoverySnapshot, error) {
-	if c == nil || c.http == nil || !bookRecoverySymbol.MatchString(symbol) || !strings.HasSuffix(c.url, SettlementPath) {
+	return c.fetchCompleteRecovery(ctx, symbol, false)
+}
+
+func (c *Client) fetchCompleteRecovery(ctx context.Context, symbol string, restricted bool) (RecoverySnapshot, error) {
+	if ctx == nil || c == nil || c.http == nil || !bookRecoverySymbol.MatchString(symbol) || !strings.HasSuffix(c.url, SettlementPath) {
 		return RecoverySnapshot{}, errors.New("invalid V2 recovery request")
 	}
 	ctx, done := context.WithTimeout(ctx, 60*time.Second)
@@ -90,7 +97,12 @@ func (c *Client) FetchBookRecovery(ctx context.Context, symbol string) (Recovery
 		return RecoverySnapshot{}, ErrUnknown
 	}
 	nonce := hex.EncodeToString(n[:])
-	url := strings.TrimSuffix(c.url, SettlementPath) + BookRecoveryPath + "?symbol=" + symbol
+	path, domain := BookRecoveryPath, recoveryPageAuth
+	if restricted {
+		path, domain = RestrictedBookRecoveryPath, restrictedRecoveryPageAuth
+	}
+	url := strings.TrimSuffix(c.url, SettlementPath) + path + "?symbol=" + symbol
+	var restriction RecoveryRestriction
 	var staged RecoverySnapshot
 	var scope recoveryIdentity
 	var cursor string
@@ -101,12 +113,31 @@ func (c *Client) FetchBookRecovery(ctx context.Context, symbol string) (Recovery
 		if ctx.Err() != nil {
 			break
 		}
-		r, size, e := c.fetchRecoveryPage(ctx, url, nonce, cursor)
+		r, size, e := c.fetchRecoveryPage(ctx, url, nonce, cursor, domain)
 		if e != nil {
 			return RecoverySnapshot{}, e
 		}
 		spent += size
 		if spent > recoveryMaxBytes || !r.recoveryIdentity.valid(symbol, nonce, time.Now().Unix()) {
+			break
+		}
+		if restricted {
+			if len(r.Restriction) == 0 {
+				break
+			}
+			d := json.NewDecoder(bytes.NewReader(r.Restriction))
+			d.DisallowUnknownFields()
+			var observed RecoveryRestriction
+			if d.Decode(&observed) != nil || d.Decode(new(any)) != io.EOF || !observed.valid(r.ThroughSequence) {
+				break
+			}
+			if request == 0 {
+				restriction = observed
+			}
+			if observed != restriction {
+				break
+			}
+		} else if len(r.Restriction) != 0 {
 			break
 		}
 		if request == 0 {
@@ -123,6 +154,9 @@ func (c *Client) FetchBookRecovery(ctx context.Context, symbol string) (Recovery
 				staged.ThroughSequence = scope.ThroughSequence
 				staged.Verified = true
 				staged.Seal = &RecoverySeal{scope.SnapshotID, scope.StateDigest, scope.EventCount, scope.ExpiresUnix}
+				if restricted {
+					staged.Restriction = &restriction
+				}
 				return staged, nil
 			}
 			break
@@ -155,7 +189,7 @@ func (c *Client) FetchBookRecovery(ctx context.Context, symbol string) (Recovery
 	return RecoverySnapshot{}, ErrUnknown
 }
 
-func (c *Client) fetchRecoveryPage(ctx context.Context, url, nonce, cursor string) (recoveryPage, int, error) {
+func (c *Client) fetchRecoveryPage(ctx context.Context, url, nonce, cursor, domain string) (recoveryPage, int, error) {
 	// Retrying the same cursor is a pure fetch; it keeps the nonce and offset.
 	// Initial snapshot selection or an authoritative conflict never retries.
 	attempts := 1
@@ -195,7 +229,7 @@ func (c *Client) fetchRecoveryPage(ctx context.Context, url, nonce, cursor strin
 		}
 		sig, _ := hex.DecodeString(sigs[0])
 		m := hmac.New(sha256.New, []byte(c.secret))
-		_, _ = m.Write([]byte(recoveryPageAuth))
+		_, _ = m.Write([]byte(domain))
 		_, _ = m.Write(raw)
 		if !hmac.Equal(sig, m.Sum(nil)) {
 			break

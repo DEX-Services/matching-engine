@@ -91,7 +91,7 @@ func TestNativeV2MarkedGapUsesActualPriceAndTreasury(t *testing.T) {
 			p := markFixturePolicy{MarkRiskApproval{Symbol: releaseSymbol, PolicyID: releasePolicy, MaintenanceRate: 500_000, ExpiresAt: time.Now().Add(45 * time.Second)}}
 			tryDeny := func(label string, m markFixturePolicy, selected MarkedGapPlan) {
 				t.Helper()
-				fills, e := book.ExecuteMarkedGap(ctx, md, m, selected)
+				fills, e := book.executeFixtureMarkedGap(ctx, md, m, selected)
 				if !errors.Is(e, ErrMarkedGapDenied) || len(fills) != 0 || book.Engine.IsHalted() {
 					t.Fatalf("%s: unproved state attempted or halted the book: %v", label, e)
 				}
@@ -134,7 +134,14 @@ func TestNativeV2MarkedGapUsesActualPriceAndTreasury(t *testing.T) {
 			if proofs != 0 || receipts != 0 {
 				t.Fatal("mark or invalid candidates created an execution")
 			}
-			trades, e := book.ExecuteMarkedGap(ctx, md, p, plan)
+			var trades []*models.Trade
+			var feed *TrustedMarkFeed
+			if row.side == "SHORT" && row.fund > 0 {
+				feed = prepareNativeTrustedMark(t, ctx, db, row.mark)
+				trades, e = book.ExecuteTrustedMarkedGap(ctx, feed, p, plan)
+			} else {
+				trades, e = book.executeFixtureMarkedGap(ctx, md, p, plan)
+			}
 			count()
 			if row.fund == 0 {
 				var h *HTTPError
@@ -149,6 +156,15 @@ func TestNativeV2MarkedGapUsesActualPriceAndTreasury(t *testing.T) {
 			}
 			if e != nil || len(trades) != 1 || trades[0].Price != quote || trades[0].Quantity != qty || proofs != 1 || receipts != 1 {
 				t.Fatalf("prefunded native actual-price execution: %v (%d/%d)", e, proofs, receipts)
+			}
+			if feed != nil {
+				var seq int64
+				if e = db.QueryRow(ctx, `SELECT last_sequence FROM futures_v2_trusted_mark_journal WHERE contract=$1`, releaseSymbol).Scan(&seq); e != nil || seq != 1 {
+					t.Fatalf("actual trusted feed sequence was not persisted: %d %v", seq, e)
+				}
+				if v, e := feed.ReadTrustedMark(ctx, releaseSymbol); !errors.Is(e, ErrTrustedMarkDenied) || v != (TrustedMark{}) {
+					t.Fatal("committed mark sequence could be repeated")
+				}
 			}
 			var seenMark, observed int64
 			var durablePolicy string
@@ -280,6 +296,10 @@ func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Contex
 }
 
 func sealAndPayNativeMarkedGap(t *testing.T, ctx context.Context, db *pgxpool.Pool, c *Client, winner string, gap int64) {
+	sealAndPayNativeMarkedGapWithOwnedPosition(t, ctx, db, c, winner, gap, 100_000_000, 0)
+}
+
+func sealAndPayNativeMarkedGapWithOwnedPosition(t *testing.T, ctx context.Context, db *pgxpool.Pool, c *Client, winner string, gap, totalBefore, otherLock int64) {
 	t.Helper()
 	const window, owner = "native-mark-window", "release-maker-second"
 	original, _, e := walletRow(ctx, db, winner)
@@ -287,7 +307,7 @@ func sealAndPayNativeMarkedGap(t *testing.T, ctx context.Context, db *pgxpool.Po
 		t.Fatalf("winner received unpaid gap before recovery: %d %v", original, e)
 	}
 	tot, lock, e := walletRow(ctx, db, owner)
-	if e != nil || tot != 100_000_000 || lock != gap {
+	if e != nil || tot != totalBefore || lock != gap+otherLock {
 		t.Fatalf("reserve was spent before actual signed recovery: %d %d %v", tot, lock, e)
 	}
 	cfg := db.Config().ConnConfig
@@ -331,7 +351,7 @@ func sealAndPayNativeMarkedGap(t *testing.T, ctx context.Context, db *pgxpool.Po
 		t.Fatalf("final payee wallet did not receive exactly its pending gap: %d %v", completed, e)
 	}
 	total, held, e := walletRow(ctx, db, owner)
-	if e != nil || total != tot-gap || held != 0 {
+	if e != nil || total != tot-gap || held != otherLock {
 		t.Fatalf("separate reserve was not the exact final payer: %d %d %v", total, held, e)
 	}
 	replayed, e := c.Execute(ctx, cmd)
@@ -342,4 +362,32 @@ func sealAndPayNativeMarkedGap(t *testing.T, ctx context.Context, db *pgxpool.Po
 	if e != nil || again != completed {
 		t.Fatalf("payout replay moved wallet twice: %d %v", again, e)
 	}
+}
+
+func prepareNativeTrustedMark(t *testing.T, ctx context.Context, db *pgxpool.Pool, mark string) *TrustedMarkFeed {
+	t.Helper()
+	if _, e := db.Exec(ctx, syntheticTrustedMarkDDL, pgx.QueryExecModeSimpleProtocol); e != nil {
+		t.Fatal(e)
+	}
+	_, cfg := syntheticMarkTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.URL.Path != TrustedMarkPath || r.URL.RawQuery != "symbol="+releaseSymbol {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		v := trustedMarkReply{releaseSymbol, markTestIssuer, markTestEpoch, 1, mark, time.Now().UTC().Add(-time.Millisecond).Truncate(time.Microsecond)}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}))
+	cfg.Symbol = releaseSymbol
+	cfg.MaxAge = 10 * time.Second
+	// Provision a synthetic issuer epoch only for this disposable database.
+	if _, e := db.Exec(ctx, `INSERT INTO public.futures_v2_trusted_mark_journal(contract,issuer,epoch,reader_role,active)
+ VALUES($1,$2,$3,SESSION_USER,true)`, cfg.Symbol, cfg.Issuer, cfg.Epoch); e != nil {
+		t.Fatal(e)
+	}
+	f, e := NewTrustedMarkFeed(cfg, db)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return f
 }

@@ -180,3 +180,79 @@ func TestFuturesV2PagedRecoveryClientRequiresCompleteSignedTranscript(t *testing
 		})
 	}
 }
+
+func TestFuturesV2RestrictedTranscriptRejectsWrongProofAndMode(t *testing.T) {
+	for _, name := range []string{"valid", "missing", "null", "weak escrow", "bad digest", "changing version", "multiple receipt state", "wrong domain", "missing scope on seal", "ordinary not allowed"} {
+		t.Run(name, func(t *testing.T) {
+			var frame atomic.Int64
+			var first atomic.Pointer[recoveryIdentity]
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := frame.Add(1)
+				ordinary := name == "ordinary not allowed"
+				path, domain := RestrictedBookRecoveryPath, restrictedRecoveryPageAuth
+				if ordinary {
+					path, domain = BookRecoveryPath, recoveryPageAuth
+				}
+				if r.URL.Path != path || r.Header.Get("X-Engine-Secret") != testPagerSecret {
+					t.Error("wrong private scope before decoding")
+					w.WriteHeader(403)
+					return
+				}
+				scope := fakeRecoveryScope(r.Header.Get(recoveryNonceHead))
+				first.CompareAndSwap(nil, &scope)
+				p := fakeRecoveryPage(*first.Load(), r.Header.Get(recoveryCursorHead))
+				rest := RecoveryRestriction{"fixed-pending-window", 1, 1, 18_000_000, 18_000_000, strings.Repeat("d", 64)}
+				if name == "weak escrow" {
+					rest.EscrowRaw--
+				}
+				if name == "bad digest" {
+					rest.ProofDigest = "changed"
+				}
+				if name == "changing version" && i > 1 {
+					rest.WindowVersion++
+				}
+				if name == "multiple receipt state" {
+					rest.PendingCount = scope.ThroughSequence + 1
+				}
+				p.Restriction, _ = json.Marshal(rest)
+				if name == "missing" || (name == "missing scope on seal" && p.Sealed) {
+					p.Restriction = nil
+				}
+				if name == "null" {
+					p.Restriction = json.RawMessage("null")
+				}
+				if name == "wrong domain" {
+					domain = recoveryPageAuth
+				}
+				wire, e := json.Marshal(p)
+				if e != nil {
+					t.Error(e)
+					return
+				}
+				m := hmac.New(sha256.New, []byte(testPagerSecret))
+				_, _ = m.Write([]byte(domain))
+				_, _ = m.Write(wire)
+				w.Header().Set(recoverySigHead, hex.EncodeToString(m.Sum(nil)))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(wire)
+			}))
+			defer server.Close()
+			c, e := NewClient(server.URL, testPagerSecret)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer c.Close()
+			s, e := c.fetchCompleteRecovery(context.Background(), testPagerSymbol, name != "ordinary not allowed")
+			if name == "valid" {
+				if e != nil || s.Restriction == nil || s.Restriction.PendingCount != 1 || len(s.Receipts) != 2 {
+					t.Fatalf("complete correct restricted seal: %v", e)
+				}
+				if b, e := RestoreVerifiedBook(context.Background(), s, nil, c); e == nil || b != nil {
+					t.Fatal("restricted transcript entered ordinary Book")
+				}
+			} else if e == nil || !reflect.DeepEqual(s, RecoverySnapshot{}) {
+				t.Fatalf("untrusted or mis-scoped restricted projection exposed partial state: %+v %v", s, e)
+			}
+		})
+	}
+}

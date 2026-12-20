@@ -51,17 +51,19 @@ type RestrictedWindowCancellation interface {
 // writer, amendment, mark triggers, bot replacement, or an unhalt transition.
 // Ordinary startup and V1/other markets do not select this adapter.
 type RestrictedMarket struct {
-	mu         sync.Mutex
-	symbol     string
-	engine     *matching.Engine
-	settlement *Settlement
-	recovered  *RecoveredBook
-	wallet     *Client
-	reader     RestrictedWindowReader
-	sweep      RestrictedWindowCancellation
-	known      *RestrictedWindow
-	closed     bool
-	confirmed  map[restrictedCancelKey]Result
+	mu           sync.Mutex
+	symbol       string
+	engine       *matching.Engine
+	settlement   *Settlement
+	recovered    *RecoveredBook
+	wallet       *Client
+	reader       RestrictedWindowReader
+	sweep        RestrictedWindowCancellation
+	known        *RestrictedWindow
+	pendingScope *RecoveryRestriction
+	releaseOwner func()
+	closed       bool
+	confirmed    map[restrictedCancelKey]Result
 }
 
 type restrictedCancelKey struct {
@@ -135,7 +137,16 @@ func (m *RestrictedMarket) CancelOwned(ctx context.Context, symbol, account, ord
 	if m.closed {
 		return Result{}, ErrMarketFundingHalt
 	}
-	return m.cancel(ctx, restrictedCancelKey{order, account, version}, nil)
+	key := restrictedCancelKey{order, account, version}
+	if m.pendingScope != nil {
+		w, e := m.wallet.CurrentRestrictedWindow(ctx, m.symbol)
+		if e != nil || !m.validWindow(w, time.Now()) {
+			return Result{}, ErrMarketWindowProof
+		}
+		m.known = &w
+		return m.cancel(ctx, key, &w)
+	}
+	return m.cancel(ctx, key, nil)
 }
 
 // Enforce cancels only known risk-increasing resting V2 orders of this exact
@@ -192,6 +203,9 @@ func (m *RestrictedMarket) Enforce(ctx context.Context) (confirmed int, err erro
 func (m *RestrictedMarket) validWindow(w RestrictedWindow, now time.Time) bool {
 	if w.Symbol != m.symbol || !recoveryID(w.ID) || w.Revision <= 0 || !w.Unresolved || w.ObservedAt.IsZero() || w.ObservedAt.After(now) ||
 		!w.ExpiresAt.After(now) || w.ExpiresAt.Sub(w.ObservedAt) > 30*time.Second {
+		return false
+	}
+	if m.pendingScope != nil && (m.pendingScope.WindowID != w.ID || m.pendingScope.WindowVersion != w.Revision) {
 		return false
 	}
 	// A new observed window or higher generation may require restart and
@@ -259,5 +273,8 @@ func (m *RestrictedMarket) Stop() {
 	if !m.closed {
 		m.closed = true
 		m.engine.Stop()
+		if m.releaseOwner != nil {
+			m.releaseOwner()
+		}
 	}
 }
