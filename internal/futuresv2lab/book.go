@@ -205,8 +205,20 @@ func (s *Settlement) Settle(t *models.Trade) error {
 	if e = s.writer.RecordMatch(ctx, t.ID, x); e != nil {
 		return e
 	}
-	if _, e = s.wallet.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effectFor(t.ID), Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident, WindowID: windowID, WindowVersion: windowVersion}); e != nil {
+	effect := effectFor(t.ID)
+	if _, e = s.wallet.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effect, Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident, WindowID: windowID, WindowVersion: windowVersion}); e != nil {
 		return e
+	}
+	if s.wallet.writerLease != nil {
+		p, e := s.wallet.CommitWriterPublication(ctx, s.symbol, effect, t.ID)
+		if e != nil {
+			return e
+		}
+		// A true successor can reconcile a committed outbox independently
+		// from matching. Never apply that read to a new in-memory match.
+		if p.Replayed {
+			return ErrWriterPublication
+		}
 	}
 	for _, key := range []string{t.BuyOrder.ID, t.SellOrder.ID} {
 		b := s.bound[key]

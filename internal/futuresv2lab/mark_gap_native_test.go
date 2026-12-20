@@ -218,7 +218,7 @@ func setupNativeMarkedGap(t *testing.T, name string, fund int64) (context.Contex
 	dsn = fmt.Sprintf("host=%s port=%d dbname=%s user=bitdx_wallet_v2 sslmode=disable", dir, cfg.ConnConfig.Port, dbname)
 	users := releaseUsers()[:5]
 	leaseScope := ""
-	if name == "writer-lease" {
+	if name == "writer-lease" || name == "writer-publication" {
 		leaseScope = releaseSymbol
 	}
 	origin, key, walletDone := startWalletWithFencedScope(t, ctx, dir, dsn, leaseScope, users...)
