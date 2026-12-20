@@ -27,3 +27,30 @@ ADL, move collateral, or enable the standard matcher V2 startup flag.
   HTTPS client. A fixture dropped the response and confirmed byte-identical
   replay. This is transport verification, not production certificate issuance,
   standard wallet posting, matched-order read models, or deployment approval.
+
+### Private recovery snapshot
+
+`Client.ReadRecovery` reuses the same pinned server/worker mTLS identity and
+current exact contract lease but posts only to the private
+`/internal/v2/futures/recovery/snapshot` endpoint. It requires separately
+approved exact release/epoch, operator approval, checkpoint reference,
+sequence, snapshot SHA-256 and Ed25519 verifier. It verifies signed exact
+bytes, expiry, V1 drain, owned order and lot identities, lock/counter
+invariants and one matching audited outbox record per included fill effect.
+Stale, newer-unpinned, inconsistent, duplicate-field, crossed, partial or
+unbounded responses yield no recovery snapshot. The returned outbox is
+durable evidence, **not** confirmation of delivery.
+
+The read path does not mount a matcher, admit orders, create a lease, or
+authenticate authority for reserve/cancel or writes. To run the
+cross-repository signed snapshot rehearsal on disposable PostgreSQL:
+
+```sh
+sh test/run-standard-wallet-recovery-native.sh /path/to/Dex-Backend
+```
+
+The script assembles an overlay on the backend's existing **test only**.
+It exercises the actual private mTLS protocol with fixture certificates and
+a partly filled owned order and position/outbox evidence, then proves a
+cold PostgreSQL restart preserves the canceled order disposition. Neither
+the backend checkout nor any deployment/configuration is changed.
