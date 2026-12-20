@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/dex/matching-engine/internal/futuresv2wallet"
 )
 
 const SettlementPath = "/internal/v2/futures/settlement"
@@ -24,30 +26,7 @@ const maxResponse = 4096
 
 var id = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_:-]{0,119}$`)
 
-type Command struct {
-	Version         int    `json:"version"`
-	Kind            string `json:"kind"`
-	EffectID        string `json:"effectId"`
-	Symbol          string `json:"symbol"`
-	PolicyID        string `json:"policyId,omitempty"`
-	OrderID         string `json:"orderId,omitempty"`
-	UserID          string `json:"userId,omitempty"`
-	LotID           string `json:"lotId,omitempty"`
-	EvidenceID      string `json:"evidenceId,omitempty"`
-	IncidentID      string `json:"incidentId,omitempty"`
-	WindowID        string `json:"windowId,omitempty"`
-	WindowVersion   int64  `json:"windowVersion,omitempty"`
-	ExpectedVersion int64  `json:"expectedVersion,omitempty"`
-	RiskRaw         int64  `json:"riskRaw,omitempty"`
-	FeeRaw          int64  `json:"feeRaw,omitempty"`
-	OpeningRaw      int64  `json:"openingRaw,omitempty"`
-	QtyRaw          int64  `json:"qtyRaw,omitempty"`
-	LimitPriceRaw   int64  `json:"limitPriceRaw,omitempty"`
-	MaxPriceRaw     int64  `json:"maxPriceRaw,omitempty"`
-	Leverage        int64  `json:"leverage,omitempty"`
-	Side            string `json:"side,omitempty"`
-	TimeInForce     string `json:"timeInForce,omitempty"`
-}
+type Command = futuresv2wallet.Command
 
 type Result struct {
 	EffectID   string `json:"effectId"`

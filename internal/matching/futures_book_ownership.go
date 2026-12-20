@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/dex/matching-engine/internal/futuresv2scope"
 	"github.com/dex/matching-engine/internal/models"
 )
 
@@ -28,10 +29,7 @@ func NewHeldFuturesContracts(symbols []string) (HeldFuturesContracts, error) {
 	}
 	h.keys = make(map[SymbolKey]struct{}, len(symbols))
 	for _, symbol := range symbols {
-		switch symbol {
-		case "BTC-BI2XUSD", "ETH-BI2XUSD", "AVAX-BI2XUSD", "LINK-BI2XUSD",
-			"SOL-BI2XUSD", "DOGE-BI2XUSD", "TAO-BI2XUSD", "ADA-BI2XUSD", "XRP-BI2XUSD":
-		default:
+		if !futuresv2scope.EligibleContract(symbol) {
 			return HeldFuturesContracts{}, errors.New("unsupported exact held Futures contract")
 		}
 		key := SymbolKey{symbol, models.Futures}
