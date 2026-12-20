@@ -137,3 +137,29 @@ refuses a different recipient, old grant and revoked database capability.
 Canonical wallet data, destination evidence and keys are synthetic fixtures.
 No real broker, delivery verifier/importer, external WebSocket recipient,
 production authority or active matcher lane is established.
+
+## Actual isolated Kafka delivery and durable receipt
+
+`test/run-isolated-kafka-publication-native.sh` takes a separately verified,
+temporary Apache distribution, starts one numeric-loopback KRaft broker and
+disposable PostgreSQL, and tears them down. No legacy bus or deployed Kafka
+configuration participates. The sender accepts only a journal event already
+bound to signed wallet evidence and writes the exact bytes with a stable
+effect key and payload digest; synchronous RequireAll returns a physical
+Kafka location, not a consumer attestation. The independent observer fetches
+read-committed at the exact approved cluster/topic/partition/offset, checks
+broker watermarks, key, headers and bytes, then uses an append-only durable
+receipt store before signing. A separately pinned verifier key authenticates
+the receipt before the native fixture imports it.
+
+Two physical Kafka records may refer to the same effect: this is at-least-once
+physical publication, with one logical PostgreSQL receipt per scope/effect.
+The native test reads offsets 1 and 0 after broker restart and returns the
+same original signed receipt after a Kafka and PostgreSQL restart. The
+optional `BITDX_KAFKA_COMBINED_BACKEND` fixture starts from actual native
+canonical owned BTC wallet settlement, uses the private journal, real
+Kafka and a separate consumer database role, and reconciles one lost
+acknowledgment after wallet PostgreSQL and grant restart. This is not a test
+of normal public `/order`, deployed Kafka/ACLs, production custody,
+multi-replica durability, capacity, or market activation. The transport
+refuses nonloopback and legacy topics and is not mounted by standard startup.

@@ -35,6 +35,12 @@ func TestPublicationJournalNativeProbe(t *testing.T) {
 		Attestation                                                   DestinationAttestation
 	}
 	var w recoveryEnvelope
+	var kafkaPlan nativeJournalKafkaPlan
+	_, kafkaPlanErr := os.Lstat(filepath.Join(dir, "native-kafka-plan.json"))
+	useKafka := kafkaPlanErr == nil
+	if useKafka {
+		nativeJournalKafkaRead(t, dir, "native-kafka-plan.json", &kafkaPlan)
+	}
 	load := func(name string, target any) {
 		t.Helper()
 		d := json.NewDecoder(bytes.NewReader(readInteropFile(t, dir, name)))
@@ -103,6 +109,19 @@ func TestPublicationJournalNativeProbe(t *testing.T) {
 		if errors.Join(e, f.Sync(), f.Close()) != nil {
 			t.Fatal("exact archived synthetic event not durable")
 		}
+		if useKafka {
+			producer, x := NewIsolatedKafkaPublicationProducer(kafkaPlan.Target, "isolated-canonical-journal-producer")
+			if x != nil {
+				t.Fatal(x)
+			}
+			defer producer.Close()
+			locator, x := producer.Produce(ctx, *head.Event)
+			if x != nil || locator.Offset != 0 {
+				t.Fatalf("real Kafka did not acknowledge the canonical journal event: %+v %v", locator, x)
+			}
+			nativeJournalKafkaWrite(t, dir, "native-kafka-locator.json", locator)
+			t.Log("one exact canonical wallet journal event published to the independently pinned, actual loopback Kafka topic")
+		}
 		t.Log("published-reference journal exposed one signed canonical effect to the pinned recipient; no attestation meant no acknowledgement")
 		return
 	}
@@ -117,6 +136,17 @@ func TestPublicationJournalNativeProbe(t *testing.T) {
 	event, e := c.RestoreEvent(s, saved)
 	if e != nil {
 		t.Fatal(e)
+	}
+	if p.Phase == "observe-real-kafka" || p.Phase == "verify-real-kafka-receipt" {
+		if !useKafka {
+			t.Fatal("actual Kafka plan required")
+		}
+		if p.Phase == "observe-real-kafka" {
+			nativeJournalKafkaObserve(t, ctx, dir, kafkaPlan, event)
+		} else {
+			nativeJournalKafkaVerify(t, dir, kafkaPlan, event)
+		}
+		return
 	}
 	if p.Phase == "withhold-committed-ack" {
 		if result, e := c.Acknowledge(ctx, l, event, p.Attestation); !errors.Is(e, ErrPublicationUnknown) || result.DispatchNo != 0 {

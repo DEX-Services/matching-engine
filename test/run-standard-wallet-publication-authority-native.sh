@@ -46,6 +46,17 @@ sub('request(s, ack, 2, token, nil, 409)',r'''request(s, ack, 2, token, nil, 409
    if err:=os.WriteFile(filepath.Join(fixture,name),p,0600);err!=nil{t.Fatal(err)}
   }
   put("marker",[]byte("BITDX_STANDARD_PUBLICATION_AUTHORITY_INTEROP_V1\n"))
+  kafkaDir:=os.Getenv("BITDX_KAFKA_COMBINED_FIXTURE")
+  if kafkaDir!=""{
+   owned,x:=os.Lstat(kafkaDir)
+   if x!=nil||!owned.IsDir()||owned.Mode().Perm()!=0700||
+     !strings.HasPrefix(filepath.Base(kafkaDir),"bitdx-kafka-publication-native-"){t.Fatal("not the owned actual Kafka/PG fixture")}
+   marker,x:=os.ReadFile(filepath.Join(kafkaDir,"marker"))
+   if x!=nil||string(marker)!="BITDX_KAFKA_PUBLICATION_NATIVE_V1\n"{t.Fatal("wrong actual Kafka fixture marker")}
+   kp,x:=os.ReadFile(filepath.Join(kafkaDir,"canonical-plan.json"))
+   if x!=nil{t.Fatal(x)}
+   put("native-kafka-plan.json",kp)
+  }
   // A separately signed, temporary pin over the exact canonical snapshot
   // built by the wallet database. No issuer or production trust is installed.
   const checkpoint, approval, walletWriter, walletToken = "publication-native-wallet-checkpoint","synthetic-separate-wallet-approval","wallet-fixture-writer","fixture-current-owned-writer-token"
@@ -81,13 +92,37 @@ sub('request(s, ack, 2, token, nil, 409)',r'''request(s, ack, 2, token, nil, 409
    cmd.Dir=fixture
    cmd.Env=[]string{"HOME="+fixture,"PATH="+os.Getenv("PATH"),"BITDX_V2_PUBLICATION_AUTHORITY_INTEROP_DIR="+fixture}
    if phase=="withhold-committed-ack" {withhold.Store(true)}
+   if phase=="observe-real-kafka"{
+    secret,x:=os.ReadFile(filepath.Join(kafkaDir,"independent-verifier-private.json"))
+    if x!=nil{t.Fatal(x)}
+    put("native-kafka-verifier-private.json",secret)
+   }
+   if phase=="verify-real-kafka-receipt"{
+    public,x:=os.ReadFile(filepath.Join(kafkaDir,"independent-verifier-public.json"))
+    if x!=nil{t.Fatal(x)}
+    put("native-kafka-verifier-public.json",public)
+   }
    out,x:=cmd.CombinedOutput()
    if x!=nil||!strings.Contains(string(out),"--- PASS: TestPublicationJournalNativeProbe"){
     t.Fatalf("native publication matcher phase %s failed: %v\n%s",phase,x,out)
    }
    t.Logf("%s",out)
   }
-  probe(s,"before-attestation",2,token,"")'''.replace(chr(92)+'x60',chr(96)))
+  probe(s,"before-attestation",2,token,"")
+  if kafkaDir!="" {
+   probe(s,"observe-real-kafka",2,token,"")
+   if x:=os.Remove(filepath.Join(fixture,"native-kafka-verifier-private.json"));x!=nil{t.Fatal(x)}
+   probe(s,"verify-real-kafka-receipt",2,token,"")
+   b,x:=os.ReadFile(filepath.Join(fixture,"native-kafka-import-evidence.json"))
+   var imported struct {DestinationReceiptRef,AttestationDigest string}
+   if x!=nil||json.Unmarshal(b,&imported)!=nil || !strings.HasPrefix(imported.DestinationReceiptRef,"kafka-receipt-") {
+    t.Fatal("no independent real Kafka receipt available for disposable canonical wallet import")
+   }
+   decoded,x:=hex.DecodeString(imported.AttestationDigest)
+   if x!=nil||len(decoded)!=32 {t.Fatal("malformed verified Kafka attestation")}
+   ack.DestinationReceiptRef,ack.AttestationDigest=imported.DestinationReceiptRef,imported.AttestationDigest
+   copy(att[:],decoded)
+  }'''.replace(chr(92)+'x60',chr(96)))
 sub('fresh := request(s, ack, 4, nextToken, nil, 200)',r'''probe(s,"withhold-committed-ack",4,nextToken,"")
   var committed,advanced int
   if x:=admin.QueryRow(ctx,"SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_publication_acks_v1),(SELECT acknowledged FROM bitdx_v2_authority.ordinary_publication_cursor_v1)").Scan(&committed,&advanced);x!=nil||committed!=1||advanced!=1{
