@@ -19,19 +19,30 @@ import (
 )
 
 func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
-	testNativeOrdinaryPnL(t, false, false)
+	testNativeOrdinaryPnL(t, 0, false)
 }
 
 func TestNativeFuturesV2NonzeroPnLWithDedicatedFunding(t *testing.T) {
-	testNativeOrdinaryPnL(t, true, false)
+	testNativeOrdinaryPnL(t, 20_000_000, false)
 }
 
 func TestNativeFuturesV2OrdinaryExcessFundsLaterExactFill(t *testing.T) {
-	testNativeOrdinaryPnL(t, true, true)
+	testNativeOrdinaryPnL(t, 20_000_000, true)
 }
 
-func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
+// This amount is only a fixture input, not a configured production default
+// or a recommendation for any particular contract's funding allocation.
+func TestNativeFuturesV2ProposedClearingAmountRehearsal(t *testing.T) {
+	testNativeOrdinaryPnL(t, 100_000_000_000, true)
+}
+
+func testNativeOrdinaryPnL(t *testing.T, initialRaw int64, exerciseExcess bool) {
 	t.Helper()
+	prefunded := initialRaw > 0
+	clearingTotal := int64(100_000_000)
+	if initialRaw > clearingTotal {
+		clearingTotal += initialRaw
+	}
 	dsn, dir := os.Getenv("BITDX_V2_WALLET_DSN"), os.Getenv("BITDX_V2_WALLET_DIR")
 	if dsn == "" || dir == "" {
 		t.Skip("requires private native V2 runner")
@@ -58,6 +69,9 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 	}
 	if exerciseExcess {
 		name = "bitdx_wallet_v2_ordinary_excess"
+	}
+	if initialRaw == 100_000_000_000 {
+		name = "bitdx_wallet_v2_proposed_target"
 	}
 	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 		t.Fatal(err)
@@ -91,11 +105,17 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 		if err = seed(ctx, db, clearing); err != nil {
 			t.Fatal(err)
 		}
+		if clearingTotal != 100_000_000 {
+			r, e := db.Exec(ctx, `UPDATE user_balances SET "BI2XUSD"=$1 WHERE user_id=$2 AND market_type='FUTURES' AND "BI2XUSD_locked"=0 AND "BI2XUSD"=100000000`, clearingTotal, clearing)
+			if e != nil || r.RowsAffected() != 1 {
+				t.Fatalf("synthetic unrestricted seed did not match: %v", e)
+			}
+		}
 		helper := exec.CommandContext(ctx, os.Getenv("BITDX_V2_WALLET_HELPER"), "-test.run", "^TestIsolatedLabFuturesV2AllocateOrdinaryClearingSubprocess$")
 		helper.Dir = dir
 		helper.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_ORDINARY_ALLOC_TEST=1",
 			"BITDX_V2_WALLET_DSN=" + testDSN, "BITDX_V2_WALLET_USERS=" + strings.Join(append([]string{clearing}, users...), ","),
-			"BITDX_V2_ORDINARY_SYMBOL=" + testSymbol, "BITDX_V2_ORDINARY_OWNER=" + clearing, "BITDX_V2_ORDINARY_AMOUNT_RAW=20000000"}
+			"BITDX_V2_ORDINARY_SYMBOL=" + testSymbol, "BITDX_V2_ORDINARY_OWNER=" + clearing, fmt.Sprintf("BITDX_V2_ORDINARY_AMOUNT_RAW=%d", initialRaw)}
 		if exerciseExcess {
 			helper.Env = append(helper.Env, "BITDX_V2_WALLET_ORDINARY_HOLD_EXCESS=1")
 		}
@@ -103,8 +123,8 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 			t.Fatalf("ordinary synthetic custodian setup: %v %s", e, out)
 		}
 		tt, ll, e := walletRow(ctx, db, clearing)
-		if e != nil || tt != 100_000_000 || ll != 20_000_000 {
-			t.Fatalf("clearing allocation did not hold exactly 20: %d %d %v", tt, ll, e)
+		if e != nil || tt != clearingTotal || ll != initialRaw {
+			t.Fatalf("clearing allocation did not hold the requested synthetic amount: %d %d %v", tt, ll, e)
 		}
 	}
 	c, err := NewClient(origin, key)
@@ -194,7 +214,7 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 				t.Fatalf("%s got %d/%d want %d/%d: %v", user, tt, ll, want, lock, e)
 			}
 		}
-		assertBalance(clearing, 80_000_000, 0)
+		assertBalance(clearing, clearingTotal-20_000_000, initialRaw-20_000_000)
 		assertBalance(A, 129_914_500, 0)
 		assertBalance(B, 89_905_500, 0)
 		if exerciseExcess {
@@ -229,7 +249,7 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 			assertClearing := func(effect string, wantSurplus, wantPhysicalDelta, wantSurplusDelta int64) {
 				t.Helper()
 				var initial, current, surplus, delta, surplusDelta int64
-				if e := db.QueryRow(ctx, `SELECT initial_raw,remaining_raw,surplus_raw FROM futures_v2_ordinary_clearing WHERE symbol=$1`, testSymbol).Scan(&initial, &current, &surplus); e != nil || initial != 20_000_000 || current != 20_000_000 || surplus != wantSurplus {
+				if e := db.QueryRow(ctx, `SELECT initial_raw,remaining_raw,surplus_raw FROM futures_v2_ordinary_clearing WHERE symbol=$1`, testSymbol).Scan(&initial, &current, &surplus); e != nil || initial != initialRaw || current != initialRaw || surplus != wantSurplus {
 					t.Fatalf("unexpected prefund/surplus: %d/%d/%d %v", initial, current, surplus, e)
 				}
 				if e := db.QueryRow(ctx, `SELECT delta_raw,surplus_delta_raw FROM futures_v2_ordinary_clearing_postings WHERE effect_id=$1`, effect).Scan(&delta, &surplusDelta); e != nil || delta != wantPhysicalDelta || surplusDelta != wantSurplusDelta {
@@ -238,14 +258,14 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 			}
 			effect := closePair(C, E, shortC, longE, "ordinary-surplus")
 			assertClearing(effect, 10_000_000, 30_000_000, 10_000_000)
-			assertBalance(clearing, 110_000_000, 30_000_000)
+			assertBalance(clearing, clearingTotal+10_000_000, initialRaw+10_000_000)
 			assertBalance(C, 69_914_500, 0)
 			assertBalance(E, 99_901_000, 0)
 			// The remaining match owes 10. It uses that same-contract
 			// settled surplus without opening up the prefund a second time.
 			effect = closePair(F, D, shortF, longD, "ordinary-surplus-spend")
 			assertClearing(effect, 0, -10_000_000, -10_000_000)
-			assertBalance(clearing, 100_000_000, 20_000_000)
+			assertBalance(clearing, clearingTotal, initialRaw)
 			assertBalance(D, 109_905_500, 0)
 			assertBalance(F, 99_901_000, 0)
 			return
@@ -267,7 +287,7 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 		if ts, _, e := book.SubmitSnapshot(dp); e != nil || len(ts) != 1 {
 			t.Fatalf("later actual positive clearing leg: %v %d", e, len(ts))
 		}
-		assertBalance(clearing, 100_000_000, 20_000_000)
+		assertBalance(clearing, clearingTotal, initialRaw)
 		assertBalance(C, 69_914_500, 0)
 		assertBalance(D, 109_905_500, 0)
 		return
