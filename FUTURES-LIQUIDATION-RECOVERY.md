@@ -61,3 +61,13 @@ continues to reject activation. This is not a deployment or transfer tool.
   integrated and rehearsed together before removing the startup guard.
   The private SQL and Book fixtures demonstrate the contract only; their
   test credentials, custody and snapshots must never become live inputs.
+
+The signed cutover/drain/rollback rehearsal is verification-only. It needs
+an independently pinned release, current evidence head, three distinct
+wallet/outbox/operator authority keys, and an exact V1 hold. After restart
+it revalidates the full evidence chain, including retained receipt history,
+writer generations and durable publication cursors. An open order, position,
+lock, advance, outstanding liability or ambiguous effect prevents rollback
+review, as does an active V2 writer or missing final custody reconciliation.
+Even a fully reconciled verdict never unholds V1 or opens V2. Local keys,
+proofs and recovered registries in tests are not operator authorization.
