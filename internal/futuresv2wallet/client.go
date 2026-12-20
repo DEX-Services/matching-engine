@@ -71,6 +71,12 @@ type Lease struct {
 func (Lease) String() string     { return "private exact-contract Futures V2 wallet lease" }
 func (l Lease) GoString() string { return l.String() }
 
+// Matches checks the lease binding without exposing the capability. It is not
+// a substitute for canonical wallet transaction-time fencing.
+func (l Lease) Matches(symbol, owner string, epoch int64) bool {
+	return l.symbol == symbol && l.owner == owner && l.epoch == epoch && epoch > 0 && leaseToken.MatchString(l.token)
+}
+
 func NewLease(symbol, owner string, epoch int64, token string) (Lease, error) {
 	if !futuresv2scope.EligibleContract(symbol) || !writerID.MatchString(owner) || epoch < 1 || !leaseToken.MatchString(token) {
 		return Lease{}, ErrAuthority
