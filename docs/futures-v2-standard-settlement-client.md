@@ -163,3 +163,17 @@ acknowledgment after wallet PostgreSQL and grant restart. This is not a test
 of normal public `/order`, deployed Kafka/ACLs, production custody,
 multi-replica durability, capacity, or market activation. The transport
 refuses nonloopback and legacy topics and is not mounted by standard startup.
+
+For the stronger disposable composition set `BITDX_KAFKA_COMBINED_GATEWAY=1`
+with `BITDX_KAFKA_COMBINED_BACKEND` pointing at an approved test checkout
+that provides the native signed gateway handoff fixture. The test opens the
+same internal `/order` authentication and held-market dispatcher on loopback,
+but supplies a test-only, placement-only BTC Isolated Limit GTC lane.
+It starts from an exact independently signed empty wallet Book and current
+native fence. The request carries its own independently issued ticket; a
+different account, ticket, or amount cannot reuse it. The native Book accepts
+the crossing only after the private wallet committed the real receipt and
+recorded the canonical outbox. The existing broker fixture takes that exact
+trade through a separately verified consumer receipt and cold acknowledgment
+reconciliation. This does not mount a production provider or public user
+gateway, and tests no production credentials, balances or broker access.

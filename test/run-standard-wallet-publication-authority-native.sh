@@ -5,6 +5,8 @@ set -eu
 umask 077
 engine=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 backend=$(CDPATH= cd -- "${1:-$engine/../Dex-Backend}" && pwd)
+mode=${2:-run}
+case "$mode" in run|--prepare) ;; *) exit 2 ;; esac
 work=$(mktemp -d /tmp/bitdx-v2-publication-authority-XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
@@ -59,7 +61,11 @@ sub('request(s, ack, 2, token, nil, 409)',r'''request(s, ack, 2, token, nil, 409
   }
   // A separately signed, temporary pin over the exact canonical snapshot
   // built by the wallet database. No issuer or production trust is installed.
-  const checkpoint, approval, walletWriter, walletToken = "publication-native-wallet-checkpoint","synthetic-separate-wallet-approval","wallet-fixture-writer","fixture-current-owned-writer-token"
+  const checkpoint, approval = "publication-native-wallet-checkpoint","synthetic-separate-wallet-approval"
+  walletToken:=os.Getenv("BITDX_NATIVE_COMBINED_WALLET_TOKEN")
+  if walletToken==""{walletToken="fixture-current-owned-writer-token"}
+  var source struct{TradeID string `json:"tradeId"`}
+  if err:=json.Unmarshal(event,&source);err!=nil||source.TradeID==""{t.Fatal("canonical journal did not identify an actual wallet trade")}
   key,private,err:=ed25519.GenerateKey(nil)
   if err!=nil{t.Fatal(err)}
   probe:=func(s *httptest.Server,phase string,current int,activeToken,prior string){
@@ -69,10 +75,19 @@ sub('request(s, ack, 2, token, nil, 409)',r'''request(s, ack, 2, token, nil, 409
    put("publisher-key.pem",pem.EncodeToMemory(&pem.Block{Type:"PRIVATE KEY",Bytes:publisherTLS.writerPK}))
    var snapshot string
    var dbNow time.Time
+   var walletWriter string
+   var walletGeneration int64
+   var residue []byte
+   if x:=admin.QueryRow(ctx,
+     `SELECT writer_id,generation,token_digest FROM bitdx_v2_authority.ordinary_hold_leases_v1
+       WHERE release_ref=$1 AND release_epoch=$2 AND symbol=$3 AND active AND lease_expires_at>clock_timestamp() AND approved_until>clock_timestamp()`,
+       release,epoch,symbol).Scan(&walletWriter,&walletGeneration,&residue);x!=nil{t.Fatal("canonical native recovery writer not independently leased",x)}
+   tokenSHA:=sha256.Sum256([]byte(walletToken))
+   if !bytes.Equal(residue,tokenSHA[:]){t.Fatal("wrong fixture wallet recovery lease commitment")}
    if x:=admin.QueryRow(ctx,`SELECT bitdx_v2_authority.build_ordinary_recovery_snapshot_v1($1,$2,$3),clock_timestamp()`,release,epoch,symbol).Scan(&snapshot,&dbNow);x!=nil{t.Fatal(x)}
    sha:=sha256.Sum256([]byte(snapshot))
    pin:=hex.EncodeToString(sha[:])
-   m:=repo.RecoveryManifest{Version:1,Symbol:symbol,ReleaseRef:release,ReleaseEpoch:epoch,Writer:walletWriter,Generation:14,
+   m:=repo.RecoveryManifest{Version:1,Symbol:symbol,ReleaseRef:release,ReleaseEpoch:epoch,Writer:walletWriter,Generation:walletGeneration,
     CheckpointRef:checkpoint,Sequence:21,ApprovalRef:approval,Product:"LIMIT_GTC",Currency:"BI2XUSD",V1Drained:true,
     SnapshotSHA256:pin,IssuedAt:dbNow.Add(-time.Second).UTC(),ExpiresAt:dbNow.Add(5*time.Minute).UTC()}
    msg,x:=json.Marshal(m)
@@ -81,7 +96,7 @@ sub('request(s, ack, 2, token, nil, 409)',r'''request(s, ack, 2, token, nil, 409
    if x!=nil{t.Fatal(x)}
    put("wallet-recovery-signed.json",signed)
    plan,x:=json.Marshal(map[string]any{"Origin":s.URL,"AuthorityURI":nativeSettlementWalletURI,"PublisherURI":uri,
-    "WalletWriter":walletWriter,"WalletToken":walletToken,"WalletGeneration":14,"PublisherGeneration":current,"Token":activeToken,"OldToken":prior,
+    "WalletWriter":walletWriter,"WalletToken":walletToken,"WalletGeneration":walletGeneration,"ExpectedTrade":source.TradeID,"PublisherGeneration":current,"Token":activeToken,"OldToken":prior,
     "Destination":dest,"Phase":phase,"Stream":map[string]any{"Symbol":symbol,"ReleaseRef":release,"ReleaseEpoch":epoch},
     "Pin":map[string]any{"ReleaseRef":release,"CheckpointRef":checkpoint,"ApprovalRef":approval,"SnapshotSHA256":pin,
      "ReleaseEpoch":epoch,"Sequence":21,"Signer":key},
@@ -146,6 +161,12 @@ replace=work/"publication-authority-native-overlay.go"
 replace.write_text(raw)
 (work/"overlay.json").write_text(json.dumps({"Replace":{str(source):str(replace)}}))
 PY
+if [ "$mode" = --prepare ]; then
+ trap - EXIT
+ printf '%s\n' "$work"
+ exit 0
+fi
+
 BITDX_NATIVE_PUBLICATION_MATCHER_PROBE="$work/publication-journal-probe" \
  BITDX_NATIVE_STANDARD_PUBLICATION_HTTP=1 BITDX_CANONICAL_TREASURY_TEST_PORT="${BITDX_CANONICAL_TREASURY_TEST_PORT:-56588}" \
  GOFLAGS="-overlay=$work/overlay.json" \

@@ -1,0 +1,324 @@
+//go:build darwin || linux
+
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	fp "github.com/dex/matching-engine/internal/fixedpoint"
+	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
+	"github.com/dex/matching-engine/internal/matching"
+	"github.com/dex/matching-engine/internal/models"
+)
+
+type nativeHeldOrderCheckpoint struct {
+	Pin                           wallet.RecoveryExpectation
+	Snapshot, Manifest, Signature []byte
+}
+
+type nativeHeldHTTPWalletGate struct {
+	*nativeHeldOrderLane
+	proof     wallet.OwnedPreparation
+	candidate wallet.OwnedOpeningCandidate
+}
+
+func (g *nativeHeldHTTPWalletGate) Settle(t *models.Trade) error {
+	if g.proof.EffectID != "" {
+		return errV2LaneAuthority // one explicitly supported canonical fill in this rehearsal
+	}
+	c, e := standardV2OwnedOpeningWire(g.scope, g.cfg.ReleaseEpoch, t)
+	if e != nil || g.AssertCurrent(g.ctx, g.scope) != nil {
+		return errV2LaneAuthority
+	}
+	p, e := g.authority.PrepareOpening(g.ctx, g.lease, c)
+	if e != nil || p.Replayed {
+		return errV2LaneAuthority
+	}
+	q, e := g.authority.PrepareOpening(g.ctx, g.lease, c)
+	if e != nil || !q.Replayed || q.EffectID != p.EffectID || q.EvidenceID != p.EvidenceID || q.CandidateDigest != p.CandidateDigest {
+		return errV2LaneAuthority
+	}
+	changed := c
+	changed.TradeID += "-changed"
+	if _, e = g.authority.PrepareOpening(g.ctx, g.lease, changed); !ownedProbeRejected(e) {
+		return errV2LaneAuthority
+	}
+	// The separate fixture settlement service validates exactly this proof
+	// and checks actual immutable wallet receipt/outbox before returning.
+	command := wallet.Command{Version: wallet.Version, Kind: "execute", Symbol: g.scope.Symbol,
+		EffectID: p.EffectID, EvidenceID: p.EvidenceID}
+	r, e := g.executor.Execute(g.ctx, g.lease, command)
+	if e != nil || r.EffectID != p.EffectID || r.EvidenceID != p.EvidenceID || r.WriterEpoch != g.scope.Epoch ||
+		r.UnfundedRaw != 0 || g.AssertCurrent(g.ctx, g.scope) != nil {
+		return wallet.ErrUnknown
+	}
+	g.proof, g.candidate = p, c
+	return nil
+}
+
+// This limited disposable provider uses the actual standard dispatcher and
+// native Book, real issuer-generated tickets and native custody. It is not
+// a normal-startup production provider, Market/Cross or status/cancel rollout.
+type nativeHeldOrderLane struct {
+	mu        sync.Mutex
+	ctx       context.Context
+	cfg       ownedTransportProbePlan
+	scope     futuresV2Scope
+	authority *wallet.OwnedAuthorityClient
+	executor  *wallet.Client
+	lease     wallet.Lease
+	fence     *http.Client
+	book      *matching.Engine
+	gate      *nativeHeldHTTPWalletGate
+	blocked   bool
+}
+
+func (l *nativeHeldOrderLane) Recover(ctx context.Context, symbol string) (futuresV2Scope, error) {
+	p := l.cfg.Initial
+	if p == nil || symbol != l.scope.Symbol || l.book != nil || p.Pin.CheckpointRef != l.scope.Checkpoint ||
+		p.Pin.ReleaseEpoch != l.cfg.ReleaseEpoch || l.AssertCurrent(ctx, l.scope) != nil {
+		return futuresV2Scope{}, errV2LaneAuthority
+	}
+	got, e := wallet.VerifyRecoveryBundle(l.lease, p.Pin, p.Pin.Sequence, p.Snapshot, p.Manifest, p.Signature)
+	if e != nil || len(got.Orders) != 0 || len(got.Positions) != 0 || len(got.Effects) != 0 || len(got.Outbox) != 0 {
+		return futuresV2Scope{}, errV2LaneAuthority
+	}
+	if _, e := standardV2OwnedRecoveryProjection(l.scope, got); e != nil {
+		return futuresV2Scope{}, e
+	}
+	l.gate = &nativeHeldHTTPWalletGate{nativeHeldOrderLane: l}
+	l.book = matching.NewEngine(symbol, models.Futures, standardV2MirrorEvents{}, l.gate, nil, 0)
+	if e = l.book.Restore(nil); e != nil {
+		l.book.Stop()
+		l.book = nil
+		return futuresV2Scope{}, e
+	}
+	return l.scope, nil
+}
+
+func (l *nativeHeldOrderLane) AssertCurrent(ctx context.Context, scope futuresV2Scope) error {
+	if l.scope != scope {
+		return errV2LaneAuthority
+	}
+	r, e := http.NewRequestWithContext(ctx, http.MethodGet, l.cfg.Origin+"/internal/v2/futures/fixture-current-writer", nil)
+	if e != nil {
+		return errV2LaneAuthority
+	}
+	r.Header.Set(wallet.WriterOwnerHeader, l.cfg.Writer)
+	r.Header.Set(wallet.WriterEpochHeader, strconv.FormatInt(scope.Epoch, 10))
+	r.Header.Set(wallet.WriterTokenHeader, l.cfg.LeaseToken)
+	response, e := l.fence.Do(r)
+	if e != nil {
+		return errV2LaneAuthority
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		return errV2LaneAuthority
+	}
+	return nil
+}
+
+func (l *nativeHeldOrderLane) entry(s futuresV2Scope, r futuresV2Request) (ownedTransportProbeAdmission, bool) {
+	var empty ownedTransportProbeAdmission
+	if l.scope != s || !standardV2PlaceSupported(s, r) {
+		return empty, false
+	}
+	for _, en := range []ownedTransportProbeAdmission{l.cfg.Maker, l.cfg.Taker} {
+		w := en.Command
+		side := models.Buy
+		if w.Side == "SHORT" {
+			side = models.Sell
+		}
+		if w.Symbol == r.Symbol && w.UserID == r.Account && en.ClientID == r.ClientID && side == r.Side &&
+			w.QtyRaw == int64(r.Qty) && w.LimitPriceRaw == int64(r.Price) && w.Leverage == int64(r.Leverage) &&
+			w.OrderID == standardV2OrderID(s, r) {
+			return en, true
+		}
+	}
+	return empty, false
+}
+
+func (l *nativeHeldOrderLane) AuthorizeGateway(_ context.Context, s futuresV2Scope, r futuresV2Request, got string) error {
+	en, ok := l.entry(s, r)
+	if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(en.Ticket)) != 1 {
+		return errV2LaneAuthority
+	}
+	return nil
+}
+
+func (l *nativeHeldOrderLane) Dispatch(ctx context.Context, s futuresV2Scope, r futuresV2Request) (futuresV2Outcome, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := futuresV2Outcome{Scope: s, Request: r}
+	en, eligible := l.entry(s, r)
+	proof, bound := v2RequestGatewayProof(ctx, s, r)
+	if !eligible || !bound || l.book == nil || l.blocked || l.AssertCurrent(ctx, s) != nil {
+		return out, errV2LaneAuthority
+	}
+	ticket, e := wallet.NewOwnedGatewayTicket(proof)
+	if e != nil {
+		return out, e
+	}
+	rec, e := l.authority.Admit(ctx, l.lease, ticket, en.ApprovalID, r.ClientID, en.Command)
+	if e != nil || rec.Replayed || rec.Version != 1 || rec.WriterEpoch != s.Epoch {
+		l.blocked = true
+		return out, wallet.ErrUnknown
+	}
+	o := standardV2OwnedOrder{ID: en.Command.OrderID, Place: r, Version: 1, Status: models.StatusPending,
+		HeldRaw: en.Command.RiskRaw + en.Command.FeeRaw + en.Command.OpeningRaw, CreatedNS: time.Now().UnixNano()}
+	if !o.valid(s) {
+		l.blocked = true
+		return out, wallet.ErrUnknown
+	}
+	fills, after, e := l.book.SubmitSnapshot(o.mirror())
+	if e != nil || after == nil || l.book.IsHalted() || len(fills) > 1 {
+		l.blocked = true
+		return out, wallet.ErrUnknown
+	}
+	sealed, e := l.authority.Seal(ctx, l.lease, r.Account, r.ClientID, rec.Version+int64(len(fills)))
+	wantedSeal := "RESTING"
+	if after.Status == models.StatusFilled {
+		wantedSeal = "FILLED"
+	}
+	if e != nil || sealed.Outcome != wantedSeal || sealed.OrderID != o.ID || l.AssertCurrent(ctx, s) != nil {
+		l.blocked = true
+		return out, wallet.ErrUnknown
+	}
+	out.OrderID, out.Status, out.Found, out.Quantity, out.Filled = after.ID, after.Status, true, after.Quantity, after.Filled
+	for _, f := range fills {
+		out.TradeIDs = append(out.TradeIDs, f.ID)
+	}
+	return out, nil
+}
+
+func nativeHeldFenceClient(t *testing.T, dir string, cfg ownedTransportProbePlan) *http.Client {
+	t.Helper()
+	cred, e := tls.X509KeyPair(walletBookPrivateFile(t, dir, "writer-cert.pem"), walletBookPrivateFile(t, dir, "writer-key.pem"))
+	roots := x509.NewCertPool()
+	if e != nil || !roots.AppendCertsFromPEM(walletBookPrivateFile(t, dir, "wallet-ca.pem")) {
+		t.Fatal("native exact writer credentials unavailable")
+	}
+	httpTr := &http.Transport{DisableCompression: true, TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS13, ServerName: "127.0.0.1", RootCAs: roots, Certificates: []tls.Certificate{cred},
+		VerifyConnection: func(s tls.ConnectionState) error {
+			if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || len(s.PeerCertificates[0].URIs) != 1 ||
+				s.PeerCertificates[0].URIs[0].String() != cfg.WalletURI {
+				return errV2LaneAuthority
+			}
+			return nil
+		},
+	}}
+	t.Cleanup(httpTr.CloseIdleConnections)
+	return &http.Client{Transport: httpTr, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir string, cfg ownedTransportProbePlan, c *wallet.Client,
+	a *wallet.OwnedAuthorityClient, lease wallet.Lease) {
+	t.Helper()
+	if cfg.ExpectLost || cfg.Initial == nil {
+		t.Fatal("ordinary /order positive requires a verified initial head and unambiguous placement")
+	}
+	scope := futuresV2Scope{Symbol: cfg.Symbol, Release: cfg.Release, Writer: cfg.Writer, Epoch: cfg.Epoch, Checkpoint: cfg.Checkpoint}
+	l := &nativeHeldOrderLane{ctx: ctx, cfg: cfg, scope: scope, authority: a, executor: c, lease: lease, fence: nativeHeldFenceClient(t, dir, cfg)}
+	held, e := matching.NewHeldFuturesContracts([]string{scope.Symbol})
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := matching.NewRegistryWithHeldFutures(standardV2MirrorEvents{}, nil, nil, nil, held)
+	d, e := recoverFuturesV2OrderDispatch(ctx, r, map[string]futuresV2OrderLane{scope.Symbol: l})
+	if e != nil || l.book == nil {
+		t.Fatal("real held order router did not restore signed current empty Book", e)
+	}
+	defer l.book.Stop()
+	const engineSecret = "disposable-only-engine-auth-00003"
+	t.Setenv("DEX_BACKEND_ENGINE_SECRET", engineSecret)
+	var v1 atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/order", requireEngineServiceAuth(d.wrap(futuresV2Place, func(w http.ResponseWriter, _ *http.Request) {
+		v1.Add(1)
+		w.WriteHeader(http.StatusTeapot)
+	})))
+	s := httptest.NewServer(mux)
+	defer s.Close()
+	send := func(entry ownedTransportProbeAdmission, header, ticket, account string, want int) OrderResponse {
+		t.Helper()
+		sd := "BUY"
+		if entry.Command.Side == "SHORT" {
+			sd = "SELL"
+		}
+		q := url.Values{"symbol": {scope.Symbol}, "market": {"FUTURES"}, "account": {account},
+			"clientOrderId": {entry.ClientID}, "type": {"LIMIT"}, "side": {sd}, "marginMode": {"isolated"},
+			"price": {fp.Fixed(entry.Command.LimitPriceRaw).String()}, "qty": {fp.Fixed(entry.Command.QtyRaw).String()},
+			"leverage": {strconv.FormatInt(entry.Command.Leverage, 10)}}
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+"/order?"+q.Encode(), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if header != "" {
+			req.Header.Set("X-Engine-Secret", header)
+		}
+		if ticket != "" {
+			req.Header.Set(futuresV2GatewayProofHeader, ticket)
+		}
+		res, e := s.Client().Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+			t.Fatalf("real held /order returned HTTP %d wanted %d: %s", res.StatusCode, want, body)
+		}
+		var result OrderResponse
+		if want == 200 && json.NewDecoder(res.Body).Decode(&result) != nil {
+			t.Fatal("invalid actual order response")
+		}
+		return result
+	}
+	send(cfg.Maker, "", cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
+	send(cfg.Maker, engineSecret, "", cfg.Maker.Command.UserID, http.StatusForbidden)
+	send(cfg.Maker, engineSecret, cfg.Taker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
+	send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Taker.Command.UserID, http.StatusForbidden)
+	maker := send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusOK)
+	taker := send(cfg.Taker, engineSecret, cfg.Taker.Ticket, cfg.Taker.Command.UserID, http.StatusOK)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	resting := l.book.AllOrders()
+	if v1.Load() != 0 || maker.OrderID != cfg.Maker.Command.OrderID || maker.Status != string(models.StatusOpen) ||
+		taker.OrderID != cfg.Taker.Command.OrderID || taker.Status != string(models.StatusFilled) || len(taker.TradeIDs) != 1 ||
+		taker.TradeIDs[0] != l.gate.candidate.TradeID || len(resting) != 1 || resting[0].ID != maker.OrderID ||
+		resting[0].Filled != fp.Fixed(cfg.Taker.Command.QtyRaw) || l.gate.proof.EffectID == "" {
+		t.Fatal("real authenticated held-route match did not settle once through the actual wallet")
+	}
+	raw, e := json.Marshal(l.gate.proof)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, e := os.OpenFile(filepath.Join(dir, "owned-preparation.json"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = f.Write(raw)
+	if errors.Join(e, f.Close()) != nil {
+		t.Fatal("could not preserve the actual authenticated order's canonical effect identity")
+	}
+	t.Log("actual loopback POST /order, engine service auth + issuer ticket, held market (no V1 fallback), one native Book fill, one canonical committed wallet/outbox and terminal placement seal")
+}

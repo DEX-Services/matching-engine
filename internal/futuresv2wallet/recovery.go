@@ -165,6 +165,17 @@ func (c *Client) ReadRecovery(ctx context.Context, l Lease, p RecoveryExpectatio
 	return verifyRecoverySnapshot(wire, l, p, time.Now().UTC())
 }
 
+// VerifyRecoveryBundle revalidates the exact independently signed and pinned
+// wallet checkpoint provided to an offline candidate. The result is read-only;
+// it neither establishes a current network lease nor grants mutation/activation.
+func VerifyRecoveryBundle(l Lease, p RecoveryExpectation, sequence int64, snapshot, manifest, signature []byte) (RecoverySnapshot, error) {
+	if !l.Matches(l.symbol, l.owner, l.epoch) {
+		return RecoverySnapshot{}, ErrAuthority
+	}
+	return verifyRecoverySnapshot(recoveryEnvelope{Sequence: sequence, Snapshot: snapshot, Manifest: manifest, Signature: signature},
+		l, p, time.Now().UTC())
+}
+
 func verifyRecoverySnapshot(w recoveryEnvelope, l Lease, p RecoveryExpectation, now time.Time) (out RecoverySnapshot, e error) {
 	if !validRecoveryExpectation(p) || w.Sequence != p.Sequence || len(w.Manifest) == 0 || len(w.Manifest) > 8192 ||
 		len(w.Snapshot) == 0 || len(w.Snapshot) > maxRecoverySnapshot || len(w.Signature) != ed25519.SignatureSize ||

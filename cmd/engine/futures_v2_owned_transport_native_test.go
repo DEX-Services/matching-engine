@@ -33,6 +33,7 @@ type ownedTransportProbePlan struct {
 	Phase               string
 	ExpectLost          bool
 	Maker, Taker        ownedTransportProbeAdmission
+	Initial             *nativeHeldOrderCheckpoint
 }
 
 type nativeOwnedPrepareOnly struct {
@@ -92,7 +93,7 @@ func TestStandardWalletOwnedTransportNativeProbe(t *testing.T) {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Symbol != dispatchSymbol ||
 		cfg.ReleaseEpoch != 11 || (cfg.Phase == "replay" && cfg.Epoch != 15) || (cfg.Phase != "replay" && cfg.Epoch != 14) ||
-		cfg.Phase != "prepare" && cfg.Phase != "seal" && cfg.Phase != "replay" {
+		cfg.Phase != "prepare" && cfg.Phase != "seal" && cfg.Phase != "replay" && cfg.Phase != "order" {
 		t.Fatal("invalid exact approved release/writer fixture")
 	}
 	u, e := url.Parse(cfg.Origin)
@@ -117,6 +118,10 @@ func TestStandardWalletOwnedTransportNativeProbe(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if cfg.Phase == "order" {
+		nativeOwnedViaAuthenticatedOrder(t, ctx, dir, cfg, c, a, lease)
+		return
+	}
 	if cfg.Phase == "seal" {
 		got, e := a.Seal(ctx, lease, cfg.Taker.Command.UserID, cfg.Taker.ClientID, 2)
 		if e != nil || got.Outcome != "FILLED" || got.OrderID != cfg.Taker.Command.OrderID || got.Version != 2 {

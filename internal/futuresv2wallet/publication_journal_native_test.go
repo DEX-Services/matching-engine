@@ -28,7 +28,7 @@ func TestPublicationJournalNativeProbe(t *testing.T) {
 	}
 	var p struct {
 		Origin, AuthorityURI, PublisherURI, WalletWriter, WalletToken string
-		Token, OldToken, Destination, Phase                           string
+		Token, OldToken, Destination, Phase, ExpectedTrade            string
 		PublisherGeneration, WalletGeneration                         int64
 		Stream                                                        PublicationStream
 		Pin                                                           RecoveryExpectation
@@ -63,7 +63,7 @@ func TestPublicationJournalNativeProbe(t *testing.T) {
 	}
 	s, e := verifyRecoverySnapshot(w, walletLease, p.Pin, time.Now().UTC())
 	if e != nil || s.publication == nil || len(s.publication.refs) != 1 ||
-		s.publication.refs[0].TradeID != "owned-canonical-trade" {
+		!recoveryID.MatchString(p.ExpectedTrade) || s.publication.refs[0].TradeID != p.ExpectedTrade {
 		t.Fatal("expected the exact independently signed committed native wallet reference", e)
 	}
 	makeClient := func(dest string) (*PublicationJournalClient, PublicationJournalLease) {

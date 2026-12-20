@@ -9,9 +9,13 @@ pg=${BITDX_LAB_PG_BIN:-/Library/PostgreSQL/18/bin}
 test -x "$kafka/bin/kafka-server-start.sh"
 work=$(mktemp -d /tmp/bitdx-kafka-publication-native-XXXXXXXX)
 pid=
+owned_probe_dir=
+pub_probe_dir=
 cleanup() {
  if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null || :; wait "$pid" || :; fi
  if [ -f "$work/pgdata/postmaster.pid" ]; then "$pg/pg_ctl" -D "$work/pgdata" -m fast -w stop >/dev/null 2>&1 || :; fi
+ if [ -n "$owned_probe_dir" ]; then rm -rf "$owned_probe_dir"; fi
+ if [ -n "$pub_probe_dir" ]; then rm -rf "$pub_probe_dir"; fi
  rm -rf "$work"
 }
 trap cleanup EXIT
@@ -121,5 +125,15 @@ p["Target"]["Destination"]="fixture-destination-reconciler"
 p["Target"]["Stream"].update({"ReleaseRef":"canonical-fixture-release","ReleaseEpoch":11})
 (d/"canonical-plan.json").write_text(json.dumps(p))
 PY
- BITDX_KAFKA_COMBINED_FIXTURE="$work" /bin/sh "$engine/test/run-standard-wallet-publication-authority-native.sh" "$BITDX_KAFKA_COMBINED_BACKEND"
+ if [ "${BITDX_KAFKA_COMBINED_GATEWAY:-0}" = 1 ]; then
+  owned_probe_dir=$(/bin/sh "$engine/test/run-standard-wallet-owned-transport-native.sh" "$BITDX_KAFKA_COMBINED_BACKEND" --prepare)
+  pub_probe_dir=$(/bin/sh "$engine/test/run-standard-wallet-publication-authority-native.sh" "$BITDX_KAFKA_COMBINED_BACKEND" --prepare)
+  BITDX_NATIVE_COMBINED_GATEWAY_KAFKA=1 BITDX_NATIVE_STANDARD_OWNED_HTTP=1 BITDX_KAFKA_COMBINED_FIXTURE="$work" \
+    BITDX_NATIVE_OWNED_MATCHER_PROBE="$owned_probe_dir/matcher-owned-probe" GOFLAGS="-overlay=$owned_probe_dir/overlay.json" \
+    BITDX_NATIVE_PUBLICATION_MATCHER_PROBE="$pub_probe_dir/publication-journal-probe" BITDX_NATIVE_PUBLICATION_OVERLAY="$pub_probe_dir/overlay.json" \
+    BITDX_CANONICAL_TREASURY_TEST_PORT="${BITDX_CANONICAL_TREASURY_TEST_PORT:-56589}" \
+    /bin/sh "$BITDX_KAFKA_COMBINED_BACKEND/internal/repo/testdata/run-standard-canonical-treasury-native.sh"
+ else
+  BITDX_KAFKA_COMBINED_FIXTURE="$work" /bin/sh "$engine/test/run-standard-wallet-publication-authority-native.sh" "$BITDX_KAFKA_COMBINED_BACKEND"
+ fi
 fi

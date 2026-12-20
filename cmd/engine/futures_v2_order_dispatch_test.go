@@ -363,3 +363,31 @@ func TestFuturesV2DispatchStrictScopeAndLostAuthority(t *testing.T) {
 		t.Fatalf("changed retry accepted: status=%d count=%d", rec.Code, next.state.Next)
 	}
 }
+
+func TestVerifiedFuturesGatewayProofCannotEscapeExactOrderOrFence(t *testing.T) {
+	ctx := context.Background()
+	r, ok := parseFuturesV2Request(futuresV2Place, dispatchParams("trader-a", "client-a"))
+	s := futuresV2Scope{Symbol: dispatchSymbol, Release: "approved-release", Writer: "current-writer", Checkpoint: "pinned-book", Epoch: 14}
+	const opaque = "fixture-approved-one-request-capability"
+	having := context.WithValue(ctx, futuresV2VerifiedGatewayKey{}, futuresV2VerifiedGateway{s, r, opaque})
+	if got, yes := v2RequestGatewayProof(having, s, r); !ok || !yes || got != opaque {
+		t.Fatal("the same already authorized request lost its exact gateway binding")
+	}
+	if _, yes := v2RequestGatewayProof(ctx, s, r); yes {
+		t.Fatal("no authorized request context appeared to carry a gateway capability")
+	}
+	changed := r
+	changed.Account = "trader-b"
+	if _, yes := v2RequestGatewayProof(having, s, changed); yes {
+		t.Fatal("changing the owned account reused a verified gateway capability")
+	}
+	changed = r
+	changed.Qty++
+	if _, yes := v2RequestGatewayProof(having, s, changed); yes {
+		t.Fatal("changing order quantity reused a verified gateway capability")
+	}
+	s.Epoch++
+	if _, yes := v2RequestGatewayProof(having, s, r); yes {
+		t.Fatal("different writer generation reused a verified gateway capability")
+	}
+}

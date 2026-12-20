@@ -5,6 +5,8 @@ set -eu
 umask 077
 engine=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 backend=$(CDPATH= cd -- "${1:-$engine/../Dex-Backend}" && pwd)
+mode=${2:-run}
+case "$mode" in run|--prepare) ;; *) exit 2 ;; esac
 work=$(mktemp -d /tmp/bitdx-v2-owned-transport-probe-XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
@@ -35,6 +37,9 @@ replace('s := httptest.NewUnstartedServer(mx)', r'''if wantURI==uri { ownedTLS=f
 start=raw.index('fresh := use(srv, client, maker, ')
 end=raw.index('// The role-guarded proof route did not execute the fill.',start)
 old=raw[start:end]
+fixture_has_issuer="handoffCheckpoint" in raw
+if not fixture_has_issuer and "BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF" in raw:
+ raise SystemExit("native issuer fixture lacks signed held-lane checkpoint")
 raw=raw[:start]+r'''probe := func(server *httptest.Server, phase string, generation int, activeToken string, lost bool)*repo.StandardV2OwnedPreparation{
   t.Helper()
   bin:=os.Getenv("BITDX_NATIVE_OWNED_MATCHER_PROBE")
@@ -56,9 +61,11 @@ raw=raw[:start]+r'''probe := func(server *httptest.Server, phase string, generat
   entry:=func(r repo.StandardV2OwnedRequest)map[string]any{
    return map[string]any{"ApprovalID":r.ApprovalID,"ClientID":r.ClientID,"Ticket":tkt(r.ApprovalID),"Command":json.RawMessage(r.Payload)}
   }
-  doc,err:=json.Marshal(map[string]any{"origin":server.URL,"walletUri":nativeSettlementWalletURI,"writerUri":uri,
+  plan:=map[string]any{"origin":server.URL,"walletUri":nativeSettlementWalletURI,"writerUri":uri,
    "symbol":symbol,"writer":writer,"epoch":generation,"leaseToken":activeToken,"Release":release,
-   "ReleaseEpoch":ep,"Checkpoint":"fixture-owned-checkpoint","Phase":phase,"ExpectLost":lost,"Maker":entry(maker),"Taker":entry(taker)})
+   "ReleaseEpoch":ep,"Checkpoint":"fixture-owned-checkpoint","Phase":phase,"ExpectLost":lost,"Maker":entry(maker),"Taker":entry(taker)}
+  /* exact held-lane initial evidence */
+  doc,err:=json.Marshal(plan)
   if err!=nil{t.Fatal(err)}
   put("owned-transport-probe.json",doc)
   child:=exec.CommandContext(ctx,bin,"-test.run","^TestStandardWalletOwnedTransportNativeProbe$","-test.v")
@@ -70,7 +77,7 @@ raw=raw[:start]+r'''probe := func(server *httptest.Server, phase string, generat
    t.Fatalf("actual matcher owned authority probe failed (%s): %v\n%s",phase,err,out)
   }
   t.Logf("%s",out)
-  if phase!="prepare"{return nil}
+  if phase!="prepare"&&phase!="order"{return nil}
   b,err:=os.ReadFile(filepath.Join(fixture,"owned-preparation.json"))
   var proof repo.StandardV2OwnedPreparation
   if err!=nil||json.Unmarshal(b,&proof)!=nil||proof.EffectID==""||proof.EvidenceID==""||proof.Replayed{
@@ -78,7 +85,9 @@ raw=raw[:start]+r'''probe := func(server *httptest.Server, phase string, generat
   }
   return &proof
  }
- p := probe(srv,"prepare",gen,token,true)
+ phase:="prepare"
+ if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF")=="1" {phase="order"}
+ p := probe(srv,phase,gen,token,phase!="order")
  retry:=use(srv,client,maker,tkt(maker.ApprovalID),gen,nil,200)
  makerDigest:=sha256.Sum256(maker.Payload)
  if retry.Receipt==nil || !retry.Receipt.Replayed || retry.Receipt.WriterEpoch!=gen || retry.Receipt.CommandDigest!=hex.EncodeToString(makerDigest[:]) {
@@ -88,14 +97,31 @@ raw=raw[:start]+r'''probe := func(server *httptest.Server, phase string, generat
   return repo.StandardV2OwnedRequest{Operation:"seal",Symbol:symbol,OrderID:in.OrderID,Account:in.Account,ClientID:in.ClientID,Version:v}
  }
  var preEffects,preOutbox int
- if e:=admin.QueryRow(ctx,"SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1),(SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)").Scan(&preEffects,&preOutbox);e!=nil||preEffects!=0||preOutbox!=0{
-  t.Fatal("prepared Book proof committed a fill or outbox without the canonical wallet",e)
+ wantEffects:=0
+ if phase=="order" {wantEffects=1}
+ if e:=admin.QueryRow(ctx,"SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1),(SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)").Scan(&preEffects,&preOutbox);e!=nil||preEffects!=wantEffects||preOutbox!=wantEffects{
+  t.Fatal("native proof and held order route did not match the exact canonical fill/outbox counts",e)
  }
  '''+raw[end:]
+if fixture_has_issuer:
+ replace('/* exact held-lane initial evidence */',r"""if phase=="order" {
+   sha:=sha256.Sum256(handoffCheckpoint.Snapshot)
+   plan["Initial"]=map[string]any{"Snapshot":handoffCheckpoint.Snapshot,"Manifest":handoffCheckpoint.Manifest,"Signature":handoffCheckpoint.Signature,
+    "Pin":map[string]any{"ReleaseRef":release,"ReleaseEpoch":ep,"Sequence":1,"CheckpointRef":"fixture-owned-checkpoint",
+     "ApprovalRef":"fixture-held-lane-independent-recovery","SnapshotSHA256":hex.EncodeToString(sha[:]),"Signer":handoffCheckpoint.SignerPubKey}}
+  }""")
+else:
+ replace('/* exact held-lane initial evidence */','if phase=="order"{t.Fatal("issuer handoff fixture is missing")}')
 replace('if got := use(srv, client, seal(taker, 2), "", gen, nil, 200); got.Outcome != "FILLED" {\n\t\tt.Fatal("taker seal not canonical")\n\t}', 'probe(srv,"seal",gen,token,false)')
 replace('originalAuthority.Close()', 'originalAuthority.Close()\n probe(restarted,"replay",gen+1,nextToken,false)')
 replacement=work/"owned-native-overlay.go"
 replacement.write_text(raw)
 (work/"overlay.json").write_text(json.dumps({"Replace":{str(source):str(replacement)}}))
 PY
+if [ "$mode" = --prepare ]; then
+ trap - EXIT
+ printf '%s\n' "$work"
+ exit 0
+fi
+
 BITDX_NATIVE_OWNED_MATCHER_PROBE="$work/matcher-owned-probe"  BITDX_NATIVE_STANDARD_OWNED_HTTP=1 BITDX_CANONICAL_TREASURY_TEST_PORT="${BITDX_CANONICAL_TREASURY_TEST_PORT:-56587}"  GOFLAGS="-overlay=$work/overlay.json"  /bin/sh "$backend/internal/repo/testdata/run-standard-canonical-treasury-native.sh"

@@ -41,6 +41,32 @@ type futuresV2Request struct {
 	ReduceOnly                    bool
 }
 
+// Scope each independently authorized capability to this exact request. A
+// held lane can pass the same opaque ticket to the canonical wallet without
+// keeping mutable cross-request ticket state or treating service auth as approval.
+type futuresV2VerifiedGatewayKey struct{}
+
+type futuresV2VerifiedGateway struct {
+	scope futuresV2Scope
+	order futuresV2Request
+	proof string
+}
+
+func (g futuresV2VerifiedGateway) String() string {
+	return "private scoped Futures V2 gateway authorization"
+}
+
+func v2RequestGatewayProof(ctx context.Context, s futuresV2Scope, r futuresV2Request) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	g, ok := ctx.Value(futuresV2VerifiedGatewayKey{}).(futuresV2VerifiedGateway)
+	if !ok || g.scope != s || g.order != r || g.proof == "" {
+		return "", false
+	}
+	return g.proof, true
+}
+
 type futuresV2Outcome struct {
 	Scope            futuresV2Scope
 	Request          futuresV2Request
@@ -183,6 +209,7 @@ func (d *futuresV2OrderDispatch) wrap(op futuresV2Operation, legacy http.Handler
 			http.Error(w, errV2LaneAuthority.Error(), http.StatusServiceUnavailable)
 			return
 		}
+		ctx = context.WithValue(ctx, futuresV2VerifiedGatewayKey{}, futuresV2VerifiedGateway{lane.scope, request, proofs[0]})
 		outcome, err := lane.authority.Dispatch(ctx, lane.scope, request)
 		// A handoff while an ACK was outstanding is still unavailable, even
 		// when the original write committed. The next owner must reconcile
