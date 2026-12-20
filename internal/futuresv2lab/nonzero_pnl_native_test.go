@@ -19,14 +19,18 @@ import (
 )
 
 func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
-	testNativeOrdinaryPnL(t, false)
+	testNativeOrdinaryPnL(t, false, false)
 }
 
 func TestNativeFuturesV2NonzeroPnLWithDedicatedFunding(t *testing.T) {
-	testNativeOrdinaryPnL(t, true)
+	testNativeOrdinaryPnL(t, true, false)
 }
 
-func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
+func TestNativeFuturesV2OrdinaryExcessFundsLaterExactFill(t *testing.T) {
+	testNativeOrdinaryPnL(t, true, true)
+}
+
+func testNativeOrdinaryPnL(t *testing.T, prefunded, exerciseExcess bool) {
 	t.Helper()
 	dsn, dir := os.Getenv("BITDX_V2_WALLET_DSN"), os.Getenv("BITDX_V2_WALLET_DIR")
 	if dsn == "" || dir == "" {
@@ -52,6 +56,9 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 	if prefunded {
 		name = "bitdx_wallet_v2_normal_prefund"
 	}
+	if exerciseExcess {
+		name = "bitdx_wallet_v2_ordinary_excess"
+	}
 	if _, err = admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +71,12 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, a := range []string{"native-26", "native-27", "native-28", "native-29"} {
+	const A, B, C, D, E, F = "native-26", "native-27", "native-28", "native-29", "native-24", "native-23"
+	users := []string{A, B, C, D}
+	if exerciseExcess {
+		users = append(users, E, F)
+	}
+	for _, a := range users {
 		if err = seed(ctx, db, a); err != nil {
 			t.Fatal(err)
 		}
@@ -82,8 +94,11 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 		helper := exec.CommandContext(ctx, os.Getenv("BITDX_V2_WALLET_HELPER"), "-test.run", "^TestIsolatedLabFuturesV2AllocateOrdinaryClearingSubprocess$")
 		helper.Dir = dir
 		helper.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_ORDINARY_ALLOC_TEST=1",
-			"BITDX_V2_WALLET_DSN=" + testDSN, "BITDX_V2_WALLET_USERS=" + strings.Join([]string{clearing, "native-26", "native-27", "native-28", "native-29"}, ","),
+			"BITDX_V2_WALLET_DSN=" + testDSN, "BITDX_V2_WALLET_USERS=" + strings.Join(append([]string{clearing}, users...), ","),
 			"BITDX_V2_ORDINARY_SYMBOL=" + testSymbol, "BITDX_V2_ORDINARY_OWNER=" + clearing, "BITDX_V2_ORDINARY_AMOUNT_RAW=20000000"}
+		if exerciseExcess {
+			helper.Env = append(helper.Env, "BITDX_V2_WALLET_ORDINARY_HOLD_EXCESS=1")
+		}
 		if out, e := helper.CombinedOutput(); e != nil {
 			t.Fatalf("ordinary synthetic custodian setup: %v %s", e, out)
 		}
@@ -104,7 +119,6 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 	book := s.NewBook()
 	defer book.Stop()
 
-	const A, B, C, D = "native-26", "native-27", "native-28", "native-29"
 	q := fixedpoint.FromInt64(1)
 	open := func(buyer, seller string, price int64) (string, string) {
 		t.Helper()
@@ -143,6 +157,10 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 	}
 	longA, shortC := open(A, C, 80)
 	longD, shortB := open(D, B, 100)
+	var longE, shortF string
+	if exerciseExcess {
+		longE, shortF = open(E, F, 110)
+	}
 	// A realizes +30 and B -10, exactly B's own risk margin. The other
 	// contracts are still open, so their unrealized -20 is not funded cash.
 	const aSell, bBuy = "ordinary-reduce-sell", "ordinary-reduce-buy"
@@ -179,6 +197,59 @@ func testNativeOrdinaryPnL(t *testing.T, prefunded bool) {
 		assertBalance(clearing, 80_000_000, 0)
 		assertBalance(A, 129_914_500, 0)
 		assertBalance(B, 89_905_500, 0)
+		if exerciseExcess {
+			// Third pair entered at 110. Closing E long against C short
+			// gives 30 in net cash against a 20 outstanding advance.
+			closePair := func(buyer, seller, buyLot, sellLot, ref string) string {
+				t.Helper()
+				buyID, sellID := ref+"-buy", ref+"-sell"
+				if e = s.Bind(Binding{buyID, buyer, buyLot, models.Buy, 1, q, true}); e != nil {
+					t.Fatal(e)
+				}
+				if e = s.Bind(Binding{sellID, seller, sellLot, models.Sell, 1, q, true}); e != nil {
+					t.Fatal(e)
+				}
+				buy := order(buyID, buyer, models.Buy, "1", true, true)
+				sell := order(sellID, seller, models.Sell, "1", false, true)
+				buy.Price, sell.Price = x.Price, x.Price
+				if ts, o, e := book.SubmitSnapshot(buy); e != nil || len(ts) != 0 || o == nil || o.Status != models.StatusOpen {
+					t.Fatalf("%s close did not rest: %v", ref, e)
+				}
+				ts, o, e := book.SubmitSnapshot(sell)
+				if e != nil || len(ts) != 1 || o == nil || o.Status != models.StatusFilled || ts[0].Price != x.Price {
+					t.Fatalf("%s ordinary close did not commit: %v (%d fills)", ref, e, len(ts))
+				}
+				id := effectFor(ts[0].ID)
+				r, e := c.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: id, Symbol: testSymbol, EvidenceID: ts[0].ID})
+				if e != nil || !r.Replayed {
+					t.Fatalf("%s ordinary settlement replay: %+v %v", ref, r, e)
+				}
+				return id
+			}
+			assertClearing := func(effect string, wantSurplus, wantPhysicalDelta, wantSurplusDelta int64) {
+				t.Helper()
+				var initial, current, surplus, delta, surplusDelta int64
+				if e := db.QueryRow(ctx, `SELECT initial_raw,remaining_raw,surplus_raw FROM futures_v2_ordinary_clearing WHERE symbol=$1`, testSymbol).Scan(&initial, &current, &surplus); e != nil || initial != 20_000_000 || current != 20_000_000 || surplus != wantSurplus {
+					t.Fatalf("unexpected prefund/surplus: %d/%d/%d %v", initial, current, surplus, e)
+				}
+				if e := db.QueryRow(ctx, `SELECT delta_raw,surplus_delta_raw FROM futures_v2_ordinary_clearing_postings WHERE effect_id=$1`, effect).Scan(&delta, &surplusDelta); e != nil || delta != wantPhysicalDelta || surplusDelta != wantSurplusDelta {
+					t.Fatalf("unexpected cash/surplus posting: %d/%d %v", delta, surplusDelta, e)
+				}
+			}
+			effect := closePair(C, E, shortC, longE, "ordinary-surplus")
+			assertClearing(effect, 10_000_000, 30_000_000, 10_000_000)
+			assertBalance(clearing, 110_000_000, 30_000_000)
+			assertBalance(C, 69_914_500, 0)
+			assertBalance(E, 99_901_000, 0)
+			// The remaining match owes 10. It uses that same-contract
+			// settled surplus without opening up the prefund a second time.
+			effect = closePair(F, D, shortF, longD, "ordinary-surplus-spend")
+			assertClearing(effect, 0, -10_000_000, -10_000_000)
+			assertBalance(clearing, 100_000_000, 20_000_000)
+			assertBalance(D, 109_905_500, 0)
+			assertBalance(F, 99_901_000, 0)
+			return
+		}
 		const cBuy, dSell = "later-c-reduce", "later-d-reduce"
 		if e = s.Bind(Binding{cBuy, C, shortC, models.Buy, 1, q, true}); e != nil {
 			t.Fatal(e)
