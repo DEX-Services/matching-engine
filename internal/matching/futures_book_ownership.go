@@ -52,3 +52,9 @@ func (r *Registry) CheckLegacyBook(symbol string, market models.MarketType) erro
 	}
 	return nil
 }
+
+// HasHeldFuturesContracts lets the default legacy router preserve its original
+// request handling when there is no separate contract to protect.
+func (r *Registry) HasHeldFuturesContracts() bool {
+	return len(r.held.keys) != 0
+}

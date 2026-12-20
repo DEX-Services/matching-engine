@@ -572,6 +572,13 @@ func main() {
 
 	// HTTP server
 	mux := http.NewServeMux()
+	// Standard startup has no independently authorized V2 wallet or
+	// recovered contract lane. This wires routing without enabling V2.
+	futuresDispatch, err := recoverFuturesV2OrderDispatch(ctx, reg, nil)
+	if err != nil {
+		slog.Error("Futures routing unavailable", "err", err)
+		os.Exit(1)
+	}
 	// Periodic TICKER frames: one snapshot per second for ALL symbols,
 	// fanned out to every connected WebSocket client (see ticker.go). This
 	// is what lets the trade UI drop its per-second /ticker and 5s
@@ -748,11 +755,11 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"halted": out})
 	}))
-	mux.HandleFunc("/order", requireEngineServiceAuth(withPersist(orderHandler(submitDeps{
+	mux.HandleFunc("/order", requireEngineServiceAuth(futuresDispatch.wrap(futuresV2Place, withPersist(orderHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
 		symbolRegistry: symbolRegistry, futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
 		pgPool: pgPool, mdSvc: mdSvc, bus: bus, reservations: reservations,
-	}))))
+	})))))
 
 	mux.HandleFunc("/spot-budget-buy", requireEngineServiceAuth(withPersist(spotBudgetOrderHandler(attachedDeps))))
 
@@ -773,9 +780,9 @@ func main() {
 	// 	pgPool: pgPool, mdSvc: mdSvc, bus: bus,
 	// }))
 
-	mux.HandleFunc("/cancel", requireEngineServiceAuth(withPersist(cancelHandler(submitDeps{
+	mux.HandleFunc("/cancel", requireEngineServiceAuth(futuresDispatch.wrap(futuresV2Cancel, withPersist(cancelHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, checker: checker,
-	}))))
+	})))))
 	mux.HandleFunc("/amend", requireEngineServiceAuth(withPersist(amendHandler(submitDeps{
 		reg: reg, ledger: ledger, backend: backend, symbolRegistry: symbolRegistry,
 		futuresSettlement: futuresSettlement, spotFeeSnapshot: spotFeeSnapshot,
@@ -1020,7 +1027,7 @@ func main() {
 	// book we fall back to the durable Postgres record. When neither knows the
 	// order (e.g. the async writer hasn't flushed it yet), found=false and the
 	// caller accounts nothing rather than assuming a full fill.
-	mux.HandleFunc("/order/status", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/order/status", requireEngineServiceAuth(futuresDispatch.wrap(futuresV2Status, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		orderID := q.Get("id")
 		symbol := q.Get("symbol")
@@ -1052,7 +1059,7 @@ func main() {
 			OrderID: orderID, Found: true, Resting: false,
 			Status: st.Status, Filled: st.Filled.String(),
 		})
-	}))
+	})))
 
 	mux.HandleFunc("/admin/balance", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
