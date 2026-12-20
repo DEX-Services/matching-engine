@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	"github.com/dex/matching-engine/internal/matching"
@@ -86,6 +87,7 @@ type recoveredFuturesV2Lane struct {
 type futuresV2OrderDispatch struct {
 	legacy *matching.Registry
 	lanes  map[string]recoveredFuturesV2Lane
+	closed atomic.Bool
 }
 
 // recoverFuturesV2OrderDispatch never removes a legacy hold and never
@@ -158,7 +160,7 @@ func (d *futuresV2OrderDispatch) wrap(op futuresV2Operation, legacy http.Handler
 			return
 		}
 		lane, ok := d.lanes[q.Get("symbol")]
-		if !ok {
+		if !ok || d.closed.Load() {
 			http.Error(w, errV2LaneAuthority.Error(), http.StatusServiceUnavailable)
 			return
 		}

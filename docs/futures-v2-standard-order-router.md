@@ -38,3 +38,33 @@ A real rollout still requires scoped wallet/Treasury authority, a secure gateway
 signer and matcher writer transport, coordinated legacy V1 drain/rollback,
 operational mark/feed proof, authenticated read-side/events/schemes, a
 fenced outbox and approved staging rehearsal of the exact release pair.
+
+### Standard startup preparation boundary
+
+The no-argument service still requests a **disabled** dispatcher. It does
+not load a V2 runtime provider, change any V1 hold, or accept active mode.
+Candidate preparation is an internal standard-code entry, not a deployment
+switch or CLI that opens trading.
+
+An eventual trusted operator loader must supply each contract's out-of-band
+approved manifest checksum, signed candidate evidence and separately bound
+custody export. The exact set must match both the approved held-inventory
+export and the already-constructed immutable V1-held registry. The
+canonical read/write provider must independently authenticate the same
+release, authority, workload and held custody; match the signed writer,
+opaque lease commitment, Book digest and receipt/outbox head; and recover
+all exact Book orders under that fence. Pending liability, unresolved cash,
+unpublished effects, stale/current-head mismatch or any unavailable contract
+keeps the whole candidate unavailable. Nothing from a local lease file or
+from Redis substitutes for canonical wallet authority.
+
+Before returning any dispatcher, preparation rechecks every recovered
+writer after the final Book is restored. An error cancels preparation and
+closes every partially opened Book and transport. Held contracts keep a
+deny route, never V1; non-enrolled contracts retain their prior V1 route.
+Closing a prepared candidate also refuses new held requests. This lifecycle
+was tested with signed disposable evidence and a separate fixture authority,
+not production proofs. A read-only recovery snapshot can support the
+eventual provider, but cannot replace authenticated gateway admission,
+canonical reserve/cancel/placement and execution ownership proofs, or
+authoritative outbox acknowledgement.

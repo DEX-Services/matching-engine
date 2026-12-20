@@ -20,14 +20,15 @@ import (
 // This implementation keeps an in-memory Book mirror. Order/fill/lock state
 // and public events belong to the canonical authority, never the mirror.
 type standardV2OwnedBook struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	scope   futuresV2Scope
-	a       standardV2OwnedBookAuthority
-	exec    standardV2WalletExecutor
-	lease   wallet.Lease
-	ref     *matching.Engine
-	blocked bool
+	mu          sync.Mutex
+	ctx         context.Context
+	scope       futuresV2Scope
+	a           standardV2OwnedBookAuthority
+	exec        standardV2WalletExecutor
+	lease       wallet.Lease
+	ref         *matching.Engine
+	blocked     bool
+	recoveryPin *standardV2LaneRecoveryPin
 }
 
 type standardV2OwnedOrder struct {
@@ -141,6 +142,11 @@ func (b *standardV2OwnedBook) Recover(ctx context.Context, symbol string) (futur
 	if e != nil || verifyStandardV2Cutover(b.scope, cp, digest) != nil || b.a.AssertCurrent(ctx, b.scope) != nil {
 		return futuresV2Scope{}, errV2LaneAuthority
 	}
+	if b.recoveryPin != nil && (cp.ApprovalRef != b.recoveryPin.approvalRef || digest != b.recoveryPin.bookDigest) {
+		return futuresV2Scope{}, errV2LaneAuthority
+	}
+	// Once recovered the lane has proved this exact signed checkpoint. Any
+	// later recovery requires constructing a fresh, newly attested lane.
 	seen := map[string]bool{}
 	var rows []*models.Order
 	var bestBid, bestAsk fixedpoint.Fixed

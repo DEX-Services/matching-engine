@@ -3,6 +3,7 @@ package matching
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/dex/matching-engine/internal/futuresv2scope"
 	"github.com/dex/matching-engine/internal/models"
@@ -55,4 +56,15 @@ func (r *Registry) CheckLegacyBook(symbol string, market models.MarketType) erro
 // request handling when there is no separate contract to protect.
 func (r *Registry) HasHeldFuturesContracts() bool {
 	return len(r.held.keys) != 0
+}
+
+// HeldFuturesSymbols returns a copy in deterministic contract order. It never
+// changes an immutable legacy hold or starts an engine.
+func (r *Registry) HeldFuturesSymbols() []string {
+	out := make([]string, 0, len(r.held.keys))
+	for k := range r.held.keys {
+		out = append(out, k.Symbol)
+	}
+	sort.Strings(out)
+	return out
 }

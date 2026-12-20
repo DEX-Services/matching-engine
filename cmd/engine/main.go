@@ -579,13 +579,16 @@ func main() {
 
 	// HTTP server
 	mux := http.NewServeMux()
-	// Standard startup has no independently authorized V2 wallet or
-	// recovered contract lane. This wires routing without enabling V2.
-	futuresDispatch, err := recoverFuturesV2OrderDispatch(ctx, reg, nil)
+	// Use the same lifecycle as the standard candidate seam, but install
+	// neither approved evidence nor a live provider here. The active-mode
+	// gate above remains in force; ordinary startup preserves current V1.
+	futuresStartup, err := prepareStandardFuturesV2Startup(ctx, reg, standardV2CandidateConfig{}, nil, time.Now().UTC())
 	if err != nil {
 		slog.Error("Futures routing unavailable", "err", err)
 		os.Exit(1)
 	}
+	defer futuresStartup.Close()
+	futuresDispatch := futuresStartup.dispatch
 	// Periodic TICKER frames: one snapshot per second for ALL symbols,
 	// fanned out to every connected WebSocket client (see ticker.go). This
 	// is what lets the trade UI drop its per-second /ticker and 5s

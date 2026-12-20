@@ -168,9 +168,11 @@ func runStandardV2Preflight(args []string, now time.Time, stdout, stderr io.Writ
 		return fail("pinned release, exact contract or independent authority manifest is unavailable")
 	}
 	holdRaw, e := readStandardV2PreflightFile(holdsPath, 8192)
-	var held standardV2PreflightHolds
-	if e != nil || standardV2PreflightDigest(holdRaw) != pins.HoldsDigest || standardV2PreflightDecode(holdRaw, &held) != nil ||
-		held.Version != 1 || held.HostRef != pins.HostRef || held.Release != release || held.ApprovalRef != pins.DryRun.ApprovalRef {
+	if e != nil {
+		return fail("approved V1 held-inventory export does not match")
+	}
+	held, e := verifyStandardV2HoldExport(holdRaw, pins)
+	if e != nil {
 		return fail("approved V1 held-inventory export does not match")
 	}
 	holdSet, e := matching.NewHeldFuturesContracts(held.HeldSymbols)
@@ -192,12 +194,10 @@ func runStandardV2Preflight(args []string, now time.Time, stdout, stderr io.Writ
 	}
 	last := chain[len(chain)-1].State
 	cashRaw, e := readStandardV2PreflightFile(custodyPath, 16*1024)
-	var cash standardV2PreflightCustody
-	if e != nil || standardV2PreflightDigest(cashRaw) != last.CustodyDigest || standardV2PreflightDecode(cashRaw, &cash) != nil ||
-		cash.Version != 1 || cash.Release != release || cash.Symbol != symbol || cash.WalletCheckpoint != last.WalletCheckpoint ||
-		cash.CustodyApprovalRef != pins.CustodyApprovalRef || cash.Asset != "BI2XUSD" || cash.FundedRaw <= 0 ||
-		!cash.Reconciled || !cash.SeparatelyHeld || !cash.NoCustomerFunds || !cash.SeparateFromBankruptcy ||
-		!v2DispatchID.MatchString(cash.WalletAuthorityRef) || !v2DispatchID.MatchString(cash.CustodyRef) || !v2DispatchID.MatchString(cash.FundingReceiptRef) {
+	if e != nil {
+		return fail("approved custody export or separately funded ordinary clearing is unproved")
+	}
+	if _, e := verifyStandardV2CustodyExport(cashRaw, pins, last); e != nil {
 		return fail("approved custody export or separately funded ordinary clearing is unproved")
 	}
 	out := standardV2PreflightOutput{Symbol: symbol, Release: release, Stage: result.Step, VerifiedHead: result.EvidenceDigest,
@@ -207,4 +207,25 @@ func runStandardV2Preflight(args []string, now time.Time, stdout, stderr io.Writ
 		return fail("preflight output unavailable")
 	}
 	return 0
+}
+
+func verifyStandardV2CustodyExport(raw []byte, pins standardV2PreflightPins, last standardV2DryRunState) (standardV2PreflightCustody, error) {
+	var c standardV2PreflightCustody
+	if len(raw) == 0 || len(raw) > 16*1024 || standardV2PreflightDigest(raw) != last.CustodyDigest || standardV2PreflightDecode(raw, &c) != nil ||
+		c.Version != 1 || c.Release != pins.DryRun.Release || c.Symbol != pins.DryRun.Symbol || c.WalletCheckpoint != last.WalletCheckpoint ||
+		c.CustodyApprovalRef != pins.CustodyApprovalRef || c.Asset != "BI2XUSD" || c.FundedRaw <= 0 ||
+		!c.Reconciled || !c.SeparatelyHeld || !c.NoCustomerFunds || !c.SeparateFromBankruptcy ||
+		!v2DispatchID.MatchString(c.WalletAuthorityRef) || !v2DispatchID.MatchString(c.CustodyRef) || !v2DispatchID.MatchString(c.FundingReceiptRef) {
+		return c, errV2DryRunProof
+	}
+	return c, nil
+}
+
+func verifyStandardV2HoldExport(raw []byte, pins standardV2PreflightPins) (standardV2PreflightHolds, error) {
+	var held standardV2PreflightHolds
+	if len(raw) == 0 || len(raw) > 8192 || standardV2PreflightDigest(raw) != pins.HoldsDigest || standardV2PreflightDecode(raw, &held) != nil ||
+		held.Version != 1 || held.HostRef != pins.HostRef || held.Release != pins.DryRun.Release || held.ApprovalRef != pins.DryRun.ApprovalRef {
+		return held, errV2DryRunProof
+	}
+	return held, nil
 }

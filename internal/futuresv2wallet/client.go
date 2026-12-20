@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -77,6 +78,16 @@ func (l Lease) Matches(symbol, owner string, epoch int64) bool {
 	return l.symbol == symbol && l.owner == owner && l.epoch == epoch && epoch > 0 && leaseToken.MatchString(l.token)
 }
 
+// MatchesCommitment verifies the signed SHA-256 commitment to the exact
+// opaque wallet lease without exposing the capability.
+func (l Lease) MatchesCommitment(expected string) bool {
+	if !leaseToken.MatchString(l.token) || len(expected) != 64 {
+		return false
+	}
+	h := sha256.Sum256([]byte(l.token))
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(hex.EncodeToString(h[:]))) == 1
+}
+
 func NewLease(symbol, owner string, epoch int64, token string) (Lease, error) {
 	if !futuresv2scope.EligibleContract(symbol) || !writerID.MatchString(owner) || epoch < 1 || !leaseToken.MatchString(token) {
 		return Lease{}, ErrAuthority
@@ -87,6 +98,12 @@ func NewLease(symbol, owner string, epoch int64, token string) (Lease, error) {
 type Client struct {
 	url, symbol, writer string
 	http                *http.Client
+}
+
+// MatchesBinding is a structural transport binding check; it is not
+// proof of a current lease or approval and performs no network I/O.
+func (c *Client) MatchesBinding(symbol, writer string) bool {
+	return c != nil && c.http != nil && c.symbol == symbol && c.writer == writer
 }
 
 func NewClient(cfg Config) (*Client, error) {
