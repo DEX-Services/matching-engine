@@ -157,6 +157,19 @@ func TestV2ReleaseBookProcessChild(t *testing.T) {
 	}
 	defer book.Engine.Stop()
 	switch phase {
+	case "restriction-crash":
+		if len(snap.Orders) != 29 {
+			t.Fatal("restriction crash fixture started with an unexpected book")
+		}
+		r, e := restrictOwnedBook(book, c, nil, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer r.Stop()
+		if _, e = r.CancelOwned(ctx, releaseSymbol, "release-depth-29", "order-release-depth-29", 1); e != nil {
+			t.Fatalf("restriction process escaped before deliberate termination: %v", e)
+		}
+		t.Fatal("restriction process received a response before the crash")
 	case "first":
 		if len(snap.Orders) != 0 || len(snap.Lots) != 0 {
 			t.Fatal("release symbol started nonempty")
@@ -524,6 +537,10 @@ func TestNativeFuturesV2ReleaseRebuildAcrossMatcherProcesses(t *testing.T) {
 			t.Fatal("fresh signed cut still included the cancelled order")
 		}
 	}
+
+	checkNativeRestrictionCrash(t, ctx, executable, dir, releaseDSN, origin, key, db)
+	checkNativeMarketRestriction(t, ctx, origin, key, db)
+	checkNativeAuthoritativeWindowRisk(t, ctx, origin, key, db)
 
 	// Last isolation proof: new unresolved immutable evidence must fence
 	// another restart, not be silently dropped, refunded, or published.

@@ -35,6 +35,7 @@ type Command struct {
 	LotID           string `json:"lotId,omitempty"`
 	EvidenceID      string `json:"evidenceId,omitempty"`
 	IncidentID      string `json:"incidentId,omitempty"`
+	WindowID        string `json:"windowId,omitempty"`
 	ExpectedVersion int64  `json:"expectedVersion,omitempty"`
 	RiskRaw         int64  `json:"riskRaw,omitempty"`
 	FeeRaw          int64  `json:"feeRaw,omitempty"`
@@ -53,6 +54,7 @@ type Result struct {
 	Symbol     string `json:"symbol"`
 	EvidenceID string `json:"evidenceId"`
 	IncidentID string `json:"incidentId"`
+	WindowID   string `json:"windowId,omitempty"`
 	Version    int64  `json:"version"`
 	Status     string `json:"status"`
 	Replayed   bool   `json:"replayed"`
@@ -100,7 +102,8 @@ func (c *Client) Close() { c.http.CloseIdleConnections() }
 // Execute retries only transport/ambiguous failures, with the original command
 // bytes and effect identity. Definite wallet rejections never get retried.
 func (c *Client) Execute(ctx context.Context, cmd Command) (Result, error) {
-	if cmd.Version != 2 || !id.MatchString(cmd.EffectID) || !id.MatchString(cmd.Symbol) {
+	if cmd.Version != 2 || !id.MatchString(cmd.EffectID) || !id.MatchString(cmd.Symbol) ||
+		(cmd.Kind == "recover-window") != (cmd.WindowID != "") || (cmd.WindowID != "" && !id.MatchString(cmd.WindowID)) {
 		return Result{}, errors.New("invalid wallet v2 effect envelope")
 	}
 	wire, e := json.Marshal(cmd)
@@ -134,7 +137,7 @@ func (c *Client) Execute(ctx context.Context, cmd Command) (Result, error) {
 			var receipt Result
 			if e = json.Unmarshal(out, &receipt); e == nil && receipt.EffectID == cmd.EffectID &&
 				receipt.Kind == cmd.Kind && receipt.Symbol == cmd.Symbol &&
-				receipt.EvidenceID == cmd.EvidenceID && receipt.IncidentID == cmd.IncidentID &&
+				receipt.EvidenceID == cmd.EvidenceID && receipt.IncidentID == cmd.IncidentID && receipt.WindowID == cmd.WindowID &&
 				receipt.Version > 0 && receipt.Status == "applied" {
 				return receipt, nil
 			}

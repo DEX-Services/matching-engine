@@ -80,7 +80,7 @@ func startWallet(t *testing.T, ctx context.Context, dir, dsn string, releaseUser
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_WALLET_SUBPROCESS=1", "BITDX_V2_WALLET_DSN=" + dsn,
 		"BITDX_V2_WALLET_SECRET=" + key, "BITDX_V2_WALLET_DIR=" + dir, "BITDX_V2_WALLET_USERS=" + strings.Join(users, ",")}
 	if len(releaseUsers) > 0 {
-		cmd.Env = append(cmd.Env, "BITDX_V2_RELEASE_REHEARSAL=1")
+		cmd.Env = append(cmd.Env, "BITDX_V2_RELEASE_REHEARSAL=1", "BITDX_V2_WINDOW_RISK_SYMBOL="+releaseSymbol)
 	}
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)
