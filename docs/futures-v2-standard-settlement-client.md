@@ -54,3 +54,35 @@ It exercises the actual private mTLS protocol with fixture certificates and
 a partly filled owned order and position/outbox evidence, then proves a
 cold PostgreSQL restart preserves the canceled order disposition. Neither
 the backend checkout nor any deployment/configuration is changed.
+
+## Individually approved publication reconciliation
+
+The unmounted standard relay reconciles **references**, not market-data
+payloads. Wallet recovery authorizes an exact signed checkpoint and exposes
+the immutable effect ID, Trade ID, candidate digest and wallet command
+digest together. Detached Book rows and callers' copies of the snapshot are
+not delivery evidence; the relay uses only the private verification result.
+The recovery outbox is a set. It is sorted by effect ID for comparison, not
+to claim causal event or execution-time ordering.
+
+A different publisher lease must explicitly approve that contract, release
+epoch and exact checkpoint hash. A durable receiver must authenticate the current
+grant and commit one reference keyed by both effect and Trade ID before providing
+an exact, durable acknowledgment. Only after durable acknowledgments does a
+separate, fenced compare-and-set advance the checkpoint cursor. Recovery sets
+cannot lose or replace already confirmed effects. A restart, publication
+generation change or lost reply does not change the economic reference ID.
+An HTTP send, Kafka write acceptance or WebSocket write alone is not the
+receiver contract.
+
+The native recovery test also runs the actual matcher relay against a
+disposable PostgreSQL receiver, which checks each reference against the
+canonical audited wallet outbox. A receiver COMMIT precedes an intentional
+relay process exit before ACK or cursor write. PostgreSQL restarts, an
+independent replacement publication grant is bound to the next signed
+checkpoint, and a fresh relay reconciles the original acceptance, denies the
+old grant, and advances the cursor with exactly one logical fill reference.
+The fixture schema and workload are synthetic. Standard startup remains
+disabled; no actual broker, WebSocket delivery, approved operational receiver,
+payload retrieval service, live writer/custody evidence or capacity/ordering
+guarantee is established by this test.

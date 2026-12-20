@@ -101,6 +101,8 @@ type RecoverySnapshot struct {
 	Positions                                                              []RecoveryPosition
 	Effects                                                                []RecoveryEffect
 	Outbox                                                                 []RecoveryEvent
+	// Only successful signature+pin verification can supply publication provenance.
+	publication *recoveryPublicationSeal
 }
 
 func validRecoveryDigest(s string) bool {
@@ -188,9 +190,10 @@ func verifyRecoverySnapshot(w recoveryEnvelope, l Lease, p RecoveryExpectation, 
 		!s.CustodyReconciled || s.UnresolvedEffects != 0 || !validRecoveryRows(s) {
 		return out, ErrAuthority
 	}
+	publication := sealRecoveryPublication(m, s)
 	return RecoverySnapshot{Symbol: m.Symbol, ReleaseRef: m.ReleaseRef, ReleaseEpoch: m.ReleaseEpoch, CheckpointRef: m.CheckpointRef,
 		ApprovalRef: m.ApprovalRef, SnapshotSHA256: m.SnapshotSHA256, Sequence: m.Sequence, Writer: m.Writer, WriterGeneration: m.Generation,
-		Orders: s.Orders, Positions: s.Positions, Effects: s.Effects, Outbox: s.Outbox}, nil
+		Orders: s.Orders, Positions: s.Positions, Effects: s.Effects, Outbox: s.Outbox, publication: publication}, nil
 }
 
 func validRecoveryRows(s recoveryView) bool {

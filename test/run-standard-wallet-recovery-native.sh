@@ -1,5 +1,5 @@
 #!/bin/sh
-# Native, private matcher → signed read-only backend recovery interop.
+# Native private matcher → signed backend recovery and separately fenced test inbox.
 # The backend overlay only extends its disposable native test with probes.
 # Never reads deployment configuration or modifies the backend checkout.
 set -eu
@@ -10,8 +10,10 @@ work=$(mktemp -d /tmp/bitdx-v2-recovery-probe-XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-(cd "$engine"; go test -race -c -o "$work/matcher-recovery-probe" ./cmd/engine)
-chmod 700 "$work/matcher-recovery-probe"
+(cd "$engine"; go test -race -c -o "$work/matcher-recovery-probe" ./cmd/engine
+ go test -race -c -o "$work/wallet-publication-probe" ./internal/futuresv2wallet)
+cp "$engine/test/fixtures/standard-wallet-publication-native.sql" "$work/publication.sql"
+chmod 700 "$work/matcher-recovery-probe" "$work/wallet-publication-probe"
 python3 - "$backend/internal/api/futures_v2_standard_recovery_native_test.go" "$work" <<'PY'
 import json, pathlib, sys
 source, work = map(pathlib.Path, sys.argv[1:])
@@ -65,6 +67,64 @@ probe=r'''matcherProbe := func(checkpoint string, reply repo.StandardV2RecoveryR
    t.Fatalf("actual matcher standard snapshot client failed: %v\n%s",err,raw)
   }
   t.Logf("actual matcher snapshot client: %s",raw)
+  mirrorBin := filepath.Join(filepath.Dir(bin),"wallet-publication-probe")
+  if f,x:=os.Lstat(mirrorBin);x!=nil||!f.Mode().IsRegular()||f.Mode().Perm()!=0700{t.Fatal("invalid publication probe")}
+  if phase=="initial" {
+   ddl,x:=os.ReadFile(filepath.Join(filepath.Dir(bin),"publication.sql"))
+   if x!=nil{t.Fatal(x)}
+   if _,x=admin.Exec(ctx,string(ddl));x!=nil{t.Fatalf("fixture-only publication schema failed: %v",x)}
+  }
+  // Only the native fixture owner provisions a separate short-lived publisher
+  // grant. Its owner, seed and generation are unrelated to the matcher lease.
+  const pubOwner, approval = "isolated-outbox-workload","fixture-verified-publisher"
+  base := func(gen,seq int64,pin string)(map[string]any,string){
+   tok:=sha256.Sum256([]byte("fixture-publisher-only:"+root+":"+strconv.FormatInt(gen,10)))
+   credential:=hex.EncodeToString(tok[:])
+   return map[string]any{
+    "Stream":map[string]any{"Symbol":symbol,"ReleaseRef":release,"ReleaseEpoch":epoch},
+    "Publisher":pubOwner,"ApprovalID":approval,"Generation":gen,"Sequence":seq,"SnapshotSHA256":pin,
+    "ExpiresAt":time.Now().Add(4*time.Minute).UTC(),"Credential":credential,
+   },credential
+  }
+  nextGen:=int64(25)
+  old:=map[string]any{}
+  if phase=="reopen" {
+   nextGen++
+   var priorPin string
+   if x:=admin.QueryRow(ctx,"SELECT snapshot_sha FROM matcher_pub_fixture.grant_head WHERE symbol=$1 AND generation=25",symbol).Scan(&priorPin);x!=nil{t.Fatal(x)}
+   old,_=base(25,3,priorPin)
+  }
+  pin:=hex.EncodeToString(sha[:])
+  grant, secret:=base(nextGen,reply.Sequence,pin)
+  secretSum:=sha256.Sum256([]byte(secret))
+  _,err=admin.Exec(ctx,`INSERT INTO matcher_pub_fixture.grant_head(symbol,release_ref,release_epoch,publisher,approval_id,generation,sequence,snapshot_sha,token_sha,expires_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp()+interval '4 minutes')
+    ON CONFLICT (symbol) DO UPDATE SET generation=EXCLUDED.generation,sequence=EXCLUDED.sequence,
+    snapshot_sha=EXCLUDED.snapshot_sha,token_sha=EXCLUDED.token_sha,expires_at=EXCLUDED.expires_at`,
+   symbol,release,epoch,pubOwner,approval,nextGen,reply.Sequence,pin,hex.EncodeToString(secretSum[:]))
+  if err!=nil{t.Fatal(err)}
+  input,err:=json.Marshal(map[string]any{"SocketDir":root,"Port":o.ConnConfig.Port,"Phase":phase,"Grant":grant,"Old":old})
+  if err!=nil{t.Fatal(err)}
+  put("publication-probe.json",input)
+  deliver:=exec.CommandContext(ctx,mirrorBin,"-test.run","^TestStandardWalletPublicationNativeProbe$","-test.v")
+  deliver.Dir=fixtureDir
+  deliver.Env=child.Env
+  out,err:=deliver.CombinedOutput()
+  if phase=="initial"{
+   fault,ok:=err.(*exec.ExitError)
+   if !ok || fault.ExitCode()!=77 || !strings.Contains(string(out),"relay exits before ACK"){
+    t.Fatalf("native receiver did not commit before intentional relay stop: %v\n%s",err,out)
+   }
+   var durable,cursor int
+   if e:=admin.QueryRow(ctx,"SELECT (SELECT count(*) FROM matcher_pub_fixture.receiver_inbox),(SELECT count(*) FROM matcher_pub_fixture.cursor)").Scan(&durable,&cursor);e!=nil||durable!=1||cursor!=0{
+    t.Fatal("ambiguous relay process advanced cursor or lost durable logical delivery",e)
+   }
+   t.Logf("%s",out)
+  }else if err!=nil||!strings.Contains(string(out),"--- PASS: TestStandardWalletPublicationNativeProbe"){
+   t.Fatalf("native exact outbox cold reconciliation failed: %v\n%s",err,out)
+  }else{
+   t.Logf("%s",out)
+  }
  }
  '''
 replace_once(needle,probe+needle)
