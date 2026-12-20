@@ -18,6 +18,7 @@ func TestFuturesV2LiveGateRejectsUnsupportedModes(t *testing.T) {
 
 func TestFuturesV2UnsupportedStartupDoesNotReachInfrastructure(t *testing.T) {
 	if os.Getenv("BITDX_TEST_FUTURES_V2_LIVE_GATE_CHILD") == "1" {
+		os.Args = os.Args[:1] // exercise the actual no-argument service entry
 		main()
 		t.Fatal("main returned without refusing unsupported mode")
 	}

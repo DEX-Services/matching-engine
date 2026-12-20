@@ -22,3 +22,48 @@
 2. **Policy and capital authorization.** Confirm the ordinary liquidation fee basis/rounding/version, and who may authoritatively attest native execution, mark and ranked ADL eligibility, committed legacy fills, genuinely funded hold/pending profits, and approved funded treasury. Isolated platform funding fixtures do not prove that reserve funds or policy approvals exist live. A synthetic admin/cap audit can verify reads/edits without proving these authorities.
 3. **Actual live migration/guarded ownership.** The tagged manifest reads an actual cloned legacy schema, but rollout still requires a real, independently verified quiescent generation and a multi-process exclusion/fence with migration/reconciliation for existing and in-flight positions. The fixture owner uses a local OS lock in a private directory; it does not distribute a production lease or retry an unproved historical intent.
 4. **Scale and unsupported variants.** HTTP pagination closes the old single-response ceiling, but the gateway still materializes one verified snapshot (16 MiB maximum per cached session, four active sessions, 60-second expiry) and complete history replay caps at 100,000 events. The engine limits one fetch to 1,024 replies, 64 MiB and 60 seconds. Durable verified checkpoint compaction, measured production-scale restart/soak, and guarded failover with a real ownership fence remain required; the terminal seal attests a DB instant, not a continuing lease. Do not reject completed exits merely to stop growth. Market/Cross, resting reduce-only orders, arbitrary cross-entry PnL, unproved partly executed states and some raw-six-decimal dust fragments are outside this rehearsal.
+
+### Read-only standard matcher preflight
+
+Use the **normal** matching-engine binary on Linux or macOS:
+
+```sh
+matching-engine --futures-v2-preflight \
+  --release "$APPROVED_RELEASE" --symbol BTC-BI2XUSD \
+  --pins "$OPERATOR_PINS" --pins-sha256 "$OUT_OF_BAND_APPROVED_PINS_SHA256" \
+  --holds "$EXPORTED_V1_HELD_INVENTORY" --custody "$SIGNED_WALLET_CUSTODY_EXPORT" \
+  --evidence "$SIGNED_DURABLE_EVIDENCE_CHAIN"
+```
+
+Obtain these exports separately from the approved wallet, outbox and rollout
+operators. Do not calculate the expected pins checksum from a file delivered
+with the same unverified evidence bundle. This command is not an exporter,
+installer, migration, or replacement for the operators' evidence gathering.
+
+- The version-1 pins describe the reported single-host/single-matcher scope
+  (`SINGLE_HOST_SINGLE_MATCHER`), host reference, held-inventory digest,
+  independent custody approval, exact release, symbol, approval and durable
+  chain anchor and head. The three public keys must be independently pinned
+  and distinct. The raw pins checksum must match the out-of-band approval.
+- The local held-inventory export names the exact explicitly held contracts
+  and matches the pins. Legacy orders, positions, locks and unresolved effects
+  must have reconciled in the signed chain. BI2X, display aliases and an omitted
+  hold are not eligible.
+- The separately signed custody digest binds the raw custody export to the
+  latest wallet checkpoint. The report must identify the approved canonical
+  wallet authority and allocation receipt, certify positive BI2XUSD funding
+  in six-decimal atoms, separate ordinary custody from bankruptcy reserve,
+  and attest that customer funds were not used. The CLI does not inspect a
+  live wallet, move money, or decide whether that funding suffices under load.
+- Feed the latest approved evidence chain and keep local files protected
+  (`0600` recommended). Symlinks, shared-writable or oversized files, duplicate
+  fields, invalid signatures, stale/truncated history, mismatched custody and
+  wrong release fail closed. No .env, database, Redis or production config
+  is read by the preflight.
+
+Exit 0 means the specific local evidence verified; it does **not** approve
+deployment, open V2, unhold V1, or assert the live host's state. Even a fully
+reconciled rollback result only qualifies for human review. Exit 1 means
+proof was refused; exit 2 means the invocation was invalid. Unknown switches
+never fall through into normal matching startup. The no-argument service
+continues to enforce its existing activation guard.

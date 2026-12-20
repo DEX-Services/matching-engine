@@ -48,6 +48,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 {
+		if os.Args[1] == standardV2PreflightCommand {
+			os.Exit(runStandardV2Preflight(os.Args[2:], time.Now().UTC(), os.Stdout, os.Stderr))
+		}
+		fmt.Fprintln(os.Stderr, "Unknown matching-engine arguments; no service started. For read-only release review, use --futures-v2-preflight --help.")
+		os.Exit(2)
+	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
 	if err := godotenv.Load(); err != nil {
