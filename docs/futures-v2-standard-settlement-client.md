@@ -109,3 +109,31 @@ initialization still does not use these write clients: operator-issued gateway
 capabilities, the complete canonical authority provider, live custody, signed
 held-market migration, and the approved publication destination remain
 separate prerequisites.
+
+## Private publication attestation journal transport
+
+The standard relay transport uses a dedicated, explicitly pinned publisher
+mTLS identity and separate publisher headers. It is not configured by startup
+and does not accept settlement credentials in that API. Each returned
+opening event must match both exact journal bytes/digest and the signed
+wallet snapshot's committed effect, trade, candidate and wallet command
+digests. The cursor is scoped to the configured release and recipient; its
+numbers describe intake/reconciliation, not market chronology.
+
+The relay may preserve exact event bytes locally across interruption.
+Reopening that archive requires a fresh signed and independently pinned wallet
+checkpoint proving the same effect. Acknowledgment conveys only an existing
+external attestation reference and digest. Only the separate destination
+evidence authority can provision that record. A withheld reply is unknown,
+not a successful delivery or proof of failure; a successor may replay exact
+evidence using its own approved grant. The response proves the internal
+journal recorded the attestation, not that this transport delivered a trade.
+
+The native test keeps the initial refusal while destination evidence is absent,
+then withholds the response after the independent attestation is recorded,
+restarts PostgreSQL and the client, rotates the publisher grant and verifies the
+original acknowledgment, recipient cursor and absence of a duplicate. It also
+refuses a different recipient, old grant and revoked database capability.
+Canonical wallet data, destination evidence and keys are synthetic fixtures.
+No real broker, delivery verifier/importer, external WebSocket recipient,
+production authority or active matcher lane is established.

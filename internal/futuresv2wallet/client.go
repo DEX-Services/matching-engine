@@ -107,31 +107,43 @@ func (c *Client) MatchesBinding(symbol, writer string) bool {
 }
 
 func NewClient(cfg Config) (*Client, error) {
+	if !futuresv2scope.EligibleContract(cfg.Symbol) || !writerID.MatchString(cfg.Writer) {
+		return nil, ErrAuthority
+	}
+	target, transport, e := privateAuthorityTransport(cfg, SettlementPath)
+	if e != nil {
+		return nil, e
+	}
+	return &Client{url: target, symbol: cfg.Symbol, writer: cfg.Writer, http: transport}, nil
+}
+
+// A common pinned, no-redirect transport, not a common capability. The
+// settlement/wallet writer and publisher types issue entirely distinct requests.
+func privateAuthorityTransport(cfg Config, path string) (string, *http.Client, error) {
 	u, err := url.Parse(cfg.Origin)
 	if err != nil || u == nil || u.Scheme != "https" || u.Hostname() == "" ||
 		u.Hostname() != cfg.ServerName || strings.HasSuffix(cfg.ServerName, ".") ||
 		u.Opaque != "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawFragment != "" ||
 		u.RawPath != "" || (u.Path != "" && u.Path != "/") ||
-		!futuresv2scope.EligibleContract(cfg.Symbol) || !writerID.MatchString(cfg.Writer) ||
 		!validIdentityURI(cfg.WalletURI) || !validIdentityURI(cfg.WriterURI) || cfg.WalletURI == cfg.WriterURI {
-		return nil, ErrAuthority
+		return "", nil, ErrAuthority
 	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-		return nil, ErrAuthority
+		return "", nil, ErrAuthority
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(cfg.ServerCAPEM) {
-		return nil, ErrAuthority
+		return "", nil, ErrAuthority
 	}
 	writerCert, err := tls.X509KeyPair(cfg.WriterCertPEM, cfg.WriterKeyPEM)
 	if err != nil || writerCert.Leaf == nil || !exactIdentity(writerCert.Leaf, cfg.WriterURI) {
-		return nil, ErrAuthority
+		return "", nil, ErrAuthority
 	}
-	u.Path = SettlementPath
+	u.Path = path
 	addr := net.JoinHostPort(u.Hostname(), port)
 	dialer := &net.Dialer{Timeout: 2 * time.Second, KeepAlive: 15 * time.Second}
 	p := new(http.Protocols)
@@ -157,10 +169,10 @@ func NewClient(cfg Config) (*Client, error) {
 		TLSHandshakeTimeout: 2 * time.Second, ResponseHeaderTimeout: 2 * time.Second,
 		IdleConnTimeout: 10 * time.Second, MaxIdleConns: 2, MaxConnsPerHost: 4, MaxResponseHeaderBytes: maxResponse,
 	}
-	return &Client{url: u.String(), symbol: cfg.Symbol, writer: cfg.Writer, http: &http.Client{
+	return u.String(), &http.Client{
 		Transport: tr, Timeout: 3 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}, nil
+	}, nil
 }
 
 func validIdentityURI(s string) bool {
