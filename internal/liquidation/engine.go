@@ -67,6 +67,11 @@ type Engine struct {
 	// rate for an account — see feeconfig.KeyLiquidation. May be nil (no
 	// liquidation fee charged), e.g. in tests that predate this feature.
 	liquidationFee func(accountID string) fixedpoint.Fixed
+	// feeAwareIsolatedEligible is intentionally not wired by main. The
+	// candidate may be exercised in isolation, but a rollout must first
+	// bind eligibility to an approved, durable position policy and prove
+	// admission/preview parity. A global runtime toggle is not safe.
+	feeAwareIsolatedEligible func(*settlement.Position) bool
 	// Ready and AccountHeld protect Futures liquidation during startup and
 	// when reconciliation has not yet proved the account.
 	Ready       func() bool
@@ -528,13 +533,30 @@ func (e *Engine) checkIsolated(pos *settlement.Position) {
 	if mark.IsZero() {
 		return
 	}
-	if pos.MarginRatio(mark).GreaterThanOrEqual(cfg.MaintenanceMarginRate) {
-		if pos.LiquidationPending {
-			e.settlement.SetLiquidationPending(pos, false)
+	e.checkIsolatedAtMark(pos, mark, cfg.MaintenanceMarginRate)
+}
+
+func (e *Engine) checkIsolatedAtMark(pos *settlement.Position, mark, maintenanceRate fixedpoint.Fixed) {
+	var assessedRate *fixedpoint.Fixed
+	underMaintenance := !pos.MarginRatio(mark).GreaterThanOrEqual(maintenanceRate)
+	if e.feeAwareIsolatedEligible != nil && !pos.IsCrossMargin() &&
+		e.liquidationFee != nil && e.feeAwareIsolatedEligible(pos) {
+		// Read the canonical effective account fee exactly once. A refresh
+		// between assessment and order construction must not change the fee
+		// terms on this specific forced reduction.
+		rate := e.liquidationFee(pos.AccountID)
+		if assessment, ok := assessFeeAwareIsolated(pos, mark, maintenanceRate, rate); ok {
+			underMaintenance = assessment.triggered()
+			assessedRate = &rate
 		}
+	}
+	if underMaintenance {
+		e.forceCloseAtRate(pos, mark, assessedRate)
 		return
 	}
-	e.forceClose(pos, mark)
+	if pos.LiquidationPending {
+		e.settlement.SetLiquidationPending(pos, false)
+	}
 }
 
 // checkCross assesses every Futures position sharing this quote collateral.
@@ -634,6 +656,10 @@ func (e *Engine) accountHeld(accountID string) bool {
 // book, insufficient collateral, or an unproven wallet outcome is never a
 // reason to discard the remainder. Only committed trades count as liquidation.
 func (e *Engine) forceClose(assessed *settlement.Position, markPrice fixedpoint.Fixed) {
+	e.forceCloseAtRate(assessed, markPrice, nil)
+}
+
+func (e *Engine) forceCloseAtRate(assessed *settlement.Position, markPrice fixedpoint.Fixed, assessedRate *fixedpoint.Fixed) {
 	if assessed == nil || !markPrice.IsPositive() || e.accountHeld(assessed.AccountID) {
 		return
 	}
@@ -665,7 +691,9 @@ func (e *Engine) forceClose(assessed *settlement.Position, markPrice fixedpoint.
 		CreatedAt:            time.Now(),
 		InternalLiquidation:  true,
 	}
-	if e.liquidationFee != nil {
+	if assessedRate != nil {
+		order.LiquidationFeeRate = *assessedRate
+	} else if e.liquidationFee != nil {
 		order.LiquidationFeeRate = e.liquidationFee(pos.AccountID)
 	}
 	if err := e.checker.Check(order); err != nil {

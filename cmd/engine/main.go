@@ -125,12 +125,7 @@ func main() {
 		if discReg := discountRegistryRef.Load(); discReg != nil {
 			discount = discReg.ActiveDiscountFor(accountID)
 		}
-		if discount.IsPositive() {
-			factor := fixedpoint.FromInt64(1).Sub(discount)
-			makerRate = makerRate.Mul(factor)
-			takerRate = takerRate.Mul(factor)
-		}
-		return makerRate, takerRate
+		return discountTradingFee(makerRate, discount), discountTradingFee(takerRate, discount)
 	}
 
 	futuresSettlement := settlement.NewFuturesSettlement(ledger, backend, bus, feeLookup)
@@ -539,9 +534,7 @@ func main() {
 			rate = feeReg.Rate(feeconfig.KeyLiquidation)
 		}
 		if discReg := discountRegistryRef.Load(); discReg != nil {
-			if discount := discReg.ActiveDiscountFor(accountID); discount.IsPositive() {
-				rate = rate.Mul(fixedpoint.FromInt64(1).Sub(discount))
-			}
+			rate = discountTradingFee(rate, discReg.ActiveDiscountFor(accountID))
 		}
 		return rate
 	})
@@ -593,6 +586,9 @@ func main() {
 	// display other assets until their separate implementation is ready.
 	mux.HandleFunc("/markets", marketsHandler(symbolRegistry))
 	mux.HandleFunc("/spot-fees", requireEngineServiceAuth(spotFeesHandler(spotFeeSnapshot)))
+	mux.HandleFunc("/futures-fees", requireEngineServiceAuth(futuresFeesHandler(func(symbol, account string) (futuresFeeQuote, int) {
+		return readFuturesFeeQuote(symbolRegistryRef.Load(), feeConfigRegistryRef.Load(), discountRegistryRef.Load(), symbol, account)
+	})))
 	mux.HandleFunc("/spot-buy-quote", requireEngineServiceAuth(spotBuyQuoteHandler(reg, symbolRegistry, spotFeeSnapshot)))
 	mux.HandleFunc("/spot-budget-buy-quote", requireEngineServiceAuth(spotBudgetQuoteHandler(attachedDeps)))
 	mux.HandleFunc("/market-summary", marketSummaryHandler(mdSvc))

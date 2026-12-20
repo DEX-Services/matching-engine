@@ -42,10 +42,11 @@ type SymbolConfig struct {
 // Registry is the in-memory symbol configuration store.
 // Configs are loaded from Postgres at startup and refreshed on a slow interval.
 type Registry struct {
-	mu      sync.RWMutex
-	configs map[string]*SymbolConfig // key: symbol+":"+market
-	pool    *pgxpool.Pool
-	log     *slog.Logger
+	mu       sync.RWMutex
+	configs  map[string]*SymbolConfig // key: symbol+":"+market
+	loadedAt time.Time
+	pool     *pgxpool.Pool
+	log      *slog.Logger
 }
 
 // NewInMemoryRegistry creates an empty Registry with no Postgres backing.
@@ -85,6 +86,21 @@ func (r *Registry) Get(symbol string, market models.MarketType) (*SymbolConfig, 
 	return cfg, nil
 }
 
+// FreshFuturesConfig reports whether the quote-facing symbol data is backed
+// by a recent, successful refresh. Existing engine Get behavior is unchanged.
+func (r *Registry) FreshFuturesConfig(symbol string) (*SymbolConfig, bool, bool) {
+	if r == nil {
+		return nil, false, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.pool == nil || r.loadedAt.IsZero() || time.Since(r.loadedAt) > 2*time.Minute {
+		return nil, false, false
+	}
+	cfg := r.configs[symbol+":"+string(models.Futures)]
+	return cfg, cfg != nil && cfg.Active, true
+}
+
 // All returns all active symbol configurations.
 func (r *Registry) All() []*SymbolConfig {
 	r.mu.RLock()
@@ -107,6 +123,9 @@ func (r *Registry) StartHotReload(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ticker.C:
 			if err := r.reload(ctx); err != nil {
+				r.mu.Lock()
+				r.loadedAt = time.Time{}
+				r.mu.Unlock()
 				r.log.Error("symbol config reload failed", "error", err)
 			}
 		case <-ctx.Done():
@@ -160,6 +179,7 @@ func (r *Registry) reload(ctx context.Context) error {
 
 	r.mu.Lock()
 	r.configs = fresh
+	r.loadedAt = time.Now()
 	r.mu.Unlock()
 	r.log.Info("symbol configs reloaded", "count", len(fresh))
 	return nil

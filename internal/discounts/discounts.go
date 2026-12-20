@@ -58,6 +58,12 @@ func (r *Registry) ActiveDiscountFor(userID string) fixedpoint.Fixed {
 // SpotSnapshot captures one successful backed snapshot. Reload always
 // replaces the whole map; it never mutates maps previously published.
 func (r *Registry) SpotSnapshot() (func(string) fixedpoint.Fixed, bool) {
+	return r.FeeQuoteSnapshot()
+}
+
+// FeeQuoteSnapshot provides the same fresh account-pricing snapshot for
+// private Futures quotes. No fresh pricing is inferred from an empty cache.
+func (r *Registry) FeeQuoteSnapshot() (func(string) fixedpoint.Fixed, bool) {
 	if r == nil {
 		return nil, false
 	}

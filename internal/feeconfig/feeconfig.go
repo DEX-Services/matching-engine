@@ -106,6 +106,22 @@ func (r *Registry) SpotRates() (maker, taker fixedpoint.Fixed, ok bool) {
 	return maker, taker, ok
 }
 
+// FuturesRates captures the global trading fees and liquidation penalty
+// in one read. Absent or stale persisted terms cannot back a private quote.
+func (r *Registry) FuturesRates() (maker, taker, liquidation fixedpoint.Fixed, ok bool) {
+	if r == nil {
+		return 0, 0, 0, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	maker, haveMaker := r.rates[KeyFuturesMaker]
+	taker, haveTaker := r.rates[KeyFuturesTaker]
+	liquidation, haveLiquidation := r.rates[KeyLiquidation]
+	ok = r.pool != nil && !r.loadedAt.IsZero() && time.Since(r.loadedAt) <= 20*time.Second &&
+		haveMaker && haveTaker && haveLiquidation && maker >= 0 && taker >= 0 && liquidation >= 0
+	return maker, taker, liquidation, ok
+}
+
 // All returns a snapshot of every configured rate, keyed by fee_config.key.
 // Used by the admin API to list current values.
 func (r *Registry) All() map[string]fixedpoint.Fixed {
