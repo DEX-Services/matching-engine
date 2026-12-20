@@ -1,0 +1,164 @@
+//go:build bitdx_isolated_lab
+
+package futuresv2lab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/models"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func TestNativeFuturesV2NonzeroPnLHasNoFundedExit(t *testing.T) {
+	dsn, dir := os.Getenv("BITDX_V2_WALLET_DSN"), os.Getenv("BITDX_V2_WALLET_DIR")
+	if dsn == "" || dir == "" {
+		t.Skip("requires private native V2 runner")
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil || cfg.ConnConfig.Host != dir || cfg.ConnConfig.User != "bitdx_wallet_v2" ||
+		len(cfg.ConnConfig.Fallbacks) != 0 || !strings.HasPrefix(cfg.ConnConfig.Database, "bitdx_wallet_v2_") {
+		t.Fatal("wrong disposable wallet runner")
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 || !strings.HasPrefix(filepath.Base(dir), "bitdx-wallet-v2-") {
+		t.Fatal("unsafe wallet fixture")
+	}
+	ctx, done := context.WithTimeout(context.Background(), 60*time.Second)
+	defer done()
+	admin, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	if _, err = admin.Exec(ctx, "CREATE DATABASE bitdx_wallet_v2_nonzero"); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.Database = "bitdx_wallet_v2_nonzero"
+	testDSN := fmt.Sprintf("host=%s port=%d dbname=bitdx_wallet_v2_nonzero user=bitdx_wallet_v2 sslmode=disable", dir, cfg.ConnConfig.Port)
+	origin, key, stopWallet := startWallet(t, ctx, dir, testDSN)
+	defer stopWallet()
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, a := range []string{"native-26", "native-27", "native-28", "native-29"} {
+		if err = seed(ctx, db, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = db.Exec(ctx, `INSERT INTO public.futures_v2_policies
+ (policy_id,symbol,max_leverage,open_maker_rate,open_taker_rate,bankruptcy_rate,reserve_rate,profit_cap_rate,profit_enabled,maintenance_rate)
+ VALUES ($1,$2,50,45000,45000,2000000,2000000,20000000,true,500000)`, policy, testSymbol); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(origin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	s, err := NewSettlement(ctx, testSymbol, pgProofs{db}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	book := s.NewBook()
+	defer book.Stop()
+
+	const A, B, C, D = "native-26", "native-27", "native-28", "native-29"
+	q := fixedpoint.FromInt64(1)
+	open := func(buyer, seller string, price int64) (string, string) {
+		t.Helper()
+		ask, bid := "ordinary-ask-"+seller, "ordinary-bid-"+buyer
+		px := fixedpoint.FromInt64(price)
+		for _, leg := range []struct {
+			order, user, dir string
+			side             models.OrderSide
+		}{{ask, seller, "SHORT", models.Sell}, {bid, buyer, "LONG", models.Buy}} {
+			cm := Command{Version: 2, Kind: "reserve", EffectID: "reserve:" + leg.order, Symbol: testSymbol, PolicyID: policy, OrderID: leg.order,
+				UserID: leg.user, Side: leg.dir, Leverage: 10, QtyRaw: int64(q), LimitPriceRaw: int64(px), MaxPriceRaw: int64(px),
+				RiskRaw: price * 100_000, FeeRaw: price * 20_000, OpeningRaw: price * 450}
+			if _, err = c.Execute(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			if err = s.Bind(Binding{leg.order, leg.user, "lot-" + leg.user, leg.side, 1, q, false}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rest := order(ask, seller, models.Sell, "1", true, false)
+		rest.Price = px
+		if ts, o, e := book.SubmitSnapshot(rest); e != nil || len(ts) != 0 || o == nil || o.Status != models.StatusOpen {
+			t.Fatalf("synthetic opening maker did not rest: %v", e)
+		}
+		take := order(bid, buyer, models.Buy, "1", false, false)
+		take.Price = px
+		trades, _, e := book.SubmitSnapshot(take)
+		if e != nil || len(trades) != 1 {
+			t.Fatalf("synthetic opening match missing: %v", e)
+		}
+		return allocatedLot("lot-"+buyer, trades[0].ID), allocatedLot("lot-"+seller, trades[0].ID)
+	}
+	longA, shortC := open(A, C, 80)
+	longD, shortB := open(D, B, 100)
+	// A realizes +30 and B -10, exactly B's own risk margin. The other
+	// contracts are still open, so their unrealized -20 is not funded cash.
+	const aSell, bBuy = "ordinary-reduce-sell", "ordinary-reduce-buy"
+	if err = s.Bind(Binding{aSell, A, longA, models.Sell, 1, q, true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Bind(Binding{bBuy, B, shortB, models.Buy, 1, q, true}); err != nil {
+		t.Fatal(err)
+	}
+	x := order(bBuy, B, models.Buy, "1", true, true)
+	x.Price = fixedpoint.FromInt64(110)
+	if ts, o, e := book.SubmitSnapshot(x); e != nil || len(ts) != 0 || o == nil || o.Status != models.StatusOpen {
+		t.Fatalf("synthetic B reduce did not rest: %v", e)
+	}
+	y := order(aSell, A, models.Sell, "1", false, true)
+	y.Price = x.Price
+	trades, _, rejected := book.SubmitSnapshot(y)
+	var h *HTTPError
+	if len(trades) != 0 || !errors.As(rejected, &h) || h.Status != 409 {
+		t.Fatalf("ordinary cross-entry exit published trades or skipped wallet funding gate: %v, %d", rejected, len(trades))
+	}
+	var evidence string
+	err = db.QueryRow(ctx, `SELECT evidence_id FROM public.futures_v2_evidence WHERE kind='matching'
+ AND payload->>'buyLotId'=$1 AND payload->>'sellLotId'=$2 AND payload->>'qtyRaw'='100000000' AND payload->>'priceRaw'='11000000000'`,
+		shortB, longA).Scan(&evidence)
+	if err != nil {
+		t.Fatalf("actual native match attempt lacked immutable proof: %v", err)
+	}
+	effect := effectFor(evidence)
+	if _, e := c.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effect, Symbol: testSymbol, EvidenceID: evidence}); !errors.As(e, &h) || h.Status != 409 {
+		t.Fatalf("exact rejected proof did not fail closed on replay: %v", e)
+	}
+	var receipt, cash, claims, treasury int
+	err = db.QueryRow(ctx, `SELECT (SELECT count(*) FROM futures_v2_receipts WHERE effect_id=$1),
+ (SELECT count(*) FROM futures_v2_cash_audit WHERE effect_id=$1),
+ (SELECT count(*) FROM futures_v2_executions WHERE effect_id=$1),
+ (SELECT count(*) FROM platform_treasury_entries WHERE trade_ref=$1)`, effect).Scan(&receipt, &cash, &claims, &treasury)
+	if err != nil || receipt+cash+claims+treasury != 0 {
+		t.Fatalf("rejected ordinary exit had financial effects: %v, %d/%d/%d/%d", err, receipt, cash, claims, treasury)
+	}
+	for _, p := range []struct {
+		user, lot string
+		entry     int64
+	}{{A, longA, 80}, {C, shortC, 80}, {B, shortB, 100}, {D, longD, 100}} {
+		total, locked, e := walletRow(ctx, db, p.user)
+		if e != nil || total != 100_000_000-p.entry*450 || locked != p.entry*120_000 {
+			t.Fatalf("wallet reserves/cash moved for a rejected ordinary exit: %v", e)
+		}
+		var version, qty, risk, fee int64
+		if e = db.QueryRow(ctx, `SELECT version,qty_raw,risk_raw,fee_raw FROM futures_v2_lots WHERE lot_id=$1`, p.lot).Scan(&version, &qty, &risk, &fee); e != nil ||
+			version != 1 || qty != int64(q) || risk != p.entry*100_000 || fee != p.entry*20_000 {
+			t.Fatalf("the owned risk/fee reserve or lot changed on a rejected exit: %v", e)
+		}
+	}
+}
