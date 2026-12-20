@@ -70,6 +70,7 @@ var ErrUnknown = errors.New("V2 wallet effect outcome not proven; freeze the con
 type Client struct {
 	url, secret string
 	http        *http.Client
+	writerLease *WriterLease
 }
 
 // NewClient accepts only literal loopback endpoints. It never uses proxy
@@ -93,7 +94,7 @@ func NewClient(origin, secret string) (*Client, error) {
 			}
 			return d.DialContext(ctx, network, address)
 		}}
-	return &Client{u.String() + SettlementPath, secret, &http.Client{Timeout: 4 * time.Second, Transport: tr,
+	return &Client{url: u.String() + SettlementPath, secret: secret, http: &http.Client{Timeout: 4 * time.Second, Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}},
 		nil
 }
@@ -124,6 +125,9 @@ func (c *Client) Execute(ctx context.Context, cmd Command) (Result, error) {
 		!validWindowCommand(cmd) {
 		return Result{}, errors.New("invalid wallet v2 effect envelope")
 	}
+	if c == nil || c.http == nil || ctx == nil || (c.writerLease != nil && c.writerLease.symbol != cmd.Symbol) {
+		return Result{}, ErrWriterLease
+	}
 	wire, e := json.Marshal(cmd)
 	if e != nil {
 		return Result{}, e
@@ -136,6 +140,9 @@ func (c *Client) Execute(ctx context.Context, cmd Command) (Result, error) {
 		r.Header.Set("X-Engine-Secret", c.secret)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Idempotency-Key", cmd.EffectID)
+		if c.writerLease != nil {
+			c.writerLease.attach(r.Header)
+		}
 		res, e := c.http.Do(r)
 		if e != nil {
 			if ctx.Err() != nil {

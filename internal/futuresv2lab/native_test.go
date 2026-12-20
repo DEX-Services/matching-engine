@@ -53,6 +53,11 @@ const policy = "native-fixture-policy"
 
 func startWallet(t *testing.T, ctx context.Context, dir, dsn string, releaseUsers ...string) (string, string, func()) {
 	t.Helper()
+	return startWalletWithFencedScope(t, ctx, dir, dsn, "", releaseUsers...)
+}
+
+func startWalletWithFencedScope(t *testing.T, ctx context.Context, dir, dsn, leaseSymbol string, releaseUsers ...string) (string, string, func()) {
+	t.Helper()
 	binary := os.Getenv("BITDX_V2_WALLET_HELPER")
 	key := os.Getenv("BITDX_V2_WALLET_SECRET")
 	if binary == "" || len(key) < 32 {
@@ -81,6 +86,9 @@ func startWallet(t *testing.T, ctx context.Context, dir, dsn string, releaseUser
 		"BITDX_V2_WALLET_SECRET=" + key, "BITDX_V2_WALLET_DIR=" + dir, "BITDX_V2_WALLET_USERS=" + strings.Join(users, ",")}
 	if len(releaseUsers) > 0 {
 		cmd.Env = append(cmd.Env, "BITDX_V2_RELEASE_REHEARSAL=1", "BITDX_V2_WINDOW_RISK_SYMBOL="+releaseSymbol)
+	}
+	if leaseSymbol != "" {
+		cmd.Env = append(cmd.Env, "BITDX_V2_WRITER_LEASE_SYMBOL="+leaseSymbol)
 	}
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)
