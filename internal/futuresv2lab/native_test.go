@@ -51,7 +51,7 @@ func (p pgProofs) RecordMatch(ctx context.Context, key string, x MatchEvidence) 
 
 const policy = "native-fixture-policy"
 
-func startWallet(t *testing.T, ctx context.Context, dir, dsn string) (string, string, func()) {
+func startWallet(t *testing.T, ctx context.Context, dir, dsn string, releaseUsers ...string) (string, string, func()) {
 	t.Helper()
 	binary := os.Getenv("BITDX_V2_WALLET_HELPER")
 	key := os.Getenv("BITDX_V2_WALLET_SECRET")
@@ -74,8 +74,14 @@ func startWallet(t *testing.T, ctx context.Context, dir, dsn string) (string, st
 		users[i] = fmt.Sprintf("native-%02d", i)
 	}
 	users = append(users, "closer-market-a", "closer-market-b", "cancel-counter", "cancel-counter-two", "cancel-owner", "forced-long", "forced-short", "adverse-long", "adverse-short")
+	if len(releaseUsers) > 0 {
+		users = releaseUsers
+	}
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "BITDX_V2_WALLET_SUBPROCESS=1", "BITDX_V2_WALLET_DSN=" + dsn,
 		"BITDX_V2_WALLET_SECRET=" + key, "BITDX_V2_WALLET_DIR=" + dir, "BITDX_V2_WALLET_USERS=" + strings.Join(users, ",")}
+	if len(releaseUsers) > 0 {
+		cmd.Env = append(cmd.Env, "BITDX_V2_RELEASE_REHEARSAL=1")
+	}
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)
 	}

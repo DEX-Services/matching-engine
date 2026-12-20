@@ -44,6 +44,7 @@ type Command struct {
 	MaxPriceRaw     int64  `json:"maxPriceRaw,omitempty"`
 	Leverage        int64  `json:"leverage,omitempty"`
 	Side            string `json:"side,omitempty"`
+	TimeInForce     string `json:"timeInForce,omitempty"`
 }
 
 type Result struct {
