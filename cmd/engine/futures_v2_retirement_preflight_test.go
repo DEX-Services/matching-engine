@@ -190,10 +190,19 @@ func TestRetirementActualNormalBinary(t *testing.T) {
 			out.Reset()
 			stderr.Reset()
 			code := run(tc.edit(slices.Clone(args)), &out, &stderr)
-			if code != tc.want || out.Len() != 0 || strings.Contains(stderr.String(), "never-contact") {
-				t.Fatalf("unexpected/infrastructure result: %d %q", code, stderr.String())
+			stdoutOK := out.Len() == 0
+			if tc.name == "normal-startup-keeps-guard" {
+				var line struct {
+					Message string `json:"msg"`
+				}
+				stdoutOK = json.Unmarshal(out.Bytes(), &line) == nil && line.Message == "Futures V2 admission refused"
+			}
+			if code != tc.want || !stdoutOK || strings.Contains(out.String()+stderr.String(), "never-contact") {
+				t.Fatalf("unexpected/infrastructure result: %d %q %q", code, out.String(), stderr.String())
 			}
 		})
 	}
-	t.Log("ACTUAL_SYDNEY_RETIREMENT_NORMAL_CLI_ISOLATED_PASS")
+	if !t.Failed() {
+		t.Log("ACTUAL_SYDNEY_RETIREMENT_NORMAL_CLI_ISOLATED_PASS")
+	}
 }
