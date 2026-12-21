@@ -19,6 +19,7 @@ import (
 	"time"
 
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
+	"github.com/dex/matching-engine/internal/models"
 )
 
 type pairedNativeRequest struct {
@@ -70,6 +71,33 @@ func (b pairedNativeBridge) PreparePairedClose(ctx context.Context, c standardV2
 func (b pairedNativeBridge) ConfirmPairedClose(ctx context.Context, s futuresV2Scope, id string) (standardV2CommittedExecution, error) {
 	r, e := b.call(ctx, pairedNativeRequest{Op: "outbox", Scope: s, ID: id})
 	return r.Applied, e
+}
+
+// Isolated fixture only: defer signed-pair authority to the test signer
+// and canonical effect staging to the native PostgreSQL owner's old fixture.
+// This does not provide a production consent issuer or canonical proof owner.
+type pairedApprovedNativeBridge struct {
+	*ownedFixture
+	bridge pairedNativeBridge
+	pins   standardV2PairedClosePins
+}
+
+func (b pairedApprovedNativeBridge) AssertCurrent(ctx context.Context, s futuresV2Scope) error {
+	return b.bridge.AssertCurrent(ctx, s)
+}
+func (b pairedApprovedNativeBridge) RecoverCutover(ctx context.Context, s futuresV2Scope) (standardV2CutoverCheckpoint, error) {
+	c, err := b.ownedFixture.RecoverCutover(ctx, s)
+	c.ApprovalRef = b.pins.ApprovalRef
+	return c, err
+}
+func (b pairedApprovedNativeBridge) PrepareApprovedPairedClose(ctx context.Context, c standardV2PairedCloseCandidate, d string, v standardV2SignedPairedClose) (standardV2PreparedExecution, error) {
+	if c.Pair != v.Approval.Pair || verifyStandardV2PairedCloseApproval(b.pins, v, time.Now().UTC()) != nil {
+		return standardV2PreparedExecution{}, errV2LaneAuthority
+	}
+	return b.bridge.PreparePairedClose(ctx, c, d)
+}
+func (b pairedApprovedNativeBridge) ConfirmPairedClose(ctx context.Context, s futuresV2Scope, id string) (standardV2CommittedExecution, error) {
+	return b.bridge.ConfirmPairedClose(ctx, s, id)
 }
 
 func TestStandardWalletPairedCloseInteropProbe(t *testing.T) {
@@ -134,18 +162,38 @@ func TestStandardWalletPairedCloseInteropProbe(t *testing.T) {
 					t.Fatal("wrong-contract lot tried to route or settle")
 				}
 			}
-			pub := new(standardV2TestPublisher)
-			got, e := rehearseStandardV2PairedClose(ctx, legacy, input.Pair, b, client, lease, pub)
+			pins, signed, _ := syntheticPairedCloseApproval(t, input.Pair, time.Now().UTC())
+			authority := pairedApprovedNativeBridge{newOwnedFixture(t, filepath.Join(t.TempDir(), "opening-book.json"), s), b, pins}
+			book, e := newStandardV2OwnedBook(ctx, s, authority, client, lease)
+			if e != nil {
+				t.Fatal(e)
+			}
+			book.recoveryPin = &standardV2LaneRecoveryPin{pins.ApprovalRef, standardV2Hash([]standardV2OwnedOrder(nil))}
+			dispatch, e := recoverFuturesV2OrderDispatch(ctx, legacy, map[string]futuresV2OrderLane{s.Symbol: book})
+			if e != nil {
+				t.Fatal(e)
+			}
+			startup := &standardV2PreparedStartup{dispatch: dispatch, close: []func(){book.Close}}
+			invalid := signed
+			invalid.Approval.Pair.QtyRaw++
+			if tr, e := startup.runApprovedPairedClose(ctx, pins, invalid); tr != nil || !errors.Is(e, errV2LaneAuthority) {
+				t.Fatal("altered full-lot approval entered private native route")
+			}
+			got, e := startup.runApprovedPairedClose(ctx, pins, signed)
 			switch {
 			case i <= 3:
-				if e != nil || got == nil || len(pub.trades) != 1 || pub.trades[0] != got.ID || pub.refused != 0 {
-					t.Fatalf("real whole-lot match %d did not settle and produce exactly one internal Book fill: trade=%+v error=%v", i, got, e)
+				if e != nil || got == nil || !book.blocked || got.Market != models.Futures {
+					t.Fatalf("real whole-lot match %d did not settle and fence the mirror: trade=%+v error=%v", i, got, e)
+				}
+				if tr, e := startup.runApprovedPairedClose(ctx, pins, signed); tr != nil || !errors.Is(e, errV2LaneAuthority) {
+					t.Fatal("stale held Book reentered after durable close")
 				}
 			default:
-				if e == nil || got != nil || len(pub.trades) != 0 || pub.refused != 1 {
-					t.Fatalf("unfunded match became public or changed Book: trade=%+v error=%v events=%v", got, e, pub.trades)
+				if e == nil || got != nil {
+					t.Fatalf("unfunded match returned a fill: trade=%+v error=%v", got, e)
 				}
 			}
+			startup.Close()
 		}
 		if len(legacy.Engines()) != 0 {
 			t.Fatal("close attempt routed to V1")
