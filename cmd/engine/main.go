@@ -1515,7 +1515,13 @@ func main() {
 		// pass the complete release and receipt-publisher gates.
 		var bi2xHeld *standardV2BI2XHeldRecovered
 		if staged != nil && v2Provision.bi2xHeld != nil {
-			bi2xHeld, err = v2Provision.bi2xHeld.prepare(ctx, reg)
+			if v2Provision.bi2xRuntime == nil {
+				bi2xHeld, err = v2Provision.bi2xHeld.prepare(ctx, reg)
+			} else {
+				// Read-only held proof may verify previous canonical cancel
+				// and close receipts. It never grants a live exit or opening.
+				bi2xHeld, err = v2Provision.bi2xHeld.prepareForClose(ctx, reg)
+			}
 			if err != nil {
 				slog.Error("BI2X shared-wallet recovery withheld; protected legacy hold remains")
 			}
@@ -1524,7 +1530,9 @@ func main() {
 			defer bi2xHeld.book.Stop()
 		}
 		coverage := standardV2StagingInventoryWithBI2X(reg, staged, v2Provision.platformState(ctx), bi2xHeld)
-		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", coverage, "all_contracts_staged", standardV2AllFuturesStaged(coverage))
+		bi2xRuntimeProof := v2Provision.bi2xRuntime.state(ctx, reg, staged, bi2xHeld, coverage, time.Now().UTC())
+		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", coverage,
+			"all_contracts_staged", standardV2AllFuturesStaged(coverage), "bi2x_held_runtime_read_proof", bi2xRuntimeProof)
 	}
 	if recoveryMgr != nil {
 		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)

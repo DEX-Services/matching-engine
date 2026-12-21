@@ -34,6 +34,7 @@ type standardV2OperatorHold struct {
 	Symbols                             []string
 	CandidateSHA256, PlatformFeedSHA256 string
 	BI2XHeldWalletSHA256                string `json:",omitempty"`
+	BI2XHeldRuntimeSHA256               string `json:",omitempty"`
 }
 
 type standardV2OperatorTLS struct {
@@ -70,12 +71,13 @@ type standardV2OperatorCandidate struct {
 // These objects contain client private keys and opaque leases. Never format
 // them, do not pass them through logs/events, and never expose a config dump.
 type standardV2ProductionProvision struct {
-	hold     matching.HeldFuturesContracts
-	cfg      standardV2CandidateConfig
-	provider *standardV2SignedRuntimeProvider
-	listener standardV2PrivateListenerConfig
-	platform *standardV2PlatformFeed
-	bi2xHeld *standardV2BI2XHeldStage
+	hold        matching.HeldFuturesContracts
+	cfg         standardV2CandidateConfig
+	provider    *standardV2SignedRuntimeProvider
+	listener    standardV2PrivateListenerConfig
+	platform    *standardV2PlatformFeed
+	bi2xHeld    *standardV2BI2XHeldStage
+	bi2xRuntime *standardV2BI2XHeldRuntimeProof
 }
 
 func (*standardV2ProductionProvision) String() string {
@@ -90,6 +92,7 @@ func (p *standardV2ProductionProvision) close() {
 	if p != nil {
 		p.platform.close()
 		p.bi2xHeld.close()
+		p.bi2xRuntime.close()
 	}
 	if p != nil && p.provider != nil {
 		for _, l := range p.provider.Lanes {
@@ -141,6 +144,10 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 		return nil, errV2OperatorProvision
 	}
 	p := &standardV2ProductionProvision{hold: holds}
+	var bi2xConfig standardV2OperatorBI2XHeld
+	if h.BI2XHeldRuntimeSHA256 != "" && (h.BI2XHeldWalletSHA256 == "" || h.PlatformFeedSHA256 == "" || h.CandidateSHA256 == "") {
+		return nil, errV2OperatorProvision
+	}
 	if h.PlatformFeedSHA256 != "" {
 		var wire standardV2OperatorPlatformFeed
 		f, e := readProtectedV2OperatorFile(root, standardV2OperatorFeed, owner, 128<<10, true)
@@ -154,16 +161,15 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 		}
 	}
 	if h.BI2XHeldWalletSHA256 != "" {
-		var wire standardV2OperatorBI2XHeld
 		f, e := readProtectedV2OperatorFile(root, standardV2OperatorBI2XHeldFile, owner, 128<<10, true)
 		if e != nil || p.platform == nil || len(h.Symbols) != 9 ||
 			!validStandardV2Digest(h.CandidateSHA256) || !validStandardV2Digest(h.BI2XHeldWalletSHA256) ||
 			subtle.ConstantTimeCompare([]byte(h.BI2XHeldWalletSHA256), []byte(standardV2PreflightDigest(f))) != 1 ||
-			standardV2PreflightDecode(f, &wire) != nil || !wire.Wallet.valid() {
+			standardV2PreflightDecode(f, &bi2xConfig) != nil || !bi2xConfig.Wallet.valid() {
 			p.close()
 			return nil, errV2OperatorProvision
 		}
-		p.bi2xHeld, e = newStandardV2BI2XHeldStage(wire, h)
+		p.bi2xHeld, e = newStandardV2BI2XHeldStage(bi2xConfig, h)
 		if e != nil {
 			p.close()
 			return nil, e
@@ -192,6 +198,18 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 	if e = p.load(h, wire, now); e != nil {
 		p.close()
 		return nil, e
+	}
+	if h.BI2XHeldRuntimeSHA256 != "" {
+		c, readErr := loadStandardV2BI2XHeldRuntime(root, owner, h.BI2XHeldRuntimeSHA256)
+		if readErr != nil {
+			p.close()
+			return nil, errV2OperatorProvision
+		}
+		p.bi2xRuntime, e = newStandardV2BI2XHeldRuntimeProof(c, h, bi2xConfig, wire, now)
+		if e != nil {
+			p.close()
+			return nil, errV2OperatorProvision
+		}
 	}
 	return p, nil
 }
