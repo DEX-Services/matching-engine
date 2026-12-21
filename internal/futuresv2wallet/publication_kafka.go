@@ -9,6 +9,7 @@ import (
 	"net"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -39,8 +40,18 @@ func (t IsolatedKafkaTarget) eligible(e PublicationJournalEvent) bool {
 }
 
 func kafkaJournalEventEligible(stream PublicationStream, destination string, e PublicationJournalEvent) bool {
-	return e.stream == stream && e.destination == destination && e.expiresAt.After(time.Now().UTC()) &&
-		e.archive.DispatchNo > 0 && e.reference.Kind == "opening" && e.reference.EffectID == e.archive.EffectID &&
+	var prefix string
+	switch e.reference.Kind {
+	case "opening":
+		prefix = "book-"
+	case "closing":
+		prefix = "close-"
+	default:
+		return false
+	}
+	digest, ok := strings.CutPrefix(e.reference.EffectID, prefix)
+	return ok && validRecoveryDigest(digest) && e.reference.Stream == stream && e.stream == stream && e.destination == destination && e.expiresAt.After(time.Now().UTC()) &&
+		e.archive.DispatchNo > 0 && e.reference.EffectID == e.archive.EffectID &&
 		len(e.archive.Exact) > 0 && len(e.archive.Exact) <= maxPublicationEvent && ownedDigest(e.archive.Exact) == e.archive.EventHash
 }
 

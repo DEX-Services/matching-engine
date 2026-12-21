@@ -118,7 +118,7 @@ func TestJournalRestoresCommittedPairedCloseOnlyFromSignedCanonicalOutbox(t *tes
 		t.Helper()
 		b, _ := json.Marshal(w)
 		r, e := j.RestoreEvent(snap, PublicationJournalArchive{1, w.EffectID, ownedDigest(b), b})
-		if valid && (e != nil || r.Reference().Kind != "closing") {
+		if valid && (e != nil || r.Reference().Kind != "closing" || !kafkaJournalEventEligible(j.stream, j.destination, r)) {
 			t.Fatal("signed close receipt rejected", e)
 		}
 		if !valid && !errors.Is(e, ErrAuthority) {
