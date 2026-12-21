@@ -20,15 +20,16 @@ import (
 // This implementation keeps an in-memory Book mirror. Order/fill/lock state
 // and public events belong to the canonical authority, never the mirror.
 type standardV2OwnedBook struct {
-	mu          sync.Mutex
-	ctx         context.Context
-	scope       futuresV2Scope
-	a           standardV2OwnedBookAuthority
-	exec        standardV2WalletExecutor
-	lease       wallet.Lease
-	ref         *matching.Engine
-	blocked     bool
-	recoveryPin *standardV2LaneRecoveryPin
+	mu             sync.Mutex
+	ctx            context.Context
+	scope          futuresV2Scope
+	a              standardV2OwnedBookAuthority
+	exec           standardV2WalletExecutor
+	lease          wallet.Lease
+	ref            *matching.Engine
+	blocked        bool
+	recoveryPin    *standardV2LaneRecoveryPin
+	ownedAdmission *standardV2PrivateOwnedAdmission
 }
 
 type standardV2OwnedOrder struct {
@@ -242,6 +243,12 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 		return out, errV2Conflict
 	}
 	id := standardV2OrderID(s, r)
+	if b.ownedAdmission != nil {
+		v, ok := ctx.Value(standardV2OwnedAdmissionContextKey{}).(standardV2OwnedAdmissionContext)
+		if !ok || v.Scope != s || v.Request != r || v.Resolved.Command.OrderID != id {
+			return out, errV2LaneAuthority
+		}
+	}
 	if existing, ok, e := b.a.ReadPlacement(ctx, s, id); e != nil {
 		return out, errV2LaneAuthority
 	} else if ok {
@@ -266,21 +273,7 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 			return out, errV2Conflict
 		}
 	}
-	p, e := b.a.ReservePolicy(ctx, s, r)
-	if e != nil {
-		return out, errV2LaneAuthority
-	}
-	side := "LONG"
-	if r.Side == models.Sell {
-		side = "SHORT"
-	}
-	cmd := wallet.Command{Version: wallet.Version, Kind: "reserve", EffectID: "reserve-" + id, Symbol: s.Symbol,
-		UserID: r.Account, OrderID: id, PolicyID: p.ID, QtyRaw: int64(r.Qty), LimitPriceRaw: int64(r.Price), MaxPriceRaw: p.MaxPriceRaw,
-		RiskRaw: p.RiskRaw, FeeRaw: p.FeeRaw, OpeningRaw: p.OpeningRaw, Leverage: int64(r.Leverage), Side: side, TimeInForce: "GTC"}
-	if cmd.ValidateEnvelope() != nil || cmd.RiskRaw < 1 {
-		return out, errV2LaneAuthority
-	}
-	rec, e := b.write(ctx, cmd)
+	rec, e := b.reservePlacement(ctx, s, r, id)
 	if e != nil {
 		return out, e
 	}
@@ -317,6 +310,41 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 	}
 	return out, nil
 }
+func (b *standardV2OwnedBook) reservePlacement(ctx context.Context, s futuresV2Scope, r futuresV2Request, id string) (wallet.Receipt, error) {
+	if b.ownedAdmission != nil {
+		verified, ok := ctx.Value(standardV2OwnedAdmissionContextKey{}).(standardV2OwnedAdmissionContext)
+		if !ok || verified.Scope != s || verified.Request != r || verified.Resolved.Command.OrderID != id ||
+			!verified.Resolved.ExpiresAt.After(time.Now().UTC()) {
+			return wallet.Receipt{}, errV2LaneAuthority
+		}
+		rec, e := b.ownedAdmission.Authority.Admit(ctx, b.lease, verified.Ticket, verified.Resolved.ApprovalID, r.ClientID, verified.Resolved.Command)
+		var denied *wallet.Rejected
+		switch {
+		case errors.As(e, &denied):
+			return wallet.Receipt{}, errV2Conflict
+		case e != nil || !exactOwnedWalletReceipt(verified.Resolved.Command, rec):
+			return wallet.Receipt{}, b.hold()
+		default:
+			return rec, nil
+		}
+	}
+	p, e := b.a.ReservePolicy(ctx, s, r)
+	if e != nil {
+		return wallet.Receipt{}, errV2LaneAuthority
+	}
+	side := "LONG"
+	if r.Side == models.Sell {
+		side = "SHORT"
+	}
+	cmd := wallet.Command{Version: wallet.Version, Kind: "reserve", EffectID: "reserve-" + id, Symbol: s.Symbol,
+		UserID: r.Account, OrderID: id, PolicyID: p.ID, QtyRaw: int64(r.Qty), LimitPriceRaw: int64(r.Price), MaxPriceRaw: p.MaxPriceRaw,
+		RiskRaw: p.RiskRaw, FeeRaw: p.FeeRaw, OpeningRaw: p.OpeningRaw, Leverage: int64(r.Leverage), Side: side, TimeInForce: "GTC"}
+	if cmd.ValidateEnvelope() != nil || cmd.RiskRaw < 1 {
+		return wallet.Receipt{}, errV2LaneAuthority
+	}
+	return b.write(ctx, cmd)
+}
+
 func (b *standardV2OwnedBook) owned(ctx context.Context, out futuresV2Outcome) (futuresV2Outcome, error) {
 	r, s := out.Request, out.Scope
 	if !v2DispatchID.MatchString(r.ID) || !v2DispatchID.MatchString(r.Account) {

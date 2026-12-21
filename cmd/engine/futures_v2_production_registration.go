@@ -189,6 +189,11 @@ func (p *standardV2SignedRuntimeProvider) OpenApprovedLane(ctx context.Context, 
 		time.Now().UTC().Unix() >= signed.Attestation.ExpiresUnix {
 		return out, errStandardV2RuntimeIncomplete
 	}
+	admission, e := wallet.NewOwnedAuthorityClient(l.Client, k.Release, k.ReleaseEpoch)
+	if e != nil {
+		return out, errStandardV2RuntimeIncomplete
+	}
+	out.OwnedAdmission = &standardV2PrivateOwnedAdmission{admission, k.ReleaseEpoch, signed.Attestation.ExpiresUnix}
 	out.Attestation, out.Authority, out.Lease = signed.Attestation.Request, l.Authority, l.Lease
 	return out, nil
 }

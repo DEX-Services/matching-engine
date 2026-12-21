@@ -37,11 +37,12 @@ type standardV2ProviderBinding struct {
 	// Independent canonical service's attestation for this precise admitted
 	// scope. A transport adapter must authenticate the service's identity,
 	// assert current wallet custody and include a committed outbox watermark.
-	Attestation standardV2ProviderRequest
-	Authority   standardV2OwnedBookAuthority
-	Client      *wallet.Client
-	Lease       wallet.Lease
-	Close       func()
+	Attestation    standardV2ProviderRequest
+	OwnedAdmission *standardV2PrivateOwnedAdmission
+	Authority      standardV2OwnedBookAuthority
+	Client         *wallet.Client
+	Lease          wallet.Lease
+	Close          func()
 }
 type standardV2CandidateProvider interface {
 	OpenApprovedLane(context.Context, standardV2ProviderRequest) (standardV2ProviderBinding, error)
@@ -172,6 +173,7 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 		if e != nil {
 			return denied, errV2LaneAuthority
 		}
+		lane.ownedAdmission = b.OwnedAdmission
 		lane.recoveryPin = &standardV2LaneRecoveryPin{req.ApprovalRef, req.BookDigest}
 		out.close = append(out.close, lane.Close)
 		lanes[symbol] = lane

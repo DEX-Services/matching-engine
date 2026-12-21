@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -175,6 +176,14 @@ func (l *nativeHeldOrderLane) Dispatch(ctx context.Context, s futuresV2Scope, r 
 	if e != nil {
 		return out, e
 	}
+	if l.cfg.Phase == "private" {
+		in := wallet.OwnedOrderResolveRequest{Symbol: s.Symbol, Account: r.Account, ClientID: r.ClientID,
+			Side: en.Command.Side, LimitPriceRaw: int64(r.Price), QtyRaw: int64(r.Qty), Leverage: int64(r.Leverage)}
+		resolved, e := l.authority.ResolveOpening(ctx, l.lease, ticket, in)
+		if e != nil || resolved.ApprovalID != en.ApprovalID || resolved.Command != en.Command {
+			return out, errV2LaneAuthority
+		}
+	}
 	rec, e := l.authority.Admit(ctx, l.lease, ticket, en.ApprovalID, r.ClientID, en.Command)
 	if e != nil || rec.Replayed || rec.Version != 1 || rec.WriterEpoch != s.Epoch {
 		l.blocked = true
@@ -293,12 +302,19 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 		}
 		return result
 	}
-	send(cfg.Maker, "", cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
-	send(cfg.Maker, engineSecret, "", cfg.Maker.Command.UserID, http.StatusForbidden)
-	send(cfg.Maker, engineSecret, cfg.Taker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
-	send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Taker.Command.UserID, http.StatusForbidden)
-	maker := send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusOK)
-	taker := send(cfg.Taker, engineSecret, cfg.Taker.Ticket, cfg.Taker.Command.UserID, http.StatusOK)
+	if cfg.Phase != "private" {
+		send(cfg.Maker, "", cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
+		send(cfg.Maker, engineSecret, "", cfg.Maker.Command.UserID, http.StatusForbidden)
+		send(cfg.Maker, engineSecret, cfg.Taker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
+		send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Taker.Command.UserID, http.StatusForbidden)
+	}
+	var maker, taker OrderResponse
+	if cfg.Phase == "private" {
+		maker, taker = nativePrivateHeldTLSRoundtrip(t, ctx, cfg, d, l)
+	} else {
+		maker = send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusOK)
+		taker = send(cfg.Taker, engineSecret, cfg.Taker.Ticket, cfg.Taker.Command.UserID, http.StatusOK)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	resting := l.book.AllOrders()
@@ -321,4 +337,59 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 		t.Fatal("could not preserve the actual authenticated order's canonical effect identity")
 	}
 	t.Log("actual loopback POST /order, engine service auth + issuer ticket, held market (no V1 fallback), one native Book fill, one canonical committed wallet/outbox and terminal placement seal")
+}
+
+func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedTransportProbePlan, d *futuresV2OrderDispatch, l *nativeHeldOrderLane) (OrderResponse, OrderResponse) {
+	t.Helper()
+	ca, peer, pin := privateHeldTestCertificate(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	s := httptest.NewUnstartedServer(standardV2PrivateHeldOrderHTTP(d, pin, map[string]standardV2PrivateHeldLane{l.scope.Symbol: {
+		Epoch: cfg.ReleaseEpoch, Submit: func(c context.Context, scope futuresV2Scope, r futuresV2Request, proof string) (futuresV2Outcome, error) {
+			// Native-only adaptor: actual wallet resolver and SQL admission run
+			// in Dispatch, where the fixture independently checks preknown terms.
+			return l.Dispatch(context.WithValue(c, futuresV2VerifiedGatewayKey{}, futuresV2VerifiedGateway{scope, r, proof}), scope, r)
+		},
+	}}))
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
+	s.StartTLS()
+	defer s.Close()
+	tr := s.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	tr.TLSClientConfig.Certificates = []tls.Certificate{peer}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	send := func(in ownedTransportProbeAdmission, proof string, want int) OrderResponse {
+		side := models.Buy
+		if in.Command.Side == "SHORT" {
+			side = models.Sell
+		}
+		raw, _ := json.Marshal(standardV2PrivateHeldOrder{cfg.Symbol, in.Command.UserID, in.ClientID, cfg.Release, cfg.ReleaseEpoch, side, in.Command.LimitPriceRaw, in.Command.QtyRaw, int(in.Command.Leverage)})
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+standardV2PrivateHeldOrderPath, bytes.NewReader(raw))
+		if e != nil {
+			t.Fatal(e)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(futuresV2GatewayProofHeader, proof)
+		res, e := client.Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != want {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
+			t.Fatalf("private mTLS held route got %d wanted %d: %s", res.StatusCode, want, body)
+		}
+		var out standardV2PrivateHeldOutcome
+		if want == 200 && (json.NewDecoder(res.Body).Decode(&out) != nil || out.ReleaseRef != cfg.Release || out.ClientID != in.ClientID ||
+			out.Account != in.Command.UserID || out.QuantityRaw != in.Command.QtyRaw) {
+			t.Fatal("private exact held order result unavailable")
+		}
+		return OrderResponse{OrderID: out.OrderID, Status: string(out.Status), TradeIDs: out.TradeIDs}
+	}
+	send(cfg.Maker, cfg.Taker.Ticket, 503)
+	m := send(cfg.Maker, cfg.Maker.Ticket, 200)
+	n := send(cfg.Taker, cfg.Taker.Ticket, 200)
+	t.Log("private gateway mTLS identity and held path, canonical wallet resolver/admit, Book fill, audited wallet commit and terminal placement seal passed")
+	return m, n
 }

@@ -103,3 +103,33 @@ until the protected app-specific composer, receipt importer, on-commit
 wallet fence, independently reconciled and funded custody, and funded
 standard exit/recovery are verifiable. Do not weaken the gate or treat
 a declaration in environment configuration as signed authority.
+
+### Private held order transport
+
+The candidate contains `POST /internal/v2/futures/held/order`, deliberately
+not mounted on normal/public HTTP. A dedicated private mTLS listener must
+verify the independent gateway client chain, exact URI and pinned leaf public
+key; a legacy shared secret is not accepted as authority. Only a recovered
+held contract with a pinned release/epoch and current authorization can be
+dispatched. There is no V1 fallback or startup flag.
+
+Exact JSON order fields:
+`symbol, account, clientId, releaseRef, releaseEpoch, side, priceRaw, qtyRaw,
+leverage`; fixed-point raw integers, `BUY` or `SELL`. The only product is
+new Isolated Limit GTC, not close, Market or Cross. Through
+`X-BitDx-V2-Gateway-Proof`, the independently issued opaque ticket is
+transported to the pinned private wallet resolver, which supplies the
+exact owner/account, canonical reserve command and digest. The subsequent
+canonical `Admit` write checks the same ticket and transaction-time constraint
+before adding the order to the Book. No ordinary unproved reserve is allowed
+on this route. The result is returned only after a sealed durable placement;
+an uncertain or closed/fenced response must be reconciled by original client
+ID and must not be retried on V1. The response includes exact release, owner,
+order and trade identifiers and raw quantities over the same TLS channel,
+not a standalone settlement signature.
+
+The normal startup registrar supplies this private action only when a real
+runtime is independently established. Dedicated private listener/composer,
+owned cancellation, funded normal exits, signed evidence/receiver and actual
+live custody remain separate preconditions, not automatic effects of this
+commit.
