@@ -52,6 +52,9 @@ func main() {
 		if os.Args[1] == standardV2PreflightCommand {
 			os.Exit(runStandardV2Preflight(os.Args[2:], time.Now().UTC(), os.Stdout, os.Stderr))
 		}
+		if os.Args[1] == retirementPreflightCommand {
+			os.Exit(runV1RetirementPreflight(os.Args[2:], time.Now().UTC(), os.Stdout, os.Stderr))
+		}
 		fmt.Fprintln(os.Stderr, "Unknown matching-engine arguments; no service started. For read-only release review, use --futures-v2-preflight --help.")
 		os.Exit(2)
 	}
