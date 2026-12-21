@@ -112,6 +112,11 @@ func TestBI2XFeedProofDoesNotLiftAllTenFuturesBarrier(t *testing.T) {
 }
 
 func TestNativeStandardBI2XReadUsesExactTLSAndACLWithoutLegacyFallback(t *testing.T) {
+	nativeBI2XPlatformProof(t)
+}
+
+func nativeBI2XPlatformProof(t *testing.T) standardV2PlatformObservation {
+	t.Helper()
 	bin := os.Getenv("BITDX_TEST_PLATFORM_TLS_REDIS")
 	if bin == "" {
 		t.Skip("requires explicit verified TLS-enabled native Redis binary")
@@ -185,7 +190,10 @@ func TestNativeStandardBI2XReadUsesExactTLSAndACLWithoutLegacyFallback(t *testin
 	config := standardV2OperatorPlatformFeed{Version: 1, HostRef: h.HostRef, Release: h.Release, Contract: standardV2BI2XContract,
 		Key: standardV2BI2XRedisKey, Source: standardV2BI2XSource, Quote: standardV2BI2XQuote, Address: addr, ServerName: "127.0.0.1",
 		ServerSPKISHA256: spki, ServerCAPEM: ca, ReaderUsername: rUser, ReaderPassword: rPass}
-	root := t.TempDir()
+	root, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal("cannot resolve private test staging directory", e)
+	}
 	raw := writeStageFile(t, root, standardV2OperatorFeed, config, 0600)
 	h.PlatformFeedSHA256 = standardV2PreflightDigest(raw)
 	writeStageFile(t, root, standardV2OperatorAnchor, h, 0600)
@@ -244,4 +252,5 @@ func TestNativeStandardBI2XReadUsesExactTLSAndACLWithoutLegacyFallback(t *testin
 		t.Fatal("one valid native index opened all ten")
 	}
 	t.Log("native TLS Redis and actual protected reader: original BI2XUSD/bitdxfeed:BI2X proved without legacy fallback; BIUSDB, alternate source, stale tick, wrong TLS pin, writes and unrelated key denied")
+	return m
 }

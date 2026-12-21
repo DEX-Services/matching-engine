@@ -297,3 +297,24 @@ valid synthetic BI2X feed. Production needs an independently approved
 native quote publisher/read role and explicit BI2X canonical wallet plus
 recovery scope. No V2 listener starts; the V1 BI2X market and its feed are
 left as-is.
+
+### Separate, native BI2X demo wallet evidence
+
+The ten-contract isolated rehearsal can combine nine standard signed startup
+fixtures and the positive BI2X feed test with the **separate demo-only**
+wallet endpoint. The matcher verifies the exact loopback mTLS identity and
+leaf pin, immutable signed checkpoint and one matching outbox receipt, and
+rebuilds a read-only order mirror. The demo proof cannot construct a
+standard BI2X wallet lease or enter the standard dispatch. Temporal freshness
+of the exact native platform BI2XUSD mark is checked again at the staging
+barrier. A mismatched signer, digest, scope, stale writer generation or lack
+of the explicit demo marker denies that demo proof.
+
+The paired native test runs two fresh matcher processes around a real
+disposable PostgreSQL restart. Their signed snapshot and original receipt
+must be identical, and the fixture must still have exactly three reserves,
+one opening receipt and one outbox row. The nine standard proofs are
+recovery fixtures, not a single live shared custody configuration. The
+demo proof does not supply the tenth normal wallet/funding/recovery/receipt
+authority. All-ten normal activation remains HOLD, with no V2 mutation
+listener. The checked-in platform feed and live label remain unchanged.
