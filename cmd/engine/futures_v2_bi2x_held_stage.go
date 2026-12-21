@@ -64,11 +64,19 @@ type standardV2BI2XHeldNoSettle struct{}
 func (standardV2BI2XHeldNoSettle) Settle(*models.Trade) error { return errV2LaneAuthority }
 
 func (s *standardV2BI2XHeldStage) prepare(ctx context.Context, legacy *matching.Registry) (*standardV2BI2XHeldRecovered, error) {
+	return s.prepareForExit(ctx, legacy, false)
+}
+
+func (s *standardV2BI2XHeldStage) prepareForExit(ctx context.Context, legacy *matching.Registry, cancelled bool) (*standardV2BI2XHeldRecovered, error) {
 	if s == nil || legacy == nil || s.scope.Symbol != standardV2BI2XContract ||
 		!errors.Is(legacy.CheckLegacyBook(s.scope.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
 		return nil, errV2LaneAuthority
 	}
-	snap, e := s.w.Read(ctx)
+	read := s.w.Read
+	if cancelled {
+		read = s.w.ReadForCancel
+	}
+	snap, e := read(ctx)
 	if e != nil {
 		return nil, errV2LaneAuthority
 	}

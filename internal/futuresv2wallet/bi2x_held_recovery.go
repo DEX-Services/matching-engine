@@ -58,6 +58,16 @@ func (c *BI2XHeldRecoveryClient) Close() {
 }
 
 func (c *BI2XHeldRecoveryClient) Read(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
+	return c.read(ctx, false)
+}
+
+// ReadForCancel exactly extends held recovery with canonical cancellation
+// evidence. The normal opening-only startup reader still rejects these effects.
+func (c *BI2XHeldRecoveryClient) ReadForCancel(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
+	return c.read(ctx, true)
+}
+
+func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled bool) (BI2XHeldRecoverySnapshot, error) {
 	var z BI2XHeldRecoverySnapshot
 	if c == nil || ctx == nil {
 		return z, ErrAuthority
@@ -84,6 +94,11 @@ func (c *BI2XHeldRecoveryClient) Read(ctx context.Context) (BI2XHeldRecoverySnap
 			prefix = "reserve-v2-"
 		case "opening":
 			prefix = "book-"
+		case "cancel":
+			if !cancelled {
+				return z, ErrAuthority
+			}
+			prefix = "cancel-v2-"
 		default:
 			return z, ErrAuthority
 		}
