@@ -74,7 +74,19 @@ func (c *BI2XHeldRecoveryClient) ReadForClose(ctx context.Context) (BI2XHeldReco
 }
 
 func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled, closed bool) (BI2XHeldRecoverySnapshot, error) {
-	var z BI2XHeldRecoverySnapshot
+	s, e := c.verifyHeldSnapshot(ctx, cancelled, closed)
+	if e != nil {
+		return BI2XHeldRecoverySnapshot{}, e
+	}
+	// Deliberately does not copy RecoverySnapshot's private publication seal.
+	return BI2XHeldRecoverySnapshot{Symbol: s.Symbol, Release: s.ReleaseRef, Writer: s.Writer, Checkpoint: s.CheckpointRef, Digest: s.SnapshotSHA256,
+		ReleaseEpoch: s.ReleaseEpoch, WriterGeneration: s.WriterGeneration, Sequence: s.Sequence, Orders: s.Orders, Positions: s.Positions,
+		Effects: s.Effects, Outbox: s.Outbox}, nil
+}
+
+// Verify over the held wallet client before projecting into a read-only mirror.
+func (c *BI2XHeldRecoveryClient) verifyHeldSnapshot(ctx context.Context, cancelled, closed bool) (RecoverySnapshot, error) {
+	var z RecoverySnapshot
 	if c == nil || ctx == nil {
 		return z, ErrAuthority
 	}
@@ -86,8 +98,16 @@ func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled, closed boo
 	if e != nil {
 		return z, e
 	}
-	// Recovery-only scope cannot attest a BI2X close/cancel or an unrelated
-	// effect under the shared product. Even valid signatures do not widen it.
+	return narrowBI2XSnapshot(s, cancelled, closed)
+}
+
+func narrowBI2XSnapshot(s RecoverySnapshot, cancelled, closed bool) (RecoverySnapshot, error) {
+	var z RecoverySnapshot
+	if s.Symbol != BI2XHeldSymbol || s.publication == nil {
+		return z, ErrAuthority
+	}
+	// An opening-only caller cannot read close/cancel history. Even an
+	// exact signed snapshot never supplies evidence from an unrelated scope.
 	for _, o := range s.Orders {
 		if o.Leverage > 50 {
 			return z, ErrAuthority
@@ -117,8 +137,5 @@ func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled, closed boo
 			return z, ErrAuthority
 		}
 	}
-	// Deliberately does not copy RecoverySnapshot's private publication seal.
-	return BI2XHeldRecoverySnapshot{Symbol: s.Symbol, Release: s.ReleaseRef, Writer: s.Writer, Checkpoint: s.CheckpointRef, Digest: s.SnapshotSHA256,
-		ReleaseEpoch: s.ReleaseEpoch, WriterGeneration: s.WriterGeneration, Sequence: s.Sequence, Orders: s.Orders, Positions: s.Positions,
-		Effects: s.Effects, Outbox: s.Outbox}, nil
+	return s, nil
 }

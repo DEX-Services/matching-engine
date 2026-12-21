@@ -66,8 +66,13 @@ func (c *KafkaDestinationClient) Close() {
 }
 
 func (c *KafkaDestinationClient) Observe(ctx context.Context, e PublicationJournalEvent, at KafkaPublicationLocator) (SignedKafkaDestinationEvidence, error) {
+	return c.observeWith(ctx, e, at, VerifySecureKafkaDestinationAttestation)
+}
+
+func (c *KafkaDestinationClient) observeWith(ctx context.Context, e PublicationJournalEvent, at KafkaPublicationLocator,
+	verify func(SecureKafkaTarget, PublicationJournalEvent, SignedKafkaDestinationEvidence, string, ed25519.PublicKey) (DestinationAttestation, error)) (SignedKafkaDestinationEvidence, error) {
 	var zero SignedKafkaDestinationEvidence
-	if c == nil || c.http == nil || ctx == nil || !kafkaLocatorMatches(at, c.target.ClusterID, c.target.Topic) ||
+	if c == nil || c.http == nil || ctx == nil || verify == nil || !kafkaLocatorMatches(at, c.target.ClusterID, c.target.Topic) ||
 		!kafkaJournalEventEligible(c.target.Stream, c.target.Destination, e) {
 		return zero, ErrAuthority
 	}
@@ -100,7 +105,7 @@ func (c *KafkaDestinationClient) Observe(ctx context.Context, e PublicationJourn
 	}
 	// First-observation evidence may point to the earlier durable location
 	// following a physical retry. It must still be exact signed logical evidence.
-	if _, err := VerifySecureKafkaDestinationAttestation(c.target, e, signed, c.verifier, c.key); err != nil {
+	if _, err := verify(c.target, e, signed, c.verifier, c.key); err != nil {
 		return zero, ErrAuthority
 	}
 	return signed, nil

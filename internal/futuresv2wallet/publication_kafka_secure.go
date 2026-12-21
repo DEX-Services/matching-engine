@@ -33,8 +33,14 @@ type SecureKafkaTarget struct {
 }
 
 func (t SecureKafkaTarget) valid() bool {
+	return validPublicationStream(t.Stream) && t.validBrokerTarget()
+}
+
+// Shared transport shape only. Each public constructor must explicitly
+// authorize its own stream before constructing any broker client.
+func (t SecureKafkaTarget) validBrokerTarget() bool {
 	if !kafkaClusterIdentity.MatchString(t.ClusterID) || !secureKafkaTopic.MatchString(t.Topic) ||
-		!recoveryID.MatchString(t.Destination) || !validPublicationStream(t.Stream) ||
+		!recoveryID.MatchString(t.Destination) ||
 		len(t.Brokers) < 1 || len(t.Brokers) > 32 || t.MinInSync < 1 || t.MinInSync > len(t.Brokers) {
 		return false
 	}
@@ -114,7 +120,14 @@ type secureKafkaSession struct {
 }
 
 func newSecureKafkaSession(t SecureKafkaTarget, id string, credential SecureKafkaCredentials) (secureKafkaSession, error) {
-	if !t.valid() || !recoveryID.MatchString(id) {
+	if !t.valid() {
+		return secureKafkaSession{}, ErrAuthority
+	}
+	return newSecureKafkaSessionFromApprovedScope(t, id, credential)
+}
+
+func newSecureKafkaSessionFromApprovedScope(t SecureKafkaTarget, id string, credential SecureKafkaCredentials) (secureKafkaSession, error) {
+	if !t.validBrokerTarget() || !recoveryID.MatchString(id) {
 		return secureKafkaSession{}, ErrAuthority
 	}
 	conf, mechanism, err := credential.secureTransport()
