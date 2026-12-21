@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dex/matching-engine/internal/matching"
@@ -125,10 +126,13 @@ func (a *standardV2CandidateAdmission) drain(ctx context.Context) error {
 }
 
 type standardV2CandidateService struct {
-	startup   *standardV2PreparedStartup
-	http      *http.Server
-	admission *standardV2CandidateAdmission
-	legacy    *matching.Registry
+	startup               *standardV2PreparedStartup
+	http                  *http.Server
+	admission             *standardV2CandidateAdmission
+	legacy                *matching.Registry
+	hostRef, release      string
+	gateway, closeGateway standardV2PrivateGatewayIdentity
+	bindState             atomic.Uint32 // 0=unbound, 1=separate listener, 2=claimed by held candidate
 }
 
 func (s *standardV2CandidateService) drain(ctx context.Context) error {
@@ -227,14 +231,14 @@ func composeStandardV2Candidate(ctx context.Context, registry *matching.Registry
 	private := &http.Server{Addr: c.Address, Handler: h, TLSConfig: cfgTLS, ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
-	return &standardV2CandidateService{prepared, private, a, registry}, nil
+	return &standardV2CandidateService{startup: prepared, http: private, admission: a, legacy: registry, hostRef: cfg.HostRef, release: cfg.Release, gateway: c.Gateway, closeGateway: c.CloseGateway}, nil
 }
 
 // This explicit operation is not called by default main. Every route requires
 // its externally pinned gateway client identity over TLS on a private address.
 func (s *standardV2CandidateService) listen() error {
 	if s == nil || s.http == nil || s.http.TLSConfig == nil || s.startup == nil || s.startup.dispatch.closed.Load() ||
-		!candidateListenerAddress(s.http.Addr) {
+		!candidateListenerAddress(s.http.Addr) || !s.bindState.CompareAndSwap(0, 1) {
 		return errV2ReleaseComposition
 	}
 	return s.http.ListenAndServeTLS("", "")

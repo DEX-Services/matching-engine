@@ -274,3 +274,29 @@ func (p *BI2XHeldPublication) Step(ctx context.Context) (int64, bool, error) {
 	p.floor = ack.DispatchNo
 	return p.floor, p.floor == int64(len(s.Outbox)), nil
 }
+
+// AssertHeldCaughtUp is a read-only startup check, never a publisher Step.
+// The exact journal head must already have independently acknowledged every
+// entry of the separately approved, current held BI2X wallet snapshot.
+func (p *BI2XHeldPublication) AssertHeldCaughtUp(ctx context.Context, s BI2XHeldRecoverySnapshot, expectedCursor int64) error {
+	if p == nil || ctx == nil {
+		return ErrAuthority
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a := p.a
+	if p.closed || ctx.Err() != nil || time.Now().Unix() >= a.Expires ||
+		s.Symbol != BI2XHeldSymbol || s.Release != a.Stream.ReleaseRef || s.ReleaseEpoch != a.Stream.ReleaseEpoch ||
+		s.Writer != a.WalletWriter || s.WriterGeneration != a.WalletGeneration || s.Checkpoint != a.CheckpointRef ||
+		s.Digest != a.SnapshotDigest || s.Sequence != a.CheckpointSequence || expectedCursor != int64(len(s.Outbox)) ||
+		expectedCursor < p.floor {
+		return ErrAuthority
+	}
+	limited, stop := context.WithDeadline(ctx, time.Unix(a.Expires, 0))
+	defer stop()
+	h, e := p.journal.ReadHead(limited, p.lease, p.snapshot, expectedCursor)
+	if e != nil || h.Cursor != expectedCursor || h.Event != nil || p.producer.verifyBroker(limited) != nil {
+		return ErrAuthority
+	}
+	return nil
+}
