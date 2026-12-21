@@ -61,13 +61,20 @@ func main() {
 		slog.Info("no .env file, using env vars")
 	}
 
-	// Normal startup has no V2 order-router/production-wallet integration.
-	// Never accept an activation toggle that would silently keep using V1.
-	// Check before opening PostgreSQL, starting workers, or binding a port.
+	// An ambient toggle cannot authorize a cutover. Only a protected
+	// operator provision can prepare an independently proven held lane.
+	// Load this before connections, workers, or any possible legacy Book.
 	if err := requireSupportedFuturesV2LiveMode(os.Getenv(futuresV2LiveModeEnv)); err != nil {
 		slog.Error("Futures V2 admission refused", "err", err)
 		os.Exit(1)
 	}
+
+	v2Provision, err := loadStandardV2ProductionProvision(time.Now().UTC())
+	if err != nil {
+		slog.Error("Futures V2 protected provisioning refused; refusing legacy fallback")
+		os.Exit(1)
+	}
+	defer v2Provision.close()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -277,7 +284,7 @@ func main() {
 			})
 		}
 	}
-	reg := matching.NewRegistry(bus, settlementFactory, release, newEngineSeqLookup(ctx, pgPool))
+	reg := matching.NewRegistryWithHeldFutures(bus, settlementFactory, release, newEngineSeqLookup(ctx, pgPool), v2Provision.hold)
 	defer reg.StopAll()
 	// Trading stays held until startup reconciliation proves the restored state
 	// (see recoveryGate). Without a durable store there is nothing to prove.
@@ -313,6 +320,10 @@ func main() {
 	// pre-registered here, because each strike/expiry/type contract needs
 	// its own order book.
 	for _, p := range currentMarkets {
+		if errors.Is(reg.CheckLegacyBook(p.symbol, p.market), matching.ErrFuturesBookHeld) {
+			slog.Info("legacy Futures book withheld by protected release hold", "symbol", p.symbol)
+			continue
+		}
 		if _, err := reg.Register(p.symbol, p.market); err != nil {
 			slog.Error("register engine", "error", err)
 			os.Exit(1)
@@ -427,7 +438,13 @@ func main() {
 		// no automatic recovery.
 		pendingSyncWriter := persistence.NewPendingSyncWriter(pool)
 		backendclient.OnAsyncExhausted = pendingSyncWriter.Write
-		go persistence.NewPendingSyncSweeper(pool, backend, 10*time.Second).Run(ctx)
+		if !reg.HasHeldFuturesContracts() {
+			go persistence.NewPendingSyncSweeper(pool, backend, 10*time.Second).Run(ctx)
+		} else {
+			// Legacy retry rows are market/account scoped, not contract
+			// scoped. They cannot safely replay against held V2 collateral.
+			slog.Warn("legacy pending wallet replay withheld during Futures candidate staging")
+		}
 
 		if err := config.EnsureSchema(ctx, pool); err != nil {
 			slog.Error("ensure symbol_configs schema", "error", err)
@@ -579,9 +596,9 @@ func main() {
 
 	// HTTP server
 	mux := http.NewServeMux()
-	// Use the same lifecycle as the standard candidate seam, but install
-	// neither approved evidence nor a live provider here. The active-mode
-	// gate above remains in force; ordinary startup preserves current V1.
+	// Public order/cancel routes remain legacy-only and cannot access any
+	// protected held V2 Book. The normal matcher separately prepares its
+	// concrete private candidate after exact durable legacy recovery.
 	futuresStartup, err := registerStandardFuturesV2Runtime(ctx, reg, standardV2CandidateConfig{}, nil, time.Now().UTC())
 	if err != nil {
 		slog.Error("Futures routing unavailable", "err", err)
@@ -674,6 +691,7 @@ func main() {
 		recoveryMgr = &recoveryManager{
 			store: stateStore, backend: ls, led: ledger, fut: futuresSettlement,
 			gate: recovery, holds: holds, tolerance: tol,
+			legacyOwnership: reg,
 			restore: func(symbol string, market models.MarketType, orders []*models.Order) error {
 				eng, err := reg.GetOrCreate(symbol, market)
 				if err != nil {
@@ -711,7 +729,13 @@ func main() {
 					}
 				},
 			}
-			recoveryMgr.beforeOpen = protection.drain
+			if !reg.HasHeldFuturesContracts() {
+				recoveryMgr.beforeOpen = protection.drain
+			} else {
+				// Preserve interrupted protection and insist on explicit
+				// pure legacy reconciliation instead of pre-cutover replay.
+				protection = nil
+			}
 		}
 		registerRecoveryRoutes(mux, recoveryMgr, futuresSettlement.BlockedAccounts)
 	}
@@ -1465,6 +1489,28 @@ func main() {
 	if recoveryMgr != nil && recovery.ready.Load() {
 		recoveryMgr.Run(ctx, stateMeta)
 	}
+	if reg.HasHeldFuturesContracts() {
+		var staged *standardV2CandidateService
+		if v2Provision.provider != nil && recovery.requireProof && recovery.ready.Load() &&
+			recovery.verified.Load() && !recovery.overridden.Load() && !recovery.flushHold.Load() {
+			staged, err = v2Provision.prepare(ctx, reg, time.Now().UTC())
+			if err != nil {
+				slog.Error("Futures V2 private staging refused; protected legacy holds remain")
+			}
+		}
+		if staged != nil {
+			defer func() {
+				shut, stop := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stop()
+				_ = staged.close(shut)
+			}()
+		}
+		// Even a green privately recovered lane is not trading approval.
+		// Do not bind the private mutation server before all required
+		// contracts, including the independently fed platform token, can
+		// pass the complete release and receipt-publisher gates.
+		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", standardV2StagingInventory(reg, staged))
+	}
 	if recoveryMgr != nil {
 		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)
 	}
@@ -1485,7 +1531,7 @@ func main() {
 	// running it against a real deployment silently corrupts the one spot
 	// market with orders nowhere near the real price, and skews the options
 	// chain's underlying spot ticker along with it. Opt-in only now.
-	if os.Getenv("ENGINE_DEMO_SEED") == "true" {
+	if os.Getenv("ENGINE_DEMO_SEED") == "true" && !reg.HasHeldFuturesContracts() {
 		runDemo(reg, ledger)
 	}
 

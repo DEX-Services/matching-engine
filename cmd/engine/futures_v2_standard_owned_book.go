@@ -81,8 +81,8 @@ func newStandardV2OwnedBook(ctx context.Context, scope futuresV2Scope, a standar
 	return &standardV2OwnedBook{ctx: ctx, scope: scope, a: a, exec: client, lease: lease}, nil
 }
 
-// This lane is deliberately not mounted in main: independent canonical
-// authority, actual locked custody, and signed migration remain mandatory.
+// The normal matcher can construct this lane from approved staged recovery.
+// Public and private V2 mutation entry points remain unserved until later release.
 var _ futuresV2OrderLane = (*standardV2OwnedBook)(nil)
 
 func standardV2Hash(value any) string {

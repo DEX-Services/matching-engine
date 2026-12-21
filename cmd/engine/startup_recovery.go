@@ -15,6 +15,7 @@ import (
 
 	"github.com/dex/matching-engine/internal/backendclient"
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
 	"github.com/dex/matching-engine/internal/orderbook"
 	"github.com/dex/matching-engine/internal/recovery"
@@ -78,15 +79,16 @@ type lockSource interface {
 // recoveryManager rebuilds engine state from the durable store and proves it
 // against independent evidence before trading reopens.
 type recoveryManager struct {
-	store      *statestore.Store
-	backend    lockSource
-	led        *risk.Ledger
-	fut        *settlement.FuturesSettlement
-	gate       *recoveryGate
-	holds      *accountHolds
-	tolerance  fixedpoint.Fixed
-	protection *settlejournal.Store
-	beforeOpen func(context.Context) error
+	store           *statestore.Store
+	backend         lockSource
+	led             *risk.Ledger
+	fut             *settlement.FuturesSettlement
+	gate            *recoveryGate
+	holds           *accountHolds
+	tolerance       fixedpoint.Fixed
+	protection      *settlejournal.Store
+	beforeOpen      func(context.Context) error
+	legacyOwnership *matching.Registry
 	// restore installs orders on the book of one symbol.
 	restore func(symbol string, market models.MarketType, orders []*models.Order) error
 	// onBook reports whether an order is resting on the book.
@@ -113,6 +115,10 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 	snap, err := m.store.Load(ctx)
 	if err != nil {
 		m.fail(meta, "cannot load durable state: "+err.Error())
+		return
+	}
+	if err = m.verifyLegacyOwnedSnapshot(snap); err != nil {
+		m.fail(meta, err.Error())
 		return
 	}
 	missing, err := m.store.MissingFills(ctx, 100)
@@ -149,6 +155,10 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 			m.fail(meta, "state store is behind settlement and cannot be repaired: "+strings.Join(r.Issues, "; "))
 			return
 		}
+		if err = m.verifyLegacyOwnedSnapshot(r.Snapshot); err != nil {
+			m.fail(meta, err.Error())
+			return
+		}
 		repair = &r
 		snap = r.Snapshot
 		missing = nil
@@ -178,10 +188,19 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		Snapshot: snap, BackendLocks: backendLocks, Tolerance: m.tolerance,
 	})
 
+	heldMode := m.legacyOwnership != nil && m.legacyOwnership.HasHeldFuturesContracts()
+	if heldMode && (!rep.Verified || len(rep.AccountIssues) > 0) {
+		m.fail(meta, errV2LegacyRecoveryHold.Error())
+		return
+	}
 	if m.protection != nil {
 		rows, err := m.protection.InterruptedProtection(ctx)
 		if err != nil {
 			m.fail(meta, "cannot prove interrupted protective orders: "+err.Error())
+			return
+		}
+		if heldMode && len(rows) > 0 {
+			m.fail(meta, errV2LegacyRecoveryHold.Error())
 			return
 		}
 		for _, row := range rows {
@@ -263,6 +282,12 @@ func (m *recoveryManager) Run(ctx context.Context, meta statestore.Meta) {
 		rep.Verified = false
 		rep.GlobalIssues = append(rep.GlobalIssues, restoreErrs...)
 	}
+	// An incomplete restore cannot overwrite old shared wallet state in
+	// held staging. Keep existing disk state intact for reconciliation.
+	if heldMode && !rep.Verified {
+		m.fail(meta, errV2LegacyRecoveryHold.Error())
+		return
+	}
 	// Flush the rebuilt state so the store reflects what the ledger now holds.
 	if err := m.store.Flush(ctx); err != nil {
 		rep.Verified = false
@@ -313,6 +338,9 @@ type recoverKey struct {
 // are released and the released funds are returned to the engine ledger. Open
 // futures positions are not touched. It cancels; it never places or resubmits.
 func (m *recoveryManager) CancelAccount(ctx context.Context, account, operator, reason string) (int, error) {
+	if m.legacyOwnership != nil && m.legacyOwnership.HasHeldFuturesContracts() {
+		return 0, errV2LegacyRecoveryHold
+	}
 	if !m.holds.Held(account) {
 		return 0, fmt.Errorf("account %s is not held by recovery", account)
 	}
@@ -355,6 +383,9 @@ func (m *recoveryManager) CancelAccount(ctx context.Context, account, operator, 
 // failure holds trading; the next successful flush releases that hold, because
 // the changes were kept and are now durable.
 func (m *recoveryManager) flush(ctx context.Context) error {
+	if m.legacyOwnership != nil && m.legacyOwnership.HasHeldFuturesContracts() && !m.gate.verified.Load() {
+		return errV2LegacyRecoveryHold
+	}
 	err := m.store.Flush(ctx)
 	if err != nil {
 		m.gate.mu.Lock()
@@ -379,6 +410,10 @@ func (m *recoveryManager) flush(ctx context.Context) error {
 // same clientOrderId; the stored outcome is then replayed, never resubmitted.
 func (m *recoveryManager) persistAfter(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if m.legacyOwnership != nil && m.legacyOwnership.HasHeldFuturesContracts() && !m.gate.verified.Load() {
+			http.Error(w, errV2LegacyRecoveryHold.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		rec := &bufferedResponse{header: http.Header{}, code: http.StatusOK}
 		next(rec, r)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -430,6 +465,10 @@ func registerRecoveryRoutes(mux *http.ServeMux, m *recoveryManager, blocked func
 		_ = json.NewEncoder(w).Encode(m.gate.snapshot())
 	}))
 	mux.HandleFunc("/admin/recovery/ack", requireEngineServiceAuth(func(w http.ResponseWriter, r *http.Request) {
+		if m.legacyOwnership != nil && m.legacyOwnership.HasHeldFuturesContracts() {
+			http.Error(w, errV2LegacyRecoveryHold.Error(), http.StatusConflict)
+			return
+		}
 		q := r.URL.Query()
 		status, msg := m.gate.ackDecision(q, blocked())
 		if status == http.StatusOK {
@@ -459,4 +498,23 @@ func registerRecoveryRoutes(mux *http.ServeMux, m *recoveryManager, blocked func
 		}
 		fmt.Fprintf(w, "account %s released; %d stored order(s) closed\n", account, n)
 	}))
+}
+
+var errV2LegacyRecoveryHold = errors.New("protected Futures hold requires contract-specific legacy reconciliation")
+
+func (m *recoveryManager) verifyLegacyOwnedSnapshot(s statestore.Snapshot) error {
+	if m.legacyOwnership == nil || !m.legacyOwnership.HasHeldFuturesContracts() {
+		return nil
+	}
+	for _, o := range s.Orders {
+		if o == nil || errors.Is(m.legacyOwnership.CheckLegacyBook(o.Symbol, o.Market), matching.ErrFuturesBookHeld) {
+			return errV2LegacyRecoveryHold
+		}
+	}
+	for _, p := range s.Positions {
+		if p.Position.Symbol == "" || errors.Is(m.legacyOwnership.CheckLegacyBook(p.Position.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
+			return errV2LegacyRecoveryHold
+		}
+	}
+	return nil
 }

@@ -205,10 +205,10 @@ func (p *standardV2SignedRuntimeProvider) OpenApprovedLane(ctx context.Context, 
 	return out, nil
 }
 
-// One standard startup composition point. main supplies an empty configuration
-// and no runtime until a protected deployment composer implements the real
-// authority, evidence source, bounded exits and independent delivery runner.
-// Do not expose a flag to turn the provider on or fall back to the legacy book.
+// One standard startup composition point. Main public HTTP receives only the
+// empty protected-hold dispatcher. The root-owned operator provision may
+// build a private candidate for staged recovery; it cannot turn this into an
+// ambient live feature switch or release a legacy hold.
 func registerStandardFuturesV2Runtime(ctx context.Context, registry *matching.Registry, cfg standardV2CandidateConfig,
 	provider *standardV2SignedRuntimeProvider, now time.Time) (*standardV2PreparedStartup, error) {
 	if cfg.Mode == "" || cfg.Mode == "disabled" {

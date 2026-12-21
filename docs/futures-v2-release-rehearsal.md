@@ -228,3 +228,46 @@ locator, and expects detached evidence of durable logical import, not direct
 credentials or unsigned truth. Real production principals/Treasury, broker/ACL
 and same-build no-reopen rehearsal remain unverified. This explicitly bounded
 candidate has no legacy or generic wallet fallback.
+
+### Protected normal matcher startup (staging only)
+
+Normal main reads no V2 configuration from CLI or .env. The fixed operator
+directory is `/etc/bitdx/futures-v2`; a root-owned, non-writable
+`/etc/bitdx` parent and release directory are required when present. Absence
+of an unestablished directory is default V1. A provisioned directory with
+a missing/malformed hold record is a startup failure, not permission to start
+legacy. The service does not create, edit or remove either file.
+
+- `hold.json` is a root-owned V1 hold floor with `Version`, `HostRef`,
+  `Release`, exact sorted internal Futures `Symbols`, and optional
+  `CandidateSHA256`. An empty digest is hold-only. Selected symbols are
+  excluded from legacy construction before public routes or recovery run.
+- `candidate.json` is read only when its exact SHA-256 is pinned in the
+  root-owned hold. It must be root-owned, non-symlink, one link, not
+  group-writable or world-readable. Service-group read (0640) is permitted.
+  Versioned candidate contains the signed preflight documents and exact
+  lane descriptors, plus separately pinned wallet, journal and recipient
+  TLS identities/credentials, exact release and writer generations, broker
+  pins, independently pinned recovery and proof keys, and an explicit
+  private listener descriptor. Binary/PEM values in the wire file are base64.
+  No keys, leases or raw protected documents are emitted to logs or status.
+- After verified legacy startup with no unresolved shared locks or held-scope
+  legacy positions/orders, main calls the **actual concrete** provider and
+  private candidate constructor. Both independent runtime signatures,
+  signed current canonical recovery, approved TLS Kafka metadata and an
+  exact durable journal head still gate prepared state. No stage can fall back
+  into the held V1 book. Account-wide legacy lock-release overrides and
+  unscoped pending wallet replay are withheld during protected staging.
+- Even a successfully prepared lane is staged only: main does not bind a
+  V2 mutation listener, add V2 to public HTTP, grant real funding, or
+  change routing semantics. Before any later enable, preserve the hold
+  independently in deployment orchestration and never deploy an older
+  binary that does not obey it. Removing this file is not a V1 handback.
+
+The catalog check covers all ten listed Futures. Nine currently supported
+candidate lanes can be staged/recovered with independent synthetic proofs,
+and one failing recovery denies the whole proposed set (never partially
+exposes it). BI2X is listed as platform-feed/runtime pending, retains its
+existing platform feed/V1 behavior, and is **not** mapped onto external-USDT
+feed approval. Before live activation it must acquire its own verified path.
+Cross/Market/general exit coverage is not extended by this wiring.
