@@ -39,26 +39,45 @@ func (c OwnedCancelRequest) Valid() bool {
 	return "cancel-v2-"+ownedDigest(id) == cm.EffectID && c.CommandDigest == ownedDigest(cmd)
 }
 
+// OwnedCancelReceipt is the wallet business receipt. Generation and
+// the digest are intentionally bound in the outer canonical audit envelope,
+// not repeated inside this distinct response shape.
+type OwnedCancelReceipt struct {
+	EffectID           string `json:"effectId"`
+	Kind               string `json:"kind"`
+	Symbol             string `json:"symbol"`
+	EvidenceID         string `json:"evidenceId,omitempty"`
+	IncidentID         string `json:"incidentId,omitempty"`
+	WindowID           string `json:"windowId,omitempty"`
+	Version            int64  `json:"version"`
+	Replayed           bool   `json:"replayed"`
+	Status             string `json:"status"`
+	RevenueRaw         int64  `json:"revenueRaw"`
+	RecoveredProfitRaw int64  `json:"recoveredProfitRaw"`
+	TreasuryRaw        int64  `json:"treasuryRaw"`
+	UnfundedRaw        int64  `json:"unfundedRaw"`
+}
+
 type OwnedCancelResult struct {
-	ReleaseRef            string  `json:"releaseRef"`
-	Account               string  `json:"account"`
-	OrderID               string  `json:"orderId"`
-	IntentID              string  `json:"intentId"`
-	ConsentDigest         string  `json:"consentDigest"`
-	CommandDigest         string  `json:"commandDigest"`
-	ReleaseEpoch          int64   `json:"releaseEpoch"`
-	WriterGeneration      int64   `json:"writerGeneration"`
-	Receipt               Receipt `json:"receipt"`
-	QtyRaw                int64   `json:"qtyRaw"`
-	FilledBeforeRaw       int64   `json:"filledBeforeRaw"`
-	FilledAfterRaw        int64   `json:"filledAfterRaw"`
-	OpenHoldBeforeRaw     int64   `json:"openHoldBeforeRaw"`
-	OpenHoldAfterRaw      int64   `json:"openHoldAfterRaw"`
-	ReleasedRaw           int64   `json:"releasedRaw"`
-	PositionHoldBeforeRaw int64   `json:"positionHoldBeforeRaw"`
-	PositionHoldAfterRaw  int64   `json:"positionHoldAfterRaw"`
-	WalletTotalBeforeRaw  int64   `json:"walletTotalBeforeRaw"`
-	WalletTotalAfterRaw   int64   `json:"walletTotalAfterRaw"`
+	ReleaseRef            string             `json:"releaseRef"`
+	Account               string             `json:"account"`
+	OrderID               string             `json:"orderId"`
+	IntentID              string             `json:"intentId"`
+	ConsentDigest         string             `json:"consentDigest"`
+	CommandDigest         string             `json:"commandDigest"`
+	ReleaseEpoch          int64              `json:"releaseEpoch"`
+	WriterGeneration      int64              `json:"writerGeneration"`
+	Receipt               OwnedCancelReceipt `json:"receipt"`
+	QtyRaw                int64              `json:"qtyRaw"`
+	FilledBeforeRaw       int64              `json:"filledBeforeRaw"`
+	FilledAfterRaw        int64              `json:"filledAfterRaw"`
+	OpenHoldBeforeRaw     int64              `json:"openHoldBeforeRaw"`
+	OpenHoldAfterRaw      int64              `json:"openHoldAfterRaw"`
+	ReleasedRaw           int64              `json:"releasedRaw"`
+	PositionHoldBeforeRaw int64              `json:"positionHoldBeforeRaw"`
+	PositionHoldAfterRaw  int64              `json:"positionHoldAfterRaw"`
+	WalletTotalBeforeRaw  int64              `json:"walletTotalBeforeRaw"`
+	WalletTotalAfterRaw   int64              `json:"walletTotalAfterRaw"`
 }
 
 func (v OwnedCancelResult) ValidFor(in OwnedCancelRequest, current int64) bool {
@@ -68,7 +87,6 @@ func (v OwnedCancelResult) ValidFor(in OwnedCancelRequest, current int64) bool {
 		v.WriterGeneration > 0 && v.WriterGeneration <= current && (r.Replayed || v.WriterGeneration == current) &&
 		r.EffectID == c.EffectID && r.Symbol == c.Symbol && r.Kind == "cancel" && r.Version == c.ExpectedVersion+1 && r.Status == "applied" &&
 		r.EvidenceID == "" && r.IncidentID == "" && r.WindowID == "" && r.RevenueRaw == 0 && r.RecoveredProfitRaw == 0 && r.TreasuryRaw == 0 && r.UnfundedRaw == 0 &&
-		r.CommandDigest == in.CommandDigest && r.WriterEpoch == v.WriterGeneration &&
 		v.QtyRaw > 0 && v.FilledBeforeRaw >= 0 && v.FilledBeforeRaw < v.QtyRaw && v.FilledBeforeRaw == v.FilledAfterRaw &&
 		v.OpenHoldBeforeRaw > 0 && v.OpenHoldAfterRaw == 0 && v.ReleasedRaw == v.OpenHoldBeforeRaw && v.PositionHoldBeforeRaw >= 0 &&
 		v.PositionHoldBeforeRaw == v.PositionHoldAfterRaw && v.WalletTotalBeforeRaw == v.WalletTotalAfterRaw &&
@@ -143,7 +161,7 @@ func IsOwnedCancelDenied(e error) bool {
 func (v OwnedCancelResult) ValidFresh(in OwnedCancelRequest, current int64) bool {
 	return in.Valid() && v.ReleaseRef == in.ReleaseRef && v.ReleaseEpoch == in.ReleaseEpoch && v.Account == in.Command.UserID &&
 		v.OrderID == in.Command.OrderID && v.IntentID == in.IntentID && v.ConsentDigest == in.ConsentDigest && v.CommandDigest == in.CommandDigest &&
-		v.WriterGeneration == current && v.Receipt == (Receipt{}) && v.QtyRaw > 0 && v.FilledBeforeRaw >= 0 && v.FilledBeforeRaw < v.QtyRaw &&
+		v.WriterGeneration == current && v.Receipt == (OwnedCancelReceipt{}) && v.QtyRaw > 0 && v.FilledBeforeRaw >= 0 && v.FilledBeforeRaw < v.QtyRaw &&
 		v.FilledBeforeRaw == v.FilledAfterRaw && v.OpenHoldBeforeRaw > 0 && v.OpenHoldBeforeRaw == v.OpenHoldAfterRaw && v.ReleasedRaw == 0 &&
 		v.PositionHoldBeforeRaw >= 0 && v.PositionHoldBeforeRaw == v.PositionHoldAfterRaw && v.WalletTotalBeforeRaw == v.WalletTotalAfterRaw &&
 		v.WalletTotalBeforeRaw >= v.OpenHoldBeforeRaw && v.WalletTotalBeforeRaw-v.OpenHoldBeforeRaw >= v.PositionHoldBeforeRaw

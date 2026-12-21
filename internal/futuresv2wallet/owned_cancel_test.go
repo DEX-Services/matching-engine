@@ -41,8 +41,8 @@ func TestOwnedCancelPrivateTLSExactAuditAndAuthoritativeDenial(t *testing.T) {
 			}
 			out.OpenHoldAfterRaw = 0
 			out.ReleasedRaw = 22e6
-			out.Receipt = Receipt{EffectID: in.Command.EffectID, Kind: "cancel", Symbol: in.Command.Symbol, Status: "applied", Version: 3,
-				CommandDigest: in.CommandDigest, WriterEpoch: 6, Replayed: r.URL.Path == OwnedCancelResolvePath}
+			out.Receipt = OwnedCancelReceipt{EffectID: in.Command.EffectID, Kind: "cancel", Symbol: in.Command.Symbol, Status: "applied", Version: 3,
+				Replayed: r.URL.Path == OwnedCancelResolvePath}
 		}
 		if mode.Load() == 2 {
 			out.PositionHoldAfterRaw--

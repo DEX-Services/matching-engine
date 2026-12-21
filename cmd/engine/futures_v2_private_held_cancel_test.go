@@ -82,8 +82,7 @@ func exactCancelFixture(t *testing.T) (futuresV2Scope, wallet.Lease, wallet.Owne
 	v := fresh
 	v.OpenHoldAfterRaw = 0
 	v.ReleasedRaw = fresh.OpenHoldBeforeRaw
-	v.Receipt = wallet.Receipt{EffectID: in.Command.EffectID, Kind: "cancel", Symbol: s.Symbol, Status: "applied", Version: 3,
-		CommandDigest: in.CommandDigest, WriterEpoch: s.Epoch}
+	v.Receipt = wallet.OwnedCancelReceipt{EffectID: in.Command.EffectID, Kind: "cancel", Symbol: s.Symbol, Status: "applied", Version: 3}
 	return s, l, in, &exactCancelTestBook{order: &models.Order{ID: id, AccountID: r.Account, Symbol: s.Symbol, Market: models.Futures,
 			Quantity: fp.Fixed(fresh.QtyRaw), Filled: fp.Fixed(fresh.FilledBeforeRaw), Status: models.StatusPartiallyFilled}},
 		&exactCancelTestAuthority{fresh: fresh, settled: v}
