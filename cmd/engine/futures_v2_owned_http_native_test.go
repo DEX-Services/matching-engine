@@ -179,7 +179,7 @@ func (l *nativeHeldOrderLane) Dispatch(ctx context.Context, s futuresV2Scope, r 
 	if e != nil {
 		return out, e
 	}
-	if l.cfg.Phase == "private" {
+	if l.cfg.Phase == "private" || l.cfg.Phase == "private-cancel" {
 		in := wallet.OwnedOrderResolveRequest{Symbol: s.Symbol, Account: r.Account, ClientID: r.ClientID,
 			Side: en.Command.Side, LimitPriceRaw: int64(r.Price), QtyRaw: int64(r.Qty), Leverage: int64(r.Leverage)}
 		resolved, e := l.authority.ResolveOpening(ctx, l.lease, ticket, in)
@@ -305,15 +305,15 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 		}
 		return result
 	}
-	if cfg.Phase != "private" {
+	if cfg.Phase != "private" && cfg.Phase != "private-cancel" {
 		send(cfg.Maker, "", cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
 		send(cfg.Maker, engineSecret, "", cfg.Maker.Command.UserID, http.StatusForbidden)
 		send(cfg.Maker, engineSecret, cfg.Taker.Ticket, cfg.Maker.Command.UserID, http.StatusForbidden)
 		send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Taker.Command.UserID, http.StatusForbidden)
 	}
 	var maker, taker OrderResponse
-	if cfg.Phase == "private" {
-		maker, taker = nativePrivateHeldTLSRoundtrip(t, ctx, cfg, d, l)
+	if cfg.Phase == "private" || cfg.Phase == "private-cancel" {
+		maker, taker = nativePrivateHeldTLSRoundtrip(t, ctx, dir, cfg, d, l)
 	} else {
 		maker = send(cfg.Maker, engineSecret, cfg.Maker.Ticket, cfg.Maker.Command.UserID, http.StatusOK)
 		taker = send(cfg.Taker, engineSecret, cfg.Taker.Ticket, cfg.Taker.Command.UserID, http.StatusOK)
@@ -321,10 +321,13 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	resting := l.book.AllOrders()
+	expectedRemainder := len(resting) == 1 && resting[0].ID == maker.OrderID && resting[0].Filled == fp.Fixed(cfg.Taker.Command.QtyRaw)
+	if cfg.Phase == "private-cancel" {
+		expectedRemainder = len(resting) == 0
+	}
 	if v1.Load() != 0 || maker.OrderID != cfg.Maker.Command.OrderID || maker.Status != string(models.StatusOpen) ||
 		taker.OrderID != cfg.Taker.Command.OrderID || taker.Status != string(models.StatusFilled) || len(taker.TradeIDs) != 1 ||
-		taker.TradeIDs[0] != l.gate.candidate.TradeID || len(resting) != 1 || resting[0].ID != maker.OrderID ||
-		resting[0].Filled != fp.Fixed(cfg.Taker.Command.QtyRaw) || l.gate.proof.EffectID == "" {
+		taker.TradeIDs[0] != l.gate.candidate.TradeID || !expectedRemainder || l.gate.proof.EffectID == "" {
 		t.Fatal("real authenticated held-route match did not settle once through the actual wallet")
 	}
 	raw, e := json.Marshal(l.gate.proof)
@@ -342,13 +345,14 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 	t.Log("actual loopback POST /order, engine service auth + issuer ticket, held market (no V1 fallback), one native Book fill, one canonical committed wallet/outbox and terminal placement seal")
 }
 
-func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedTransportProbePlan, d *futuresV2OrderDispatch, l *nativeHeldOrderLane) (OrderResponse, OrderResponse) {
+func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, dir string, cfg ownedTransportProbePlan, d *futuresV2OrderDispatch, l *nativeHeldOrderLane) (OrderResponse, OrderResponse) {
 	t.Helper()
 	ca, peer, pin, serverCert, serverPin := privateHeldTestCertificate(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
 	observed := make(chan futuresV2Outcome, 4)
-	s := httptest.NewUnstartedServer(standardV2PrivateHeldOrderHTTP(d, pin, map[string]standardV2PrivateHeldLane{l.scope.Symbol: {
+	mux := http.NewServeMux()
+	mux.HandleFunc(standardV2PrivateHeldOrderPath, standardV2PrivateHeldOrderHTTP(d, pin, map[string]standardV2PrivateHeldLane{l.scope.Symbol: {
 		Epoch: cfg.ReleaseEpoch, Submit: func(c context.Context, scope futuresV2Scope, r futuresV2Request, proof string) (futuresV2Outcome, error) {
 			// Native-only adaptor: actual wallet resolver and SQL admission run
 			// in Dispatch, where the fixture independently checks preknown terms.
@@ -359,6 +363,24 @@ func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedT
 			return out, e
 		},
 	}}))
+	cancelObserved := make(chan wallet.OwnedCancelResult, 4)
+	if cfg.Phase == "private-cancel" {
+		mux.HandleFunc(standardV2PrivateHeldCancelPath, standardV2PrivateHeldCancelHTTP(d, pin, map[string]standardV2PrivateCancelLane{l.scope.Symbol: {
+			Epoch: cfg.ReleaseEpoch, Cancel: func(c context.Context, scope futuresV2Scope, in wallet.OwnedCancelRequest) (wallet.OwnedCancelResult, error) {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				if l.blocked {
+					return wallet.OwnedCancelResult{}, errV2LaneAuthority
+				}
+				out, e := applyPrivateOwnedCancel(c, scope, in, l.book, l.authority, l.lease, func() error { return l.AssertCurrent(c, scope) }, func() error { l.blocked = true; return wallet.ErrUnknown })
+				if e == nil {
+					cancelObserved <- out
+				}
+				return out, e
+			},
+		}}))
+	}
+	s := httptest.NewUnstartedServer(mux)
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
 	driver := os.Getenv("BITDX_HELD_BACKEND_PROBE")
 	if driver != "" {
@@ -374,6 +396,9 @@ func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedT
 		b, bOK := <-observed
 		if !aOK || !bOK || len(observed) != 0 {
 			t.Fatal("backend HTTP did not produce exactly two matcher admissions")
+		}
+		if cfg.Phase == "private-cancel" {
+			runNativeBackendHeldCancelRoundtrip(t, ctx, driver, dir, s.URL, ca, peer, pin, serverPin, cfg, cancelObserved, l.book)
 		}
 		t.Log("actual normal backend authenticated Trade HTTP and pinned outbound client reached private gateway mTLS identity and held path, canonical wallet resolver/admit, Book fill, audited wallet commit and terminal placement seal")
 		return OrderResponse{OrderID: a.OrderID, Status: string(a.Status), TradeIDs: a.TradeIDs}, OrderResponse{OrderID: b.OrderID, Status: string(b.Status), TradeIDs: b.TradeIDs}
@@ -467,4 +492,111 @@ func runNativeBackendHeldDriver(t *testing.T, ctx context.Context, driver, origi
 		t.Fatalf("native normal Trade HTTP driver failed: %v\n%s", e, out)
 	}
 	t.Logf("native backend HTTP result: %s", out)
+}
+
+func waitNativeCancelFile(t *testing.T, ctx context.Context, dir, n string) []byte {
+	t.Helper()
+	path := filepath.Join(dir, n)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if _, e := os.Lstat(path); e == nil {
+			return walletBookPrivateFile(t, dir, n)
+		} else if !errors.Is(e, os.ErrNotExist) {
+			t.Fatal(e)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("native cancel synchronization did not receive %s: %v", n, ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+func runNativeBackendHeldCancelRoundtrip(t *testing.T, ctx context.Context, driver, exchange, origin string, ca *x509.Certificate, peer tls.Certificate,
+	gateway, server standardV2PrivateGatewayIdentity, cfg ownedTransportProbePlan, cancelObserved <-chan wallet.OwnedCancelResult, book *matching.Engine) {
+	t.Helper()
+	write := func(d, n string, b []byte) {
+		t.Helper()
+		p := filepath.Join(d, n)
+		tmp := p + ".next"
+		if e := os.WriteFile(tmp, b, 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e := os.Rename(tmp, p); e != nil {
+			t.Fatal(e)
+		}
+	}
+	before, ok := book.OrderByID(cfg.Maker.Command.OrderID)
+	if !ok || before.Status != models.StatusPartiallyFilled || int64(before.Filled) != cfg.Taker.Command.QtyRaw {
+		t.Fatal("cancel fixture lacks the actual partially filled remainder")
+	}
+	write(exchange, "cancel-after-fill", []byte(before.ID))
+	var in wallet.OwnedCancelRequest
+	raw := waitNativeCancelFile(t, ctx, exchange, "cancel-native-plan.json")
+	if !strictNativeCancelPlan(raw, &in) || in.Command.OrderID != before.ID || in.Command.UserID != before.AccountID || in.Command.ExpectedVersion != 2 {
+		t.Fatal("wrong canonical cancel handoff plan")
+	}
+	dir, e := os.MkdirTemp("/tmp", "bitdx-v2-wallet-interop-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	write(dir, "marker", []byte("BITDX_STANDARD_HELD_CANCEL_BACKEND_INTEROP_V1\n"))
+	write(dir, "matcher-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
+	write(dir, "gateway-cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: peer.Certificate[0]}))
+	key, e := x509.MarshalPKCS8PrivateKey(peer.PrivateKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	write(dir, "gateway-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	b, e := json.Marshal(map[string]any{"origin": origin, "matcherURI": server.URI, "matcherServerName": "127.0.0.1",
+		"matcherPin": server.PublicKeyDigest, "gatewayURI": gateway.URI, "gatewayPin": gateway.PublicKeyDigest,
+		"releaseRef": in.ReleaseRef, "releaseEpoch": in.ReleaseEpoch, "symbol": in.Command.Symbol, "account": in.Command.UserID, "orderId": in.Command.OrderID,
+		"orderVersion": in.Command.ExpectedVersion, "intentId": in.IntentID, "consentDigest": in.ConsentDigest, "expectedFilled": before.Filled.String()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	write(dir, "held-cancel-backend-probe.json", b)
+	run := func() {
+		cmd := exec.CommandContext(ctx, driver, "-test.run", "^TestNativeStandardBackendToPrivateHeldCancel$", "-test.v")
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "PATH=" + os.Getenv("PATH"), "BITDX_HELD_BACKEND_CANCEL_FIXTURE_DIR=" + dir}
+		raw, e := cmd.CombinedOutput()
+		if e != nil || !strings.Contains(string(raw), "--- PASS: TestNativeStandardBackendToPrivateHeldCancel") {
+			t.Fatalf("native normal Cancel HTTP driver failed: %v\n%s", e, raw)
+		}
+		t.Logf("native backend Cancel HTTP: %s", raw)
+	}
+	read := func() wallet.OwnedCancelResult {
+		select {
+		case a := <-cancelObserved:
+			return a
+		case <-ctx.Done():
+			t.Fatal("native gateway did not deliver a durable cancel receipt")
+			return wallet.OwnedCancelResult{}
+		}
+	}
+	run()
+	first := read()
+	if first.Receipt.Replayed || first.FilledAfterRaw != int64(before.Filled) || first.ReleasedRaw <= 0 {
+		t.Fatal("wrong first terminal cancel for held partial order")
+	}
+	if _, ok := book.OrderByID(before.ID); ok {
+		t.Fatal("confirmed canceled remainder stayed in the native Book")
+	}
+	write(exchange, "cancel-first-confirmed", []byte(first.Receipt.EffectID))
+	waitNativeCancelFile(t, ctx, exchange, "cancel-ready-replay")
+	run()
+	next := read()
+	if !next.Receipt.Replayed || !sameV2CancelReceipt(first, next) {
+		t.Fatal("cold replay did not return same immutable cancel receipt")
+	}
+	if _, ok := book.OrderByID(before.ID); ok {
+		t.Fatal("cold replay recreated a canceled Book order")
+	}
+	t.Log("actual normal backend cancel HTTP through pinned matcher and native wallet confirmed the same partial-order receipt after cold PostgreSQL restart")
+}
+
+func strictNativeCancelPlan(raw []byte, out *wallet.OwnedCancelRequest) bool {
+	return standardV2PreflightDecode(raw, out) == nil && out.Valid()
 }

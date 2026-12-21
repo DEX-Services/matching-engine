@@ -133,3 +133,22 @@ runtime is independently established. Dedicated private listener/composer,
 owned cancellation, funded normal exits, signed evidence/receiver and actual
 live custody remain separate preconditions, not automatic effects of this
 commit.
+
+### Private held cancellation
+
+The separate `POST /internal/v2/futures/held/cancel` route requires the same
+independently pinned gateway client mTLS peer, an exact recovered held scope,
+and independently staged owner/version consent. It accepts only the original
+immutable cancellation command plus release, intent and consent/command
+digests, never an opening ticket or legacy order ID.
+
+The matcher checks the exact wallet intent and custody preview with the
+dedicated read-only resolver, then uses the dedicated canonical cancel
+executor. The matcher confirms the immutable terminal result a second time
+before removing the identical remainder from its in-memory Book. A mismatch
+or unknown write leaves the Book fenced and does not trigger another effect,
+a local refund or V1 fallback. A terminal read for the same consent/effect
+returns the original receipt and preserves fills, positions and wallet
+principal. Production registration retains the exact current writer fence and
+requires a funded exit and independent delivery; having this cancel code does
+not mount a live listener or grant production credentials.

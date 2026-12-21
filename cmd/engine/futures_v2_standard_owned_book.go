@@ -211,6 +211,9 @@ func (b *standardV2OwnedBook) Dispatch(ctx context.Context, s futuresV2Scope, r 
 	case futuresV2Place:
 		return b.place(ctx, out)
 	case futuresV2Cancel, futuresV2Status:
+		if b.ownedAdmission != nil && r.Operation == futuresV2Cancel {
+			return out, errV2LaneAuthority
+		}
 		return b.owned(ctx, out)
 	default:
 		return out, errV2Conflict

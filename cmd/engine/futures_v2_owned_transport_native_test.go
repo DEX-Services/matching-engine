@@ -97,7 +97,7 @@ func TestStandardWalletOwnedTransportNativeProbe(t *testing.T) {
 	d.DisallowUnknownFields()
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || cfg.Symbol != dispatchSymbol ||
 		cfg.ReleaseEpoch != 11 || (cfg.Phase == "replay" && cfg.Epoch != 15) || (cfg.Phase != "replay" && cfg.Epoch != 14) ||
-		cfg.Phase != "prepare" && cfg.Phase != "seal" && cfg.Phase != "replay" && cfg.Phase != "order" && cfg.Phase != "private" {
+		cfg.Phase != "prepare" && cfg.Phase != "seal" && cfg.Phase != "replay" && cfg.Phase != "order" && cfg.Phase != "private" && cfg.Phase != "private-cancel" {
 		t.Fatal("invalid exact approved release/writer fixture")
 	}
 	u, e := url.Parse(cfg.Origin)
@@ -122,7 +122,7 @@ func TestStandardWalletOwnedTransportNativeProbe(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if cfg.Phase == "order" || cfg.Phase == "private" {
+	if cfg.Phase == "order" || cfg.Phase == "private" || cfg.Phase == "private-cancel" {
 		nativeOwnedViaAuthenticatedOrder(t, ctx, dir, cfg, c, a, lease)
 		return
 	}
