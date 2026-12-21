@@ -1,0 +1,98 @@
+package futuresv2wallet
+
+import (
+	"context"
+	"crypto/ed25519"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	BI2XHeldSymbol       = "BI2X-BI2XUSD"
+	BI2XHeldRecoveryPath = "/internal/v2/futures/bi2x/held/recovery"
+)
+
+// BI2XHeldRecoveryClient has no standard settlement client, transferable
+// Lease, Kafka provenance or write methods. Its only route is the separately
+// granted origin's exact held recovery path. Credentials are never returned.
+type BI2XHeldRecoveryClient struct {
+	target   string
+	http     *http.Client
+	identity Lease // private transport header fields; never a public standard Lease
+	expect   RecoveryExpectation
+}
+
+func (*BI2XHeldRecoveryClient) String() string     { return "private held BI2X recovery reader" }
+func (c *BI2XHeldRecoveryClient) GoString() string { return c.String() }
+
+type BI2XHeldRecoverySnapshot struct {
+	Symbol, Release, Writer, Checkpoint, Digest string
+	ReleaseEpoch, WriterGeneration, Sequence    int64
+	Orders                                      []RecoveryOrder
+	Positions                                   []RecoveryPosition
+	Effects                                     []RecoveryEffect
+	Outbox                                      []RecoveryEvent
+}
+
+func NewBI2XHeldRecoveryClient(cfg Config, spki string, generation int64, opaque, leaseDigest string, p RecoveryExpectation) (*BI2XHeldRecoveryClient, error) {
+	if cfg.Symbol != BI2XHeldSymbol || !writerID.MatchString(cfg.Writer) || generation < 1 ||
+		!leaseToken.MatchString(opaque) || !validRecoveryDigest(spki) || !validRecoveryExpectation(p) {
+		return nil, ErrAuthority
+	}
+	l := Lease{symbol: BI2XHeldSymbol, owner: cfg.Writer, epoch: generation, token: opaque}
+	if !l.MatchesCommitment(leaseDigest) {
+		return nil, ErrAuthority
+	}
+	u, h, e := privateAuthorityTransportWithPin(cfg, BI2XHeldRecoveryPath, spki)
+	if e != nil {
+		return nil, e
+	}
+	p.Signer = append(ed25519.PublicKey(nil), p.Signer...)
+	return &BI2XHeldRecoveryClient{target: u, http: h, identity: l, expect: p}, nil
+}
+func (c *BI2XHeldRecoveryClient) Close() {
+	if c != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+func (c *BI2XHeldRecoveryClient) Read(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
+	var z BI2XHeldRecoverySnapshot
+	if c == nil || ctx == nil {
+		return z, ErrAuthority
+	}
+	w, e := readRecoveryEnvelope(ctx, c.http, c.target, c.identity, c.expect)
+	if e != nil {
+		return z, e
+	}
+	s, e := verifyRecoverySnapshot(w, c.identity, c.expect, time.Now().UTC())
+	if e != nil {
+		return z, e
+	}
+	// Recovery-only scope cannot attest a BI2X close/cancel or an unrelated
+	// effect under the shared product. Even valid signatures do not widen it.
+	for _, o := range s.Orders {
+		if o.Leverage > 50 {
+			return z, ErrAuthority
+		}
+	}
+	for _, f := range s.Effects {
+		var prefix string
+		switch f.Kind {
+		case "reserve":
+			prefix = "reserve-v2-"
+		case "opening":
+			prefix = "book-"
+		default:
+			return z, ErrAuthority
+		}
+		if !strings.HasPrefix(f.ID, prefix) || !validRecoveryDigest(strings.TrimPrefix(f.ID, prefix)) {
+			return z, ErrAuthority
+		}
+	}
+	// Deliberately does not copy RecoverySnapshot's private publication seal.
+	return BI2XHeldRecoverySnapshot{Symbol: s.Symbol, Release: s.ReleaseRef, Writer: s.Writer, Checkpoint: s.CheckpointRef, Digest: s.SnapshotSHA256,
+		ReleaseEpoch: s.ReleaseEpoch, WriterGeneration: s.WriterGeneration, Sequence: s.Sequence, Orders: s.Orders, Positions: s.Positions,
+		Effects: s.Effects, Outbox: s.Outbox}, nil
+}

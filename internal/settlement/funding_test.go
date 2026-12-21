@@ -2,8 +2,11 @@ package settlement
 
 import (
 	"testing"
+	"time"
 
+	"github.com/dex/matching-engine/internal/config"
 	"github.com/dex/matching-engine/internal/fixedpoint"
+	"github.com/dex/matching-engine/internal/models"
 )
 
 func TestCurrentFundingRate_ZeroIndex_ReturnsZero(t *testing.T) {
@@ -73,5 +76,34 @@ func TestCurrentFundingRate_SamePriceBothSides_AlwaysZero(t *testing.T) {
 		if rate := CurrentFundingRate(price, price); !rate.IsZero() {
 			t.Fatalf("price=%s: expected zero rate when mark==index, got %s", p, rate)
 		}
+	}
+}
+
+// The current platform token is the only shipped Futures market with a
+// funding interval. An intentionally held market must not create even an
+// empty legacy funding effect or retry a pre-existing one.
+func TestLegacyFundingCannotEnterHeldFuturesBook(t *testing.T) {
+	const symbol = "BI2X-BI2XUSD"
+	cfg := config.NewInMemoryRegistry(&config.SymbolConfig{Symbol: symbol, Market: models.Futures, Active: true, FundingIntervalHours: 8})
+	f := NewFundingScheduler(nil, nil, cfg, nil, nil) // any attempted posting/mark lookup is an immediate test failure
+	f.Ready = func() bool { return true }
+	checked := 0
+	f.LegacyMarketAllowed = func(s string) bool {
+		if s != symbol {
+			t.Fatal("funding ownership checked on the wrong market")
+		}
+		checked++
+		return false
+	}
+	last := map[string]time.Time{}
+	f.tick(t.Context(), last)
+	if checked != 1 || len(f.pending) != 0 || len(last) != 0 {
+		t.Fatal("held market moved the funding schedule")
+	}
+	p := &pendingFunding{}
+	f.pending[symbol] = p
+	f.tick(t.Context(), last)
+	if checked != 3 || f.pending[symbol] != p || len(last) != 0 {
+		t.Fatal("held market replay altered pre-existing funding")
 	}
 }

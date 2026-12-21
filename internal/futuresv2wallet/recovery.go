@@ -130,13 +130,21 @@ func (c *Client) ReadRecovery(ctx context.Context, l Lease, p RecoveryExpectatio
 	if !ok {
 		return out, ErrAuthority
 	}
-	body, e := json.Marshal(recoveryRequest{Symbol: c.symbol, CheckpointRef: p.CheckpointRef, MinimumSequence: p.Sequence})
+	wire, e := readRecoveryEnvelope(ctx, c.http, base+RecoveryPath, l, p)
+	if e != nil {
+		return out, e
+	}
+	return verifyRecoverySnapshot(wire, l, p, time.Now().UTC())
+}
+
+func readRecoveryEnvelope(ctx context.Context, client *http.Client, path string, l Lease, p RecoveryExpectation) (out recoveryEnvelope, e error) {
+	body, e := json.Marshal(recoveryRequest{Symbol: l.symbol, CheckpointRef: p.CheckpointRef, MinimumSequence: p.Sequence})
 	if e != nil {
 		return out, ErrInvalid
 	}
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, base+RecoveryPath, bytes.NewReader(body))
+	req, e := http.NewRequestWithContext(ctx, http.MethodPost, path, bytes.NewReader(body))
 	if e != nil {
 		return out, ErrAuthority
 	}
@@ -145,7 +153,7 @@ func (c *Client) ReadRecovery(ctx context.Context, l Lease, p RecoveryExpectatio
 	req.Header.Set(WriterOwnerHeader, l.owner)
 	req.Header.Set(WriterEpochHeader, strconv.FormatInt(l.epoch, 10))
 	req.Header.Set(WriterTokenHeader, l.token)
-	res, e := c.http.Do(req)
+	res, e := client.Do(req)
 	if e != nil {
 		return out, ErrUnknown
 	}
@@ -162,7 +170,7 @@ func (c *Client) ReadRecovery(ctx context.Context, l Lease, p RecoveryExpectatio
 	if e != nil || len(raw) > maxRecoveryReply || !strictRecoveryJSON(raw, &wire) {
 		return out, ErrAuthority
 	}
-	return verifyRecoverySnapshot(wire, l, p, time.Now().UTC())
+	return wire, nil
 }
 
 // VerifyRecoveryBundle revalidates the exact independently signed and pinned

@@ -42,6 +42,18 @@ func NewHeldFuturesContracts(symbols []string) (HeldFuturesContracts, error) {
 	return h, nil
 }
 
+// WithBI2XReadOnlyHold adds only an exclusion, never grants a V2 lane.
+// Use only after verifying a separate protected operator hold; the regular
+// nine-contract approval list and futuresv2scope eligibility stay unchanged.
+func (h HeldFuturesContracts) WithBI2XReadOnlyHold() HeldFuturesContracts {
+	out := HeldFuturesContracts{keys: make(map[SymbolKey]struct{}, len(h.keys)+1)}
+	for key := range h.keys {
+		out.keys[key] = struct{}{}
+	}
+	out.keys[SymbolKey{"BI2X-BI2XUSD", models.Futures}] = struct{}{}
+	return out
+}
+
 // CheckLegacyBook is safe to call before any durable V1 order reservation.
 // It leaves ordinary symbol validation to the registry; an unknown but
 // unheld key does not become eligible just because this check succeeds.

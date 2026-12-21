@@ -57,14 +57,15 @@ func CurrentFundingRate(markPrice, indexPrice fixedpoint.Fixed) fixedpoint.Fixed
 // shorts on every registered futures market, based on the premium of mark
 // price over index (spot) price.
 type FundingScheduler struct {
-	futures    *FuturesSettlement
-	marketdata *marketdata.Service
-	symbols    *config.Registry
-	bus        *events.Bus
-	pool       *pgxpool.Pool
-	Ready      func() bool                // gate new snapshots until wallet and position recovery are proven
-	pending    map[string]*pendingFunding // owned by Run; retained across retries
-	log        *slog.Logger
+	futures             *FuturesSettlement
+	marketdata          *marketdata.Service
+	symbols             *config.Registry
+	bus                 *events.Bus
+	pool                *pgxpool.Pool
+	Ready               func() bool                // gate new snapshots until wallet and position recovery are proven
+	LegacyMarketAllowed func(string) bool          // immutable engine ownership gate; independent of the current quote or config
+	pending             map[string]*pendingFunding // owned by Run; retained across retries
+	log                 *slog.Logger
 }
 
 // NewFundingScheduler requires both durable storage and a live wallet bridge to pay.
@@ -152,7 +153,10 @@ func (f *FundingScheduler) loadLastRun(ctx context.Context) (map[string]time.Tim
 func (f *FundingScheduler) tick(ctx context.Context, last map[string]time.Time) {
 	// A lost acknowledgement must replay the original batch, including when
 	// the mark has since gone stale or the symbol config has been removed.
-	for _, p := range f.pending {
+	for symbol, p := range f.pending {
+		if f.LegacyMarketAllowed != nil && !f.LegacyMarketAllowed(symbol) {
+			continue // never replay or release a legacy market's effect during a protected handoff
+		}
 		f.post(ctx, last, p)
 	}
 	if f.Ready != nil && !f.Ready() {
@@ -160,7 +164,8 @@ func (f *FundingScheduler) tick(ctx context.Context, last map[string]time.Time) 
 		return
 	}
 	for _, cfg := range f.symbols.All() {
-		if cfg.Market != models.Futures || cfg.FundingIntervalHours <= 0 || f.pending[cfg.Symbol] != nil {
+		if cfg.Market != models.Futures || cfg.FundingIntervalHours <= 0 ||
+			(f.LegacyMarketAllowed != nil && !f.LegacyMarketAllowed(cfg.Symbol)) || f.pending[cfg.Symbol] != nil {
 			continue
 		}
 		prior := last[cfg.Symbol]

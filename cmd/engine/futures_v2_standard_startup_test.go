@@ -143,13 +143,18 @@ func startupTestPrivateClient(t *testing.T, s futuresV2Scope) (*wallet.Client, w
 
 func startupFixture(t *testing.T, symbols []string) (*matching.Registry, standardV2CandidateConfig, *startupProviderFixture, time.Time) {
 	t.Helper()
+	return startupFixtureRelease(t, symbols, "dry-run-release")
+}
+
+func startupFixtureRelease(t *testing.T, symbols []string, release string) (*matching.Registry, standardV2CandidateConfig, *startupProviderFixture, time.Time) {
+	t.Helper()
 	held, e := matching.NewHeldFuturesContracts(symbols)
 	if e != nil {
 		t.Fatal(e)
 	}
 	reg := matching.NewRegistryWithHeldFutures(nil, nil, nil, nil, held)
 	t.Cleanup(reg.StopAll)
-	cfg := standardV2CandidateConfig{Mode: "prepare", HostRef: "single-fixture-matcher", Release: "dry-run-release"}
+	cfg := standardV2CandidateConfig{Mode: "prepare", HostRef: "single-fixture-matcher", Release: release}
 	provider := &startupProviderFixture{t: t, authorities: map[string]*startupAuthorityFixture{}}
 	holdApproval := "dry-run-operator-approval"
 	cfg.HoldInventoryJSON, _ = json.Marshal(standardV2PreflightHolds{Version: 1, HostRef: cfg.HostRef, Release: cfg.Release,
@@ -163,6 +168,7 @@ func startupFixture(t *testing.T, symbols []string) (*matching.Registry, standar
 		f.pins.HoldsDigest = standardV2PreflightDigest(cfg.HoldInventoryJSON)
 		tail := f.chain[1].State
 		tail.Symbol = symbol
+		tail.Release = release
 		tail.ObservedUnix = now.Unix() - 7
 		tail.ExpiresUnix = now.Unix() + 60
 		tail.Locks.V2PendingLiabilityRaw = 0
@@ -196,6 +202,7 @@ func startupFixture(t *testing.T, symbols []string) (*matching.Registry, standar
 		tail.CustodyDigest = standardV2PreflightDigest(raw)
 		base := f.chain[0].State
 		base.Symbol = symbol
+		base.Release = release
 		base.ObservedUnix = now.Unix() - 8
 		base.LeaseIdentityDigest = tail.LeaseIdentityDigest
 		tail.PreviousDigest = standardV2DryRunDigest(base)

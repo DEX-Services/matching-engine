@@ -24,6 +24,7 @@ const standardV2OperatorDirectory = "/etc/bitdx/futures-v2"
 const standardV2OperatorAnchor = "hold.json"
 const standardV2OperatorManifest = "candidate.json"
 const standardV2OperatorFeed = "platform-feed.json"
+const standardV2OperatorBI2XHeldFile = "bi2x-held-wallet.json"
 
 var errV2OperatorProvision = errors.New("protected Futures V2 operator provisioning unavailable")
 
@@ -32,6 +33,7 @@ type standardV2OperatorHold struct {
 	HostRef, Release                    string
 	Symbols                             []string
 	CandidateSHA256, PlatformFeedSHA256 string
+	BI2XHeldWalletSHA256                string `json:",omitempty"`
 }
 
 type standardV2OperatorTLS struct {
@@ -73,6 +75,7 @@ type standardV2ProductionProvision struct {
 	provider *standardV2SignedRuntimeProvider
 	listener standardV2PrivateListenerConfig
 	platform *standardV2PlatformFeed
+	bi2xHeld *standardV2BI2XHeldStage
 }
 
 func (*standardV2ProductionProvision) String() string {
@@ -86,6 +89,7 @@ func (*standardV2ProductionProvision) MarshalJSON() ([]byte, error) {
 func (p *standardV2ProductionProvision) close() {
 	if p != nil {
 		p.platform.close()
+		p.bi2xHeld.close()
 	}
 	if p != nil && p.provider != nil {
 		for _, l := range p.provider.Lanes {
@@ -148,6 +152,23 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 		if e != nil {
 			return nil, e
 		}
+	}
+	if h.BI2XHeldWalletSHA256 != "" {
+		var wire standardV2OperatorBI2XHeld
+		f, e := readProtectedV2OperatorFile(root, standardV2OperatorBI2XHeldFile, owner, 128<<10, true)
+		if e != nil || p.platform == nil || len(h.Symbols) != 9 ||
+			!validStandardV2Digest(h.CandidateSHA256) || !validStandardV2Digest(h.BI2XHeldWalletSHA256) ||
+			subtle.ConstantTimeCompare([]byte(h.BI2XHeldWalletSHA256), []byte(standardV2PreflightDigest(f))) != 1 ||
+			standardV2PreflightDecode(f, &wire) != nil || !wire.Wallet.valid() {
+			p.close()
+			return nil, errV2OperatorProvision
+		}
+		p.bi2xHeld, e = newStandardV2BI2XHeldStage(wire, h)
+		if e != nil {
+			p.close()
+			return nil, e
+		}
+		p.hold = p.hold.WithBI2XReadOnlyHold()
 	}
 	if h.CandidateSHA256 == "" {
 		// Explicit durable hold-only policy permits safe legacy maintenance
@@ -241,6 +262,12 @@ func (p *standardV2ProductionProvision) load(h standardV2OperatorHold, wire stan
 			ApprovalRef: pins.DryRun.ApprovalRef, LeaseIdentityDigest: x.LeaseIdentityDigest}
 	}
 	for _, raw := range wire.Lanes {
+		if p.bi2xHeld != nil && (raw.Recovery.ReleaseEpoch != p.bi2xHeld.releaseEpoch ||
+			raw.Wallet.ClientURI == p.bi2xHeld.writerURI || raw.Journal.ClientURI == p.bi2xHeld.writerURI ||
+			raw.Observer.ClientURI == p.bi2xHeld.writerURI || l.Gateway.URI == p.bi2xHeld.writerURI ||
+			l.CloseGateway.URI == p.bi2xHeld.writerURI || l.ServerURI == p.bi2xHeld.writerURI) {
+			return errV2OperatorProvision
+		}
 		symbol := raw.Pins.Symbol
 		req, ok := approved[symbol]
 		if !ok {
@@ -343,6 +370,10 @@ func standardV2StagingInventory(reg *matching.Registry, staged *standardV2Candid
 }
 
 func standardV2StagingInventoryWithPlatform(reg *matching.Registry, staged *standardV2CandidateService, platform string) []standardV2StageEntry {
+	return standardV2StagingInventoryWithBI2X(reg, staged, platform, nil)
+}
+
+func standardV2StagingInventoryWithBI2X(reg *matching.Registry, staged *standardV2CandidateService, platform string, native *standardV2BI2XHeldRecovered) []standardV2StageEntry {
 	var out []standardV2StageEntry
 	for _, m := range currentMarkets {
 		if m.market != models.Futures {
@@ -357,6 +388,11 @@ func standardV2StagingInventoryWithPlatform(reg *matching.Registry, staged *stan
 			row.Feed = platform
 			if platform == "EXACT_NATIVE_FEED_OBSERVED" {
 				row.State = "PLATFORM_WALLET_RUNTIME_PENDING"
+				if native != nil && native.snapshot.Symbol == m.symbol && native.book != nil &&
+					sameStandardStagedRelease(staged, native.snapshot.Release) &&
+					reg != nil && errors.Is(reg.CheckLegacyBook(m.symbol, m.market), matching.ErrFuturesBookHeld) {
+					row.State = "PLATFORM_HELD_OPENING_RECOVERY_STAGED"
+				}
 			}
 		case reg != nil && errors.Is(reg.CheckLegacyBook(m.symbol, m.market), matching.ErrFuturesBookHeld):
 			row.State = "V1_HELD_V2_NOT_STAGED"
@@ -369,6 +405,22 @@ func standardV2StagingInventoryWithPlatform(reg *matching.Registry, staged *stan
 		out = append(out, row)
 	}
 	return out
+}
+
+func sameStandardStagedRelease(staged *standardV2CandidateService, release string) bool {
+	if staged == nil || staged.startup == nil || staged.startup.dispatch == nil || release == "" {
+		return false
+	}
+	lanes := staged.startup.dispatch.lanes
+	if len(lanes) != 9 {
+		return false
+	}
+	for symbol, lane := range lanes {
+		if !futuresv2scope.EligibleContract(symbol) || lane.scope.Symbol != symbol || lane.scope.Release != release {
+			return false
+		}
+	}
+	return true
 }
 
 // Covers all Futures only if the exact catalog is represented once and
@@ -385,10 +437,14 @@ func standardV2AllFuturesStaged(rows []standardV2StageEntry) bool {
 		return false
 	}
 	for _, row := range rows {
-		if !want[row.Symbol] || row.State != "STAGED_ONLY" {
+		if !want[row.Symbol] {
 			return false
 		}
-		if row.Symbol == standardV2BI2XContract && row.Feed != "EXACT_NATIVE_FEED_OBSERVED" {
+		if row.Symbol == standardV2BI2XContract {
+			if row.State != "PLATFORM_HELD_OPENING_RECOVERY_STAGED" || row.Feed != "EXACT_NATIVE_FEED_OBSERVED" {
+				return false
+			}
+		} else if row.State != "STAGED_ONLY" {
 			return false
 		}
 		delete(want, row.Symbol)

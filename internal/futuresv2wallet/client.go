@@ -120,6 +120,13 @@ func NewClient(cfg Config) (*Client, error) {
 // A common pinned, no-redirect transport, not a common capability. The
 // settlement/wallet writer and publisher types issue entirely distinct requests.
 func privateAuthorityTransport(cfg Config, path string) (string, *http.Client, error) {
+	return privateAuthorityTransportWithPin(cfg, path, "")
+}
+
+func privateAuthorityTransportWithPin(cfg Config, path string, spkiSHA256 string) (string, *http.Client, error) {
+	if spkiSHA256 != "" && !validRecoveryDigest(spkiSHA256) {
+		return "", nil, ErrAuthority
+	}
 	u, err := url.Parse(cfg.Origin)
 	if err != nil || u == nil || u.Scheme != "https" || u.Hostname() == "" ||
 		u.Hostname() != cfg.ServerName || strings.HasSuffix(cfg.ServerName, ".") ||
@@ -156,6 +163,12 @@ func privateAuthorityTransport(cfg Config, path string) (string, *http.Client, e
 			VerifyConnection: func(cs tls.ConnectionState) error {
 				if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 || !exactIdentity(cs.PeerCertificates[0], cfg.WalletURI) {
 					return ErrAuthority
+				}
+				if spkiSHA256 != "" {
+					pin := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+					if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(pin[:])), []byte(spkiSHA256)) != 1 {
+						return ErrAuthority
+					}
 				}
 				return nil
 			},

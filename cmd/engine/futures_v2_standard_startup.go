@@ -96,6 +96,9 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 	if cfg.Mode != "prepare" || provider == nil || !v2DispatchID.MatchString(cfg.HostRef) || !v2DispatchID.MatchString(cfg.Release) || len(cfg.Contracts) == 0 || len(cfg.Contracts) > 9 {
 		return denied, errV2LaneAuthority
 	}
+	// A separately protected BI2X recovery exclusion is not one of the
+	// standard eligibility grants and must not enter the owned dispatcher.
+	standardHeld := slices.DeleteFunc(legacy.HeldFuturesSymbols(), func(s string) bool { return s == standardV2BI2XContract })
 	contracts := make([]string, 0, len(cfg.Contracts))
 	requests := make(map[string]standardV2ProviderRequest, len(cfg.Contracts))
 	for _, item := range cfg.Contracts {
@@ -116,7 +119,7 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 		}
 		sortedHeld := append([]string(nil), held.HeldSymbols...)
 		sort.Strings(sortedHeld)
-		if !slices.Equal(sortedHeld, legacy.HeldFuturesSymbols()) {
+		if !slices.Equal(sortedHeld, standardHeld) {
 			return denied, errV2LaneAuthority
 		}
 		if _, dup := requests[p.Symbol]; dup {
@@ -145,7 +148,7 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 		contracts = append(contracts, p.Symbol)
 	}
 	sort.Strings(contracts)
-	if !slices.Equal(contracts, legacy.HeldFuturesSymbols()) {
+	if !slices.Equal(contracts, standardHeld) {
 		return denied, errV2LaneAuthority
 	}
 	run, stop := context.WithCancel(ctx)

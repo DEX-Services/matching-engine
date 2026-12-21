@@ -574,6 +574,7 @@ func main() {
 	go runMarkPriceTriggerSweep(ctx, reg, mdSvc, time.Second, func() bool { return recovery.ready.Load() && recovery.tradingOpen() })
 
 	fundingScheduler := settlement.NewFundingScheduler(futuresSettlement, mdSvc, symbolRegistry, bus, pgPool)
+	fundingScheduler.LegacyMarketAllowed = func(symbol string) bool { return reg.CheckLegacyBook(symbol, models.Futures) == nil }
 	fundingScheduler.Ready = func() bool {
 		return recovery.ready.Load() && recovery.verified.Load() && recovery.tradingOpen() && len(holds.List()) == 0
 	}
@@ -1509,7 +1510,17 @@ func main() {
 		// Do not bind the private mutation server before all required
 		// contracts, including the independently fed platform token, can
 		// pass the complete release and receipt-publisher gates.
-		coverage := standardV2StagingInventoryWithPlatform(reg, staged, v2Provision.platformState(ctx))
+		var bi2xHeld *standardV2BI2XHeldRecovered
+		if staged != nil && v2Provision.bi2xHeld != nil {
+			bi2xHeld, err = v2Provision.bi2xHeld.prepare(ctx, reg)
+			if err != nil {
+				slog.Error("BI2X shared-wallet recovery withheld; protected legacy hold remains")
+			}
+		}
+		if bi2xHeld != nil {
+			defer bi2xHeld.book.Stop()
+		}
+		coverage := standardV2StagingInventoryWithBI2X(reg, staged, v2Provision.platformState(ctx), bi2xHeld)
 		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", coverage, "all_contracts_staged", standardV2AllFuturesStaged(coverage))
 	}
 	if recoveryMgr != nil {
