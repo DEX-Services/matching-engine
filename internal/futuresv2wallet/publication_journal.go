@@ -180,15 +180,15 @@ func (c *PublicationJournalClient) RestoreEvent(s RecoverySnapshot, a Publicatio
 	var zero PublicationJournalEvent
 	if c == nil || s.publication == nil || c.stream != s.publication.stream || !s.publication.expiresAt.After(time.Now().UTC()) ||
 		a.DispatchNo < 1 || len(a.Exact) == 0 || len(a.Exact) > maxPublicationEvent || !validRecoveryDigest(a.EventHash) ||
-		ownedDigest(a.Exact) != a.EventHash || !strings.HasPrefix(a.EffectID, "book-") || !validRecoveryDigest(a.EffectID[5:]) {
+		ownedDigest(a.Exact) != a.EventHash || !recoveryID.MatchString(a.EffectID) {
 		return zero, ErrAuthority
 	}
 	var w publicationJournalWireEvent
 	if !strictRecoveryJSON(a.Exact, &w) || !exactOwnedKeys(a.Exact, "version", "kind", "releaseRef", "releaseEpoch", "symbol", "destination",
 		"effectId", "evidenceId", "tradeId", "candidateDigest", "walletCommandDigest", "executedAt", "walletWriter", "walletWriterEpoch") ||
-		w.Version != 1 || w.Kind != "owned-opening-receipt" || w.ReleaseRef != c.stream.ReleaseRef ||
+		w.Version != 1 || w.ReleaseRef != c.stream.ReleaseRef ||
 		w.ReleaseEpoch != c.stream.ReleaseEpoch || w.Symbol != c.stream.Symbol || w.Destination != c.destination || w.EffectID != a.EffectID ||
-		!validRecoveryDigest(w.CandidateDigest) || w.EvidenceID != "own-fill-"+w.CandidateDigest ||
+		!validRecoveryDigest(w.CandidateDigest) ||
 		!validRecoveryDigest(w.WalletCommandDigest) || !recoveryID.MatchString(w.TradeID) ||
 		!recoveryID.MatchString(w.WalletWriter) || w.WalletWriterEpoch < 1 {
 		return zero, ErrAuthority
@@ -196,8 +196,21 @@ func (c *PublicationJournalClient) RestoreEvent(s RecoverySnapshot, a Publicatio
 	if when, e := time.Parse(time.RFC3339Nano, w.ExecutedAt); e != nil || when.IsZero() || !strings.HasSuffix(w.ExecutedAt, "Z") {
 		return zero, ErrAuthority
 	}
+	kind, effectPrefix, evidencePrefix := "", "", ""
+	switch w.Kind {
+	case "owned-opening-receipt":
+		kind, effectPrefix, evidencePrefix = "opening", "book-", "own-fill-"
+	case "owned-closing-receipt":
+		kind, effectPrefix, evidencePrefix = "closing", "close-", "approved-close-"
+	default:
+		return zero, ErrAuthority
+	}
+	if suffix, ok := strings.CutPrefix(w.EffectID, effectPrefix); !ok || !validRecoveryDigest(suffix) ||
+		w.EvidenceID != evidencePrefix+w.CandidateDigest {
+		return zero, ErrAuthority
+	}
 	r := PublicationReference{Stream: c.stream, EffectID: w.EffectID, TradeID: w.TradeID, CandidateSHA256: w.CandidateDigest,
-		CommandSHA256: w.WalletCommandDigest, Kind: "opening"}
+		CommandSHA256: w.WalletCommandDigest, Kind: kind}
 	for _, candidate := range s.publication.refs {
 		if r == candidate {
 			a.Exact = bytes.Clone(a.Exact)

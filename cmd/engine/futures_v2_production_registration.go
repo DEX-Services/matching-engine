@@ -124,11 +124,11 @@ type standardV2RuntimeLane struct {
 	PinnedRecovery  wallet.RecoveryExpectation
 	Pins            standardV2RuntimePins
 	Evidence        *standardV2PrivateRuntimeEvidence
-	Authority       standardV2OwnedBookAuthority
 	Client          *wallet.Client
 	Lease           wallet.Lease
 	KafkaTarget     wallet.SecureKafkaTarget
 	KafkaCredential wallet.SecureKafkaCredentials
+	Delivery        *standardV2ReleaseDeliveryConfig
 	Close           func()
 }
 
@@ -148,16 +148,13 @@ func (p *standardV2SignedRuntimeProvider) OpenApprovedLane(ctx context.Context, 
 	out.Client = l.Client
 	t := l.KafkaTarget
 	k := l.Pins
-	if !ok || l.Close == nil || l.Evidence == nil || l.Authority == nil || l.Client == nil ||
+	if !ok || l.Close == nil || l.Evidence == nil || l.Client == nil ||
 		!k.valid(req) || !l.Evidence.client.MatchesBinding(req.Scope.Symbol, req.Scope.Writer) ||
 		!l.Evidence.lease.Matches(req.Scope.Symbol, req.Scope.Writer, req.Scope.Epoch) ||
 		!l.Evidence.lease.MatchesCommitment(req.LeaseIdentityDigest) || !l.Client.MatchesBinding(req.Scope.Symbol, req.Scope.Writer) ||
 		!l.Lease.Matches(req.Scope.Symbol, req.Scope.Writer, req.Scope.Epoch) || !l.Lease.MatchesCommitment(req.LeaseIdentityDigest) ||
 		t.Stream != (wallet.PublicationStream{Symbol: k.Symbol, ReleaseRef: k.Release, ReleaseEpoch: k.ReleaseEpoch}) ||
 		t.ClusterID != k.ClusterID || t.Topic != k.Topic || t.Destination != k.Recipient || standardV2KafkaRoutingDigest(t) != k.KafkaRoutingDigest {
-		return out, errStandardV2RuntimeIncomplete
-	}
-	if _, ok := l.Authority.(standardV2ApprovedPairedCloseAuthority); !ok {
 		return out, errStandardV2RuntimeIncomplete
 	}
 	challenge, e := standardV2RuntimeChallenge()
@@ -178,23 +175,33 @@ func (p *standardV2SignedRuntimeProvider) OpenApprovedLane(ctx context.Context, 
 	if e != nil || projectionErr != nil || standardV2Hash(projection.Orders) != req.BookDigest {
 		return out, errStandardV2RuntimeIncomplete
 	}
-	producer, e := wallet.NewSecureKafkaPublicationProducer(t, k.ProducerRef, l.KafkaCredential)
+	delivery, e := newStandardV2ReleaseDelivery(l)
 	if e != nil {
 		return out, errStandardV2RuntimeIncomplete
 	}
-	defer producer.Close()
-	// Startup probes broker metadata only; no write, journal advance or unsafe
-	// replacement for the independent delivery attestation above.
-	if producer.CheckBroker(ctx) != nil || l.Authority.AssertCurrent(ctx, req.Scope) != nil ||
-		time.Now().UTC().Unix() >= signed.Attestation.ExpiresUnix {
-		return out, errStandardV2RuntimeIncomplete
-	}
+	keep := false
+	defer func() {
+		if !keep {
+			delivery.Close()
+		}
+	}()
+	// A correct broker/topic alone cannot recover or release anyone's hold.
+	// Require independent signature plus exact durable journal head covering
+	// the signed snapshot's entire immutable outbox and wallet effect set.
 	admission, e := wallet.NewOwnedAuthorityClient(l.Client, k.Release, k.ReleaseEpoch)
 	if e != nil {
 		return out, errStandardV2RuntimeIncomplete
 	}
+	authority := &standardV2SignedBookAuthority{l.Client, admission, l.Lease, pin, req}
+	if delivery.checkStartup(ctx, snapshot, req) != nil || authority.AssertCurrent(ctx, req.Scope) != nil ||
+		time.Now().UTC().Unix() >= signed.Attestation.ExpiresUnix {
+		return out, errStandardV2RuntimeIncomplete
+	}
 	out.OwnedAdmission = &standardV2PrivateOwnedAdmission{admission, k.ReleaseEpoch, signed.Attestation.ExpiresUnix}
-	out.Attestation, out.Authority, out.Lease = signed.Attestation.Request, l.Authority, l.Lease
+	out.Attestation, out.Authority, out.Lease = signed.Attestation.Request, authority, l.Lease
+	out.Delivery, out.RecoverySigner = delivery, pin.Signer
+	out.Close = sync.OnceFunc(func() { delivery.Close(); l.Close() })
+	keep = true
 	return out, nil
 }
 

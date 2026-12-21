@@ -189,3 +189,47 @@ func TestPrivateOwnedAuthoritySealsAndPreparesWithSeparateReleaseEpoch(t *testin
 		t.Fatal("substituted owned account reached network", e)
 	}
 }
+
+func TestPrivateOwnedOpeningConfirmationRejectsChangedCommitLineage(t *testing.T) {
+	const ck = "approved-live-checkpoint"
+	effect := "book-" + strings.Repeat("a", 64)
+	digest := strings.Repeat("b", 64)
+	for _, kind := range []string{"exact", "older writer", "wrong digest", "wrong effect", "wrong checkpoint", "absent"} {
+		t.Run(kind, func(t *testing.T) {
+			client, l, _ := testOwnedClient(t, func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				want := "{\"operation\":\"confirmOpening\",\"symbol\":\"BTC-BI2XUSD\",\"checkpointRef\":\"" + ck + "\",\"effectId\":\"" + effect + "\"}"
+				if string(b) != want || r.URL.Path != OwnedAuthorityPath || r.Header.Get(GatewayTicketHeader) != "" || r.Header.Get(WriterEpochHeader) == "" {
+					t.Error("unexpected custody confirmation scope")
+					w.WriteHeader(403)
+					return
+				}
+				q := OwnedOpeningConfirmation{CheckpointRef: ck, EffectID: effect, CandidateDigest: digest,
+					EvidenceID: "own-fill-" + digest, TradeID: "fixture-original-trade", WriterGeneration: 14}
+				switch kind {
+				case "older writer":
+					q.WriterGeneration--
+				case "wrong digest":
+					q.CandidateDigest = strings.Repeat("c", 64)
+				case "wrong effect":
+					q.EffectID = "book-" + strings.Repeat("c", 64)
+				case "wrong checkpoint":
+					q.CheckpointRef = "unrelated-checkpoint"
+				case "absent":
+					w.WriteHeader(409)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"openingConfirmation": q})
+			})
+			q, e := client.ConfirmOpening(t.Context(), l, ck, effect)
+			if kind == "exact" {
+				if e != nil || q.TradeID != "fixture-original-trade" || q.WriterGeneration != 14 {
+					t.Fatal("exact committed fill unconfirmed", e)
+				}
+			} else if e == nil {
+				t.Fatal("unproved fill confirmation accepted", q)
+			}
+		})
+	}
+}

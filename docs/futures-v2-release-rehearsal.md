@@ -176,3 +176,55 @@ halts the affected mirror for signed recovery. Confirm/prepare are distinct
 from ordinary opening and neither may grant user or writer authority.
 No private route is mounted by normal startup. Real approval/custody,
 deployable runtime, live reconciliation and broader exits remain separate.
+
+### Single-instance composition, exact Kafka receipt delivery and recovery direction
+
+The standard matcher binary now includes `composeStandardV2Candidate`: it
+prepares an independently signed and reconciled held scope, reads the exact
+private signed wallet Book/current checkpoint, pins release epoch separately
+from writer generation, checks the secure Kafka topic/cluster and independently
+acknowledged canonical journal head, and constructs one separate mTLS listener.
+Nothing is served before the complete candidate is built and explicitly bound.
+Opening and cancellation use the pinned backend gateway; the exact signed
+full-lot zero-fee close path requires its separately pinned close gateway.
+The normal legacy HTTP router does not confer access to those private routes.
+There is no ambient flag, generated approval, automatic funding, or default
+activation; main still installs the disabled dispatcher.
+
+For writes the matcher uses the dedicated scoped wallet interfaces and ignores
+native Book publication. The same release candidate can reconcile one immutable
+wallet journal dispatch using an independently supplied exact signed checkpoint,
+an explicitly approved TLS Kafka producer, a separate pinned mTLS recipient
+endpoint and its detached Ed25519 evidence. The exact recipient attestation
+must independently exist in the canonical wallet journal before advancing its
+cursor. Kafka ACK or a second physical offset alone is not receipt. The journal
+supports audited opening and closing lineages with distinct effect/evidence
+prefixes; any signed outbox/journal coverage mismatch is a hard error. No
+payment/trade moves on a publication retry.
+
+Drain stops new opening orders before waiting for already admitted requests.
+Shutdown never removes a legacy hold; cancel, exact paired close and outbox
+reconciliation have their own authority while draining. Reconstruct the new
+process from the same externally protected held inventory: failed startup
+leaves V1 held; only correctly signed state restores a V2 Book. **After the
+first possible durable V2 effect, absence of proof does not mean V1 is safe.**
+Do not start an earlier binary, clear the external hold, or infer that an empty
+book is a handback. Keep held and recover forward unless independent checks
+reconcile positions, holds, liabilities, journal receipts, and all old writers
+before a separately approved handback.
+
+The runtime now uses the private typed current-lease/current-checkpoint read,
+exact owner/client/order state, independently sealed placement, native opening
+proof and committed outbox confirmation. Explicit missing placement is a scoped
+positive response, never inferred from a missing route or unknown request.
+
+This candidate is not a GO: normal main still lacks protected release
+provisioning, dual independent runtime statements, real importer service and
+signed checkpoint refresh, and an externally enforced persistent V1 hold
+across arbitrary deploys of other binaries.
+The new client contract is `POST /internal/v2/futures/destination/receipt`;
+it carries only exact immutable stream/effect/digest/dispatch/physical
+locator, and expects detached evidence of durable logical import, not direct
+credentials or unsigned truth. Real production principals/Treasury, broker/ACL
+and same-build no-reopen rehearsal remain unverified. This explicitly bounded
+candidate has no legacy or generic wallet fallback.

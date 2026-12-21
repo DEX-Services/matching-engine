@@ -252,7 +252,12 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 			return out, errV2LaneAuthority
 		}
 	}
-	if existing, ok, e := b.a.ReadPlacement(ctx, s, id); e != nil {
+	if existing, ok, e := b.readExactPlacement(ctx, s, r, id); e != nil {
+		if _, concrete := b.a.(*standardV2SignedBookAuthority); concrete && wallet.IsOwnedCancelDenied(e) {
+			// A known but unsealed exact admission is not absence; refuse
+			// this Book until independently reconciled instead of rematching.
+			return out, b.hold()
+		}
 		return out, errV2LaneAuthority
 	} else if ok {
 		if existing.Request != r {
@@ -280,7 +285,7 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 	if e != nil {
 		return out, e
 	}
-	row, found, e := b.a.ReadOwnedOrder(ctx, s, r.Account, id)
+	row, found, e := b.readExactOwnedOrder(ctx, s, r, id)
 	if e != nil || !found || row.Place != r || row.ID != id || row.Status != models.StatusPending ||
 		row.Version != rec.Version || !row.valid(s) || b.a.AssertCurrent(ctx, s) != nil {
 		return out, b.hold()
@@ -397,4 +402,17 @@ func (b *standardV2OwnedBook) owned(ctx context.Context, out futuresV2Outcome) (
 	}
 	out.Status = models.StatusCancelled
 	return out, nil
+}
+
+func (b *standardV2OwnedBook) readExactPlacement(ctx context.Context, s futuresV2Scope, r futuresV2Request, id string) (futuresV2Outcome, bool, error) {
+	if a, ok := b.a.(*standardV2SignedBookAuthority); ok {
+		return a.scopedPlacement(ctx, s, r, id)
+	}
+	return b.a.ReadPlacement(ctx, s, id)
+}
+func (b *standardV2OwnedBook) readExactOwnedOrder(ctx context.Context, s futuresV2Scope, r futuresV2Request, id string) (standardV2OwnedOrder, bool, error) {
+	if a, ok := b.a.(*standardV2SignedBookAuthority); ok {
+		return a.scopedOwnedOrder(ctx, s, r, id)
+	}
+	return b.a.ReadOwnedOrder(ctx, s, r.Account, id)
 }

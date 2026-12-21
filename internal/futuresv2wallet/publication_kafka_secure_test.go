@@ -5,11 +5,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -232,4 +235,111 @@ func TestSecureKafkaNativeRoleSeparation(t *testing.T) {
 	if _, err := VerifySecureKafkaDestinationAttestation(target, event, second, verifier, pub); !errors.Is(err, ErrAuthority) {
 		t.Fatal("forged offset accepted", err)
 	}
+	// The receiver's mTLS endpoint exercises actual local Kafka consumption
+	// and a separately persisted logical close observation across endpoint
+	// replacement, rather than using producer offsets as proof.
+	nativeSecureKafkaClosingRemote(t, ctx, target, cred("verifier"), route, producer)
+}
+
+// Test-only store. Production observations belong in the independently
+// administered importing service's durable DB, never the matcher filesystem.
+type secureFixtureFileReceipt struct {
+	path string
+	mu   sync.Mutex
+}
+
+func (s *secureFixtureFileReceipt) PersistObserved(_ context.Context, e KafkaDestinationEvidence) (KafkaDestinationEvidence, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var prior KafkaDestinationEvidence
+	raw, x := os.ReadFile(s.path)
+	if x == nil {
+		if json.Unmarshal(raw, &prior) != nil || !sameKafkaLogicalEvidence(prior, e) {
+			return prior, ErrAuthority
+		}
+		return prior, nil
+	}
+	if !os.IsNotExist(x) {
+		return prior, x
+	}
+	f, x := os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if x != nil {
+		return prior, x
+	}
+	x = errors.Join(json.NewEncoder(f).Encode(e), f.Sync(), f.Close())
+	if x != nil {
+		return prior, x
+	}
+	return e, nil
+}
+
+func nativeSecureKafkaClosingRemote(t *testing.T, ctx context.Context, tgt SecureKafkaTarget, cred SecureKafkaCredentials, dial func(context.Context, string, string) (net.Conn, error), producer *SecureKafkaPublicationProducer) {
+	t.Helper()
+	snapshot, j, x := signedClosingFixture(t)
+	// The test uses the same dedicated destination/topic scope as the secure
+	// broker, but the separate effect/conserved canonical outbox is a close.
+	tgt.Destination = j.destination
+	tgt.Stream = j.stream
+	producer.s.target = tgt // only inside this test; no route/config change
+	raw, _ := json.Marshal(x)
+	event, err := j.RestoreEvent(snapshot, PublicationJournalArchive{DispatchNo: 2, EffectID: x.EffectID, EventHash: ownedDigest(raw), Exact: raw})
+	if err != nil || event.Reference().Kind != "closing" {
+		t.Fatal("signed close event cannot be restored", err)
+	}
+	first, err := producer.Produce(ctx, event)
+	if err != nil || first.Offset != 2 {
+		t.Fatal("first physical close not acknowledged", first, err)
+	}
+	replayed, err := producer.Produce(ctx, event)
+	if err != nil || replayed.Offset != 3 {
+		t.Fatal("physical retry not acknowledged", replayed, err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptPath := filepath.Join(t.TempDir(), "exact-receiver.json")
+	const verifier = "independent-native-close-receiver"
+	run := func(at KafkaPublicationLocator) SignedKafkaDestinationEvidence {
+		t.Helper()
+		obs, e := NewSecureKafkaDestinationObserver(tgt, verifier, cred, key, &secureFixtureFileReceipt{path: receiptPath})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer obs.Close()
+		obs.s.transport.Dial = dial
+		s, tc := mtlsFixture(t, writerFixtureURI, func(w http.ResponseWriter, r *http.Request) {
+			var q KafkaDestinationReceiptQuery
+			archive := event.Archive()
+			if r.URL.Path != KafkaDestinationReceiptPath || json.NewDecoder(r.Body).Decode(&q) != nil ||
+				q != (KafkaDestinationReceiptQuery{tgt.Stream, tgt.Destination, archive.EffectID, archive.EventHash, archive.DispatchNo, at}) {
+				http.Error(w, "outside exact signed native fixture", http.StatusForbidden)
+				return
+			}
+			z, e := obs.Observe(r.Context(), event, q.Location)
+			if e != nil {
+				http.Error(w, "unverified", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(z)
+		})
+		defer s.Close()
+		c, e := NewKafkaDestinationClient(KafkaDestinationClientConfig{Origin: tc.Origin, ServerName: tc.ServerName, ObserverURI: tc.WalletURI, PublisherURI: tc.WriterURI,
+			ServerCAPEM: tc.ServerCAPEM, PublisherCertPEM: tc.WriterCertPEM, PublisherKeyPEM: tc.WriterKeyPEM, Target: tgt, Verifier: verifier, VerifierKey: pub})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer c.Close()
+		z, e := c.Observe(ctx, event, at)
+		if e != nil {
+			t.Fatal("independent real close observation unavailable", e)
+		}
+		return z
+	}
+	a, b := run(first), run(replayed)
+	if a.Evidence != b.Evidence || b.Evidence.Location.Offset != first.Offset {
+		t.Fatal("second physical close became second logical import")
+	}
+	t.Log("actual TLS Kafka and private remote recipient: signed closing event produced two physical offsets, one persisted logical receipt across importer endpoint re-creation")
 }

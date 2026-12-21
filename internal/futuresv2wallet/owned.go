@@ -47,21 +47,27 @@ func NewOwnedAuthorityClient(c *Client, release string, releaseEpoch int64) (*Ow
 }
 
 type ownedRequest struct {
-	Operation  string `json:"operation"`
-	Symbol     string `json:"symbol"`
-	ApprovalID string `json:"approvalId,omitempty"`
-	OrderID    string `json:"orderId,omitempty"`
-	Account    string `json:"account,omitempty"`
-	ClientID   string `json:"clientId,omitempty"`
-	Version    int64  `json:"version,omitempty"`
-	Payload    []byte `json:"payload,omitempty"`
+	Operation     string `json:"operation"`
+	Symbol        string `json:"symbol"`
+	ApprovalID    string `json:"approvalId,omitempty"`
+	OrderID       string `json:"orderId,omitempty"`
+	Account       string `json:"account,omitempty"`
+	ClientID      string `json:"clientId,omitempty"`
+	Version       int64  `json:"version,omitempty"`
+	Payload       []byte `json:"payload,omitempty"`
+	CheckpointRef string `json:"checkpointRef,omitempty"`
+	EffectID      string `json:"effectId,omitempty"`
 }
 type ownedReply struct {
-	Receipt     json.RawMessage `json:"receipt,omitempty"`
-	Outcome     string          `json:"outcome,omitempty"`
-	OrderID     string          `json:"orderId,omitempty"`
-	Version     int64           `json:"version,omitempty"`
-	Preparation json.RawMessage `json:"preparation,omitempty"`
+	Receipt             json.RawMessage `json:"receipt,omitempty"`
+	Outcome             string          `json:"outcome,omitempty"`
+	OrderID             string          `json:"orderId,omitempty"`
+	Version             int64           `json:"version,omitempty"`
+	Preparation         json.RawMessage `json:"preparation,omitempty"`
+	OpeningConfirmation json.RawMessage `json:"openingConfirmation,omitempty"`
+	Current             json.RawMessage `json:"current,omitempty"`
+	OwnedOrder          json.RawMessage `json:"ownedOrder,omitempty"`
+	Placement           json.RawMessage `json:"placement,omitempty"`
 }
 type OwnedSeal struct {
 	OrderID, Outcome string
@@ -275,6 +281,14 @@ func exactOwnedReplyShape(raw []byte, operation string) bool {
 		return exactOwnedKeys(raw, "outcome", "orderId", "version")
 	case "prepare":
 		return exactOwnedKeys(raw, "preparation")
+	case "confirmOpening":
+		return exactOwnedKeys(raw, "openingConfirmation")
+	case "assertCurrent":
+		return exactOwnedKeys(raw, "current")
+	case "readOwnedOrder":
+		return exactOwnedKeys(raw, "ownedOrder")
+	case "readPlacement":
+		return exactOwnedKeys(raw, "placement")
 	default:
 		return false
 	}
@@ -291,4 +305,34 @@ func exactOwnedKeys(raw []byte, keys ...string) bool {
 		}
 	}
 	return true
+}
+
+// OwnedOpeningConfirmation refers to already committed custody and outbox.
+// This read can never prove that an uncertain current fill did not commit.
+type OwnedOpeningConfirmation struct {
+	CheckpointRef    string `json:"checkpointRef"`
+	EffectID         string `json:"effectId"`
+	EvidenceID       string `json:"evidenceId"`
+	CandidateDigest  string `json:"candidateDigest"`
+	TradeID          string `json:"tradeId"`
+	WriterGeneration int64  `json:"writerGeneration"`
+}
+
+func (a *OwnedAuthorityClient) ConfirmOpening(ctx context.Context, lease Lease, checkpoint, effect string) (OwnedOpeningConfirmation, error) {
+	var zero OwnedOpeningConfirmation
+	d, ok := strings.CutPrefix(effect, "book-")
+	if a == nil || a.client == nil || !recoveryID.MatchString(checkpoint) || !ok || !validRecoveryDigest(d) {
+		return zero, ErrAuthority
+	}
+	in := ownedRequest{Operation: "confirmOpening", Symbol: a.client.symbol, CheckpointRef: checkpoint, EffectID: effect}
+	return runOwned(a, ctx, lease, in, "", func(r ownedReply) (OwnedOpeningConfirmation, bool) {
+		var q OwnedOpeningConfirmation
+		raw := r.OpeningConfirmation
+		if !strictRecoveryJSON(raw, &q) || !exactOwnedKeys(raw, "checkpointRef", "effectId", "evidenceId", "candidateDigest", "tradeId", "writerGeneration") ||
+			q.CheckpointRef != checkpoint || q.EffectID != effect || q.WriterGeneration != lease.epoch || !validRecoveryDigest(q.CandidateDigest) ||
+			q.EvidenceID != "own-fill-"+q.CandidateDigest || !recoveryID.MatchString(q.TradeID) {
+			return zero, false
+		}
+		return q, true
+	})
 }

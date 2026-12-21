@@ -212,6 +212,12 @@ func (g *standardV2BookSettlement) Settle(t *models.Trade) (err error) {
 	}
 	digestBytes := sha256.Sum256(raw)
 	digest := hex.EncodeToString(digestBytes[:])
+	if canonical, ok := g.authority.(*standardV2SignedBookAuthority); ok {
+		digest = standardV2Hash(standardV2OwnedProofWire(c, canonical.expect.ReleaseEpoch))
+	}
+	if !validStandardV2Digest(digest) {
+		return errV2LaneAuthority
+	}
 	proof, err := g.authority.PrepareExecution(ctx, c, digest)
 	if err != nil || proof.Fence != g.scope || proof.CandidateDigest != digest || proof.EffectID != c.effectID() || !v2DispatchID.MatchString(proof.EvidenceID) {
 		return errV2LaneAuthority

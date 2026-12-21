@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"slices"
 	"sort"
 	"sync"
@@ -43,16 +44,20 @@ type standardV2ProviderBinding struct {
 	Client         *wallet.Client
 	Lease          wallet.Lease
 	Close          func()
+	Delivery       *standardV2ReleaseDelivery
+	RecoverySigner ed25519.PublicKey
 }
 type standardV2CandidateProvider interface {
 	OpenApprovedLane(context.Context, standardV2ProviderRequest) (standardV2ProviderBinding, error)
 }
 
 type standardV2PreparedStartup struct {
-	dispatch *futuresV2OrderDispatch
-	once     sync.Once
-	cancel   context.CancelFunc
-	close    []func()
+	dispatch        *futuresV2OrderDispatch
+	once            sync.Once
+	cancel          context.CancelFunc
+	close           []func()
+	delivery        map[string]*standardV2ReleaseDelivery
+	recoverySigners map[string]ed25519.PublicKey
 }
 
 func (s *standardV2PreparedStartup) Close() {
@@ -144,7 +149,7 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 		return denied, errV2LaneAuthority
 	}
 	run, stop := context.WithCancel(ctx)
-	out := &standardV2PreparedStartup{dispatch: unavailable, cancel: stop}
+	out := &standardV2PreparedStartup{dispatch: unavailable, cancel: stop, delivery: map[string]*standardV2ReleaseDelivery{}, recoverySigners: map[string]ed25519.PublicKey{}}
 	prepareCtx, finishPrep := context.WithTimeout(run, 20*time.Second)
 	defer finishPrep()
 	defer func() {
@@ -172,6 +177,14 @@ func prepareStandardFuturesV2Startup(ctx context.Context, legacy *matching.Regis
 		lane, e := newStandardV2OwnedBook(run, req.Scope, b.Authority, b.Client, b.Lease)
 		if e != nil {
 			return denied, errV2LaneAuthority
+		}
+
+		if b.Delivery != nil {
+			if len(b.RecoverySigner) != ed25519.PublicKeySize {
+				return denied, errV2LaneAuthority
+			}
+			out.delivery[symbol] = b.Delivery
+			out.recoverySigners[symbol] = append(ed25519.PublicKey(nil), b.RecoverySigner...)
 		}
 		lane.ownedAdmission = b.OwnedAdmission
 		lane.recoveryPin = &standardV2LaneRecoveryPin{req.ApprovalRef, req.BookDigest}

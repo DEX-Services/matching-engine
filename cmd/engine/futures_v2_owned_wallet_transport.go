@@ -17,6 +17,10 @@ func standardV2OwnedOpeningWire(scope futuresV2Scope, releaseEpoch int64, t *mod
 	if e != nil {
 		return wallet.OwnedOpeningCandidate{}, e
 	}
+	return standardV2OwnedProofWire(proof, releaseEpoch), nil
+}
+
+func standardV2OwnedProofWire(proof standardV2ExecutionCandidate, releaseEpoch int64) wallet.OwnedOpeningCandidate {
 	leg := func(s standardV2OrderTerms) wallet.OwnedCandidateLeg {
 		return wallet.OwnedCandidateLeg{ID: s.ID, Account: s.Account, ClientID: s.ClientID, Side: string(s.Side),
 			PriceRaw: s.PriceRaw, QtyRaw: s.QtyRaw, FillRaw: s.FillRaw, Leverage: int64(s.Leverage)}
@@ -25,5 +29,5 @@ func standardV2OwnedOpeningWire(scope futuresV2Scope, releaseEpoch int64, t *mod
 		Writer: proof.Scope.Writer, Checkpoint: proof.Scope.Checkpoint, ReleaseEpoch: releaseEpoch, DrainOnly: proof.Scope.DrainOnly},
 		TradeID: proof.TradeID, Currency: proof.Currency, Buyer: leg(proof.Buyer), Seller: leg(proof.Seller),
 		MakerOrderID: proof.MakerOrderID, TakerOrderID: proof.TakerOrderID, PriceRaw: proof.PriceRaw, QtyRaw: proof.QtyRaw,
-		ExecutedAt: proof.ExecutedAt}, nil
+		ExecutedAt: proof.ExecutedAt}
 }
