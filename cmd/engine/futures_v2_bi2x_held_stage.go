@@ -27,16 +27,22 @@ func (standardV2OperatorBI2XHeld) String() string {
 func (p standardV2OperatorBI2XHeld) GoString() string { return p.String() }
 
 type standardV2BI2XHeldStage struct {
-	w            *wallet.BI2XHeldRecoveryClient
-	scope        futuresV2Scope
-	releaseEpoch int64
-	writerURI    string
+	w                    *wallet.BI2XHeldRecoveryClient
+	scope                futuresV2Scope
+	releaseEpoch         int64
+	writerURI            string
+	recoverySignerDigest string
+	mutation             atomic.Bool // shared by every projection from this protected checkpoint stage
 }
 
 type standardV2BI2XHeldRecovered struct {
-	book        *matching.Engine                // never installed in either router/registry
-	snapshot    wallet.BI2XHeldRecoverySnapshot // native positions/effects/outbox; read-only, no publish provenance
-	claimedExit atomic.Bool                     // one owner of this disposable exit mirror, never both routes
+	book     *matching.Engine                // never installed in either router/registry
+	snapshot wallet.BI2XHeldRecoverySnapshot // native positions/effects/outbox; read-only, no publish provenance
+	mutation *atomic.Bool                    // protected checkpoint stage, not a per-projection capability
+}
+
+func (r *standardV2BI2XHeldRecovered) claimMutation() bool {
+	return r != nil && r.mutation != nil && r.mutation.CompareAndSwap(false, true)
 }
 
 func newStandardV2BI2XHeldStage(w standardV2OperatorBI2XHeld, h standardV2OperatorHold) (*standardV2BI2XHeldStage, error) {
@@ -53,7 +59,7 @@ func newStandardV2BI2XHeldStage(w standardV2OperatorBI2XHeld, h standardV2Operat
 		return nil, errV2OperatorProvision
 	}
 	return &standardV2BI2XHeldStage{w: client, scope: futuresV2Scope{Symbol: w.Symbol, Release: w.Release, Writer: w.Writer,
-		Checkpoint: w.Recovery.CheckpointRef, Epoch: w.WriterGeneration}, releaseEpoch: w.Recovery.ReleaseEpoch, writerURI: peer.ClientURI}, nil
+		Checkpoint: w.Recovery.CheckpointRef, Epoch: w.WriterGeneration}, releaseEpoch: w.Recovery.ReleaseEpoch, writerURI: peer.ClientURI, recoverySignerDigest: standardV2PreflightDigest(w.Recovery.Signer)}, nil
 }
 func (s *standardV2BI2XHeldStage) close() {
 	if s != nil {
@@ -113,5 +119,5 @@ func (s *standardV2BI2XHeldStage) prepareExact(ctx context.Context, legacy *matc
 		mirror.Stop()
 		return nil, errV2LaneAuthority
 	}
-	return &standardV2BI2XHeldRecovered{book: mirror, snapshot: snap}, nil
+	return &standardV2BI2XHeldRecovered{book: mirror, snapshot: snap, mutation: &s.mutation}, nil
 }

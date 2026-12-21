@@ -44,7 +44,7 @@ func newBI2XHeldCloseLane(legacy *matching.Registry, r *standardV2BI2XHeldRecove
 		if r == nil || r.book == nil || r.snapshot.Symbol != p.Scope.Symbol || r.snapshot.Release != p.Scope.Release ||
 			r.snapshot.ReleaseEpoch != p.ReleaseEpoch || r.snapshot.Checkpoint != p.Scope.Checkpoint ||
 			r.snapshot.Writer != p.Scope.Writer || r.snapshot.WriterGeneration != p.Scope.Epoch ||
-			len(r.book.AllOrders()) != 0 || !r.claimedExit.CompareAndSwap(false, true) {
+			len(r.book.AllOrders()) != 0 || !r.claimMutation() {
 			return nil, errV2LaneAuthority
 		}
 	}
