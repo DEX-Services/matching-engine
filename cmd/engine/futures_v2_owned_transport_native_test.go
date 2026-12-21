@@ -24,6 +24,10 @@ import (
 type ownedTransportProbeAdmission struct {
 	ApprovalID, ClientID, Ticket string
 	Command                      wallet.Command
+	ExpiresAt                    time.Time
+	IssuerEpoch                  int64
+	IntentID                     string
+	ConsentDigest                string
 }
 
 type ownedTransportProbePlan struct {

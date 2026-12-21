@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,7 +22,7 @@ import (
 	"github.com/dex/matching-engine/internal/models"
 )
 
-func privateHeldTestCertificate(t *testing.T) (*x509.Certificate, tls.Certificate, standardV2PrivateGatewayIdentity) {
+func privateHeldTestCertificate(t *testing.T) (*x509.Certificate, tls.Certificate, standardV2PrivateGatewayIdentity, tls.Certificate, standardV2PrivateGatewayIdentity) {
 	t.Helper()
 	cp, ck, e := ed25519.GenerateKey(rand.Reader)
 	if e != nil {
@@ -42,7 +43,7 @@ func privateHeldTestCertificate(t *testing.T) (*x509.Certificate, tls.Certificat
 	if e != nil {
 		t.Fatal(e)
 	}
-	uri, _ := url.Parse("spiffe://isolated.test/held-gateway")
+	uri, _ := url.Parse("spiffe://fixture.local/held-gateway")
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), URIs: []*url.URL{uri}, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		NotBefore: root.NotBefore, NotAfter: root.NotAfter}
 	raw, e := x509.CreateCertificate(rand.Reader, leaf, ca, lp, ck)
@@ -53,8 +54,25 @@ func privateHeldTestCertificate(t *testing.T) (*x509.Certificate, tls.Certificat
 	if e != nil {
 		t.Fatal(e)
 	}
+	serverPub, serverKey, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	serverURI, _ := url.Parse("spiffe://fixture.local/held-matcher")
+	serverLeaf := &x509.Certificate{SerialNumber: big.NewInt(3), URIs: []*url.URL{serverURI}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, NotBefore: root.NotBefore, NotAfter: root.NotAfter}
+	serverDER, e := x509.CreateCertificate(rand.Reader, serverLeaf, ca, serverPub, ck)
+	if e != nil {
+		t.Fatal(e)
+	}
+	serverCert, e := x509.ParseCertificate(serverDER)
+	if e != nil {
+		t.Fatal(e)
+	}
 	return ca, tls.Certificate{Certificate: [][]byte{raw}, PrivateKey: lk, Leaf: parsed},
-		standardV2PrivateGatewayIdentity{uri.String(), standardV2PreflightDigest(parsed.RawSubjectPublicKeyInfo)}
+		standardV2PrivateGatewayIdentity{uri.String(), standardV2PreflightDigest(parsed.RawSubjectPublicKeyInfo)},
+		tls.Certificate{Certificate: [][]byte{serverDER}, PrivateKey: serverKey, Leaf: serverCert},
+		standardV2PrivateGatewayIdentity{serverURI.String(), standardV2PreflightDigest(serverCert.RawSubjectPublicKeyInfo)}
 }
 
 func TestPrivateHeldOpeningTLSRejectsWrongScopeAndDoesNotOfferV1Fallback(t *testing.T) {
@@ -77,7 +95,7 @@ func TestPrivateHeldOpeningTLSRejectsWrongScopeAndDoesNotOfferV1Fallback(t *test
 		writes.Add(1)
 		return futuresV2Outcome{Scope: sc, Request: r, OrderID: standardV2OrderID(sc, r), Status: models.StatusOpen, Found: true, Quantity: r.Qty}, nil
 	}}}
-	ca, peer, pin := privateHeldTestCertificate(t)
+	ca, peer, pin, _, _ := privateHeldTestCertificate(t)
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 	makeServer := func(pin standardV2PrivateGatewayIdentity) *httptest.Server {

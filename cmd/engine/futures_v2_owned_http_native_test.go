@@ -9,14 +9,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -341,19 +344,40 @@ func nativeOwnedViaAuthenticatedOrder(t *testing.T, ctx context.Context, dir str
 
 func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedTransportProbePlan, d *futuresV2OrderDispatch, l *nativeHeldOrderLane) (OrderResponse, OrderResponse) {
 	t.Helper()
-	ca, peer, pin := privateHeldTestCertificate(t)
+	ca, peer, pin, serverCert, serverPin := privateHeldTestCertificate(t)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
+	observed := make(chan futuresV2Outcome, 4)
 	s := httptest.NewUnstartedServer(standardV2PrivateHeldOrderHTTP(d, pin, map[string]standardV2PrivateHeldLane{l.scope.Symbol: {
 		Epoch: cfg.ReleaseEpoch, Submit: func(c context.Context, scope futuresV2Scope, r futuresV2Request, proof string) (futuresV2Outcome, error) {
 			// Native-only adaptor: actual wallet resolver and SQL admission run
 			// in Dispatch, where the fixture independently checks preknown terms.
-			return l.Dispatch(context.WithValue(c, futuresV2VerifiedGatewayKey{}, futuresV2VerifiedGateway{scope, r, proof}), scope, r)
+			out, e := l.Dispatch(context.WithValue(c, futuresV2VerifiedGatewayKey{}, futuresV2VerifiedGateway{scope, r, proof}), scope, r)
+			if e == nil {
+				observed <- out
+			}
+			return out, e
 		},
 	}}))
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
+	driver := os.Getenv("BITDX_HELD_BACKEND_PROBE")
+	if driver != "" {
+		s.TLS.Certificates = []tls.Certificate{serverCert}
+	}
 	s.StartTLS()
 	defer s.Close()
+	if driver != "" {
+		runNativeBackendHeldDriver(t, ctx, driver, s.URL, ca, peer, pin, serverPin, cfg, cfg.Maker, string(models.StatusOpen), 0)
+		runNativeBackendHeldDriver(t, ctx, driver, s.URL, ca, peer, pin, serverPin, cfg, cfg.Taker, string(models.StatusFilled), cfg.Taker.Command.QtyRaw)
+		close(observed)
+		a, aOK := <-observed
+		b, bOK := <-observed
+		if !aOK || !bOK || len(observed) != 0 {
+			t.Fatal("backend HTTP did not produce exactly two matcher admissions")
+		}
+		t.Log("actual normal backend authenticated Trade HTTP and pinned outbound client reached private gateway mTLS identity and held path, canonical wallet resolver/admit, Book fill, audited wallet commit and terminal placement seal")
+		return OrderResponse{OrderID: a.OrderID, Status: string(a.Status), TradeIDs: a.TradeIDs}, OrderResponse{OrderID: b.OrderID, Status: string(b.Status), TradeIDs: b.TradeIDs}
+	}
 	tr := s.Client().Transport.(*http.Transport).Clone()
 	tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 	tr.TLSClientConfig.Certificates = []tls.Certificate{peer}
@@ -392,4 +416,55 @@ func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, cfg ownedT
 	n := send(cfg.Taker, cfg.Taker.Ticket, 200)
 	t.Log("private gateway mTLS identity and held path, canonical wallet resolver/admit, Book fill, audited wallet commit and terminal placement seal passed")
 	return m, n
+}
+
+func runNativeBackendHeldDriver(t *testing.T, ctx context.Context, driver, origin string, ca *x509.Certificate, peer tls.Certificate, gateway, server standardV2PrivateGatewayIdentity,
+	cfg ownedTransportProbePlan, entry ownedTransportProbeAdmission, status string, filled int64) {
+	t.Helper()
+	st, e := os.Lstat(driver)
+	if e != nil || !filepath.IsAbs(driver) || !strings.HasPrefix(filepath.Base(filepath.Dir(driver)), "bitdx-v2-book-probe-") ||
+		filepath.Base(driver) != "backend-held-probe" || !st.Mode().IsRegular() || !walletBookOwned(st, 0700) {
+		t.Fatal("not an owned native backend gateway driver")
+	}
+	dir, e := os.MkdirTemp("/tmp", "bitdx-v2-wallet-interop-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	write := func(n string, b []byte) {
+		t.Helper()
+		if e := os.WriteFile(filepath.Join(dir, n), b, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	write("marker", []byte("BITDX_STANDARD_HELD_BACKEND_INTEROP_V1\n"))
+	write("matcher-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
+	write("gateway-cert.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: peer.Certificate[0]}))
+	key, e := x509.MarshalPKCS8PrivateKey(peer.PrivateKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	write("gateway-key.pem", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
+	wire, e := json.Marshal(entry.Command)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p, e := json.Marshal(map[string]any{"origin": origin, "matcherURI": server.URI, "matcherServerName": "127.0.0.1",
+		"matcherPin": server.PublicKeyDigest, "gatewayURI": gateway.URI, "gatewayPin": gateway.PublicKeyDigest,
+		"releaseRef": cfg.Release, "releaseEpoch": cfg.ReleaseEpoch, "symbol": cfg.Symbol, "account": entry.Command.UserID, "clientId": entry.ClientID,
+		"approvalId": entry.ApprovalID, "orderId": entry.Command.OrderID, "command": wire, "commandDigest": standardV2PreflightDigest(wire),
+		"ticket": entry.Ticket, "expiresAt": entry.ExpiresAt, "issuerEpoch": entry.IssuerEpoch, "intentId": entry.IntentID, "consentDigest": entry.ConsentDigest,
+		"expectedStatus": status, "expectedFilled": fp.Fixed(filled).String()})
+	if e != nil {
+		t.Fatal(e)
+	}
+	write("held-backend-probe.json", p)
+	cmd := exec.CommandContext(ctx, driver, "-test.run", "^TestNativeStandardBackendToPrivateHeldMatcher$", "-test.v")
+	cmd.Dir = dir
+	cmd.Env = []string{"HOME=" + dir, "PATH=" + os.Getenv("PATH"), "BITDX_HELD_BACKEND_FIXTURE_DIR=" + dir}
+	out, e := cmd.CombinedOutput()
+	if e != nil || !strings.Contains(string(out), "--- PASS: TestNativeStandardBackendToPrivateHeldMatcher") {
+		t.Fatalf("native normal Trade HTTP driver failed: %v\n%s", e, out)
+	}
+	t.Logf("native backend HTTP result: %s", out)
 }
