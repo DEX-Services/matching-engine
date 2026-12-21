@@ -152,3 +152,27 @@ returns the original receipt and preserves fills, positions and wallet
 principal. Production registration retains the exact current writer fence and
 requires a funded exit and independent delivery; having this cancel code does
 not mount a live listener or grant production credentials.
+
+### Private independently approved paired close
+
+The unmounted candidate adds `POST /internal/v2/futures/held/close-pair`,
+behind the same independently pinned private gateway mTLS identity as held
+open/cancel. It is not a public order-entry or reduce-only fallback.
+Only an exact separately signed pair of distinct independently consented
+full, unchanged lots of the same contract is allowed. The economic release
+epoch and the writer generation remain separate. Only voluntary Isolated
+Limit GTC with certified zero closing fee and no unrelated resting Book is
+eligible. Partial/mixed close, nonzero fee, Cross, Market and BI2X V2 are not
+accepted by this candidate.
+
+The canonical wallet must positively prove exact effect absence before
+any fresh Book match. Immutable prepared/in-flight effects are not absence
+and must reconcile without rematching. The Book's actual crossing feeds the
+dedicated canonical paired-close preparation, execution and confirmed
+outbox/receipt lookup. A committed retry returns the original trade ID,
+actual price/size and execution time and does not open a fresh Book or
+execute a wallet command. Missing or different custody/outbox proof
+halts the affected mirror for signed recovery. Confirm/prepare are distinct
+from ordinary opening and neither may grant user or writer authority.
+No private route is mounted by normal startup. Real approval/custody,
+deployable runtime, live reconciliation and broader exits remain separate.

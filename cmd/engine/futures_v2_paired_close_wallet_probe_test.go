@@ -5,12 +5,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,6 +30,12 @@ type pairedNativeRequest struct {
 	Case           int
 	Scope          futuresV2Scope
 	Candidate      standardV2PairedCloseCandidate
+}
+type privatePairedNativePlan struct {
+	Pins         standardV2PairedClosePins
+	Signed       standardV2SignedPairedClose
+	WantConflict bool
+	WantReplay   bool
 }
 type pairedNativeResult struct {
 	Pair     standardV2ClosePair
@@ -114,6 +123,7 @@ func TestStandardWalletPairedCloseInteropProbe(t *testing.T) {
 		walletBookProbePlan
 		Release, Checkpoint, Phase string
 		Replay                     []struct{ EffectID, EvidenceID string }
+		SignedPairs                []privatePairedNativePlan
 	}
 	d := json.NewDecoder(bytes.NewReader(walletBookPrivateFile(t, dir, "paired-probe.json")))
 	d.DisallowUnknownFields()
@@ -137,6 +147,11 @@ func TestStandardWalletPairedCloseInteropProbe(t *testing.T) {
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stop()
+	if cfg.Phase == "private-close" {
+		scope := futuresV2Scope{Symbol: cfg.Symbol, Release: cfg.Release, Writer: cfg.Writer, Checkpoint: cfg.Checkpoint, Epoch: cfg.Epoch}
+		runNativePrivatePairedCloseHTTP(t, ctx, dir, scope, client, lease, cfg.SignedPairs)
+		return
+	}
 	socket := filepath.Join(dir, "authority.sock")
 	st, e = os.Lstat(socket)
 	if e != nil || st.Mode()&os.ModeSocket == 0 || !walletBookOwned(st, 0600) {
@@ -219,4 +234,85 @@ func TestStandardWalletPairedCloseInteropProbe(t *testing.T) {
 	default:
 		t.Fatal("unsupported paired-close phase")
 	}
+}
+
+func runNativePrivatePairedCloseHTTP(t *testing.T, ctx context.Context, dir string, scope futuresV2Scope, w *wallet.Client,
+	lease wallet.Lease, plans []privatePairedNativePlan) {
+	t.Helper()
+	if len(plans) == 0 || len(plans) > 4 {
+		t.Fatal("not an exact signed native pair fixture")
+	}
+	legacy := dispatchRegistry(t)
+	d, e := recoverFuturesV2OrderDispatch(ctx, legacy, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	d.lanes = map[string]recoveredFuturesV2Lane{scope.Symbol: {scope: scope}}
+	ca, peer, gateway, serverCert, _ := privateHeldTestCertificate(t)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	var applied []standardV2PrivateCloseOutcome
+	for _, plan := range plans {
+		plan := plan
+		if plan.Pins.Scope != scope || verifyStandardV2PairedCloseApproval(plan.Pins, plan.Signed, time.Now().UTC()) != nil {
+			t.Fatal("fixture did not independently sign the exact native approved pair")
+		}
+		lane := standardV2PrivateCloseLane{plan.Pins, func(c context.Context, p standardV2PairedClosePins, v standardV2SignedPairedClose) (standardV2PrivateCloseOutcome, error) {
+			// This test-only starter already owns the exact native wallet lease.
+			// Every lookup, preparation and execution below checks that lease in
+			// real SQL; no test fixture inserts a prepared close proof itself.
+			a := standardV2CanonicalPairedClose{w, lease, scope, v, func(c context.Context, s futuresV2Scope) error {
+				if s != scope || !lease.Matches(s.Symbol, s.Writer, s.Epoch) {
+					return errV2LaneAuthority
+				}
+				return c.Err()
+			}}
+			return applyPrivatePairedClose(c, legacy, p, v, a, plan.WantReplay, func() bool { return !plan.WantReplay }, func() error { return wallet.ErrUnknown })
+		}}
+		server := httptest.NewUnstartedServer(standardV2PrivateHeldCloseHTTP(d, gateway, map[string]standardV2PrivateCloseLane{scope.Symbol: lane}))
+		server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{serverCert},
+			ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
+		server.StartTLS()
+		transport := server.Client().Transport.(*http.Transport).Clone()
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		transport.TLSClientConfig.Certificates = []tls.Certificate{peer}
+		raw, _ := json.Marshal(plan.Signed)
+		req, e := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+standardV2PrivateHeldClosePath, bytes.NewReader(raw))
+		if e != nil {
+			t.Fatal(e)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, e := (&http.Client{Transport: transport, Timeout: 8 * time.Second}).Do(req)
+		if e != nil {
+			t.Fatal(e)
+		}
+		body, e := io.ReadAll(io.LimitReader(res.Body, 8192))
+		res.Body.Close()
+		server.Close()
+		transport.CloseIdleConnections()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if plan.WantConflict {
+			if res.StatusCode != http.StatusConflict {
+				t.Fatalf("expected fail-closed native paired close, got %d: %s", res.StatusCode, body)
+			}
+			continue
+		}
+		var out standardV2PrivateCloseOutcome
+		if res.StatusCode != 200 || standardV2PreflightDecode(body, &out) != nil || out.Replayed != plan.WantReplay ||
+			out.ReleaseEpoch != plan.Pins.ReleaseEpoch || out.EffectID != plan.Signed.Approval.Pair.effectID() ||
+			out.QtyRaw != plan.Signed.Approval.Pair.QtyRaw || out.TradeID == "" || out.EvidenceID == "" {
+			t.Fatalf("native private held close did not return exact committed result: %d %s", res.StatusCode, body)
+		}
+		applied = append(applied, out)
+	}
+	out, e := json.Marshal(applied)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "private-close-effects.json"), out, 0600); e != nil {
+		t.Fatal(e)
+	}
+	t.Log("actual private matcher mTLS held-close path used signed independent pair and dedicated canonical wallet; original immutable trade on replay")
 }
