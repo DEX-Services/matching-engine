@@ -1,0 +1,224 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/dex/matching-engine/internal/standingmark"
+)
+
+const key = "v2mark:BI2X"
+const quote = "BI2XUSD"
+const source = "bitdxfeed:BI2X"
+const contract = "BI2X-BI2XUSD"
+const maxMarkAge = 4 * time.Second
+const maxFrame = 4096
+
+var (
+	errReaderScope  = errors.New("standing BI2X reader denied")
+	errReadWithheld = errors.New("standing BI2X mark unavailable")
+	id              = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+	dnsName         = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+)
+
+type policy struct {
+	Version           int               `json:"version"`
+	Role              string            `json:"role"`
+	HostRef           string            `json:"hostRef"`
+	ReleaseRef        string            `json:"releaseRef"`
+	Contract          string            `json:"contract"`
+	Key               string            `json:"key"`
+	Source            string            `json:"source"`
+	Quote             string            `json:"quote"`
+	Address           string            `json:"address"`
+	ServerName        string            `json:"serverName"`
+	ServerSPKISHA256  string            `json:"serverSpkiSha256"`
+	ServerCAPEM       []byte            `json:"serverCaPem"`
+	ReaderUsername    string            `json:"readerUsername"`
+	ReaderPassword    string            `json:"readerPassword"`
+	LeaseIssuer       ed25519.PublicKey `json:"leaseIssuer"`
+	InitialGeneration uint64            `json:"initialGeneration"`
+}
+
+func (policy) String() string     { return "protected BI2X reader policy" }
+func (p policy) GoString() string { return p.String() }
+
+func digest(b []byte) string { d := sha256.Sum256(b); return hex.EncodeToString(d[:]) }
+func validDigest(s string) bool {
+	b, e := hex.DecodeString(s)
+	return e == nil && len(b) == 32 && hex.EncodeToString(b) == s && !bytes.Equal(b, make([]byte, 32))
+}
+func exactJSON(raw []byte, x any) bool {
+	if json.Unmarshal(raw, x) != nil {
+		return false
+	}
+	b, e := json.Marshal(x)
+	return e == nil && bytes.Equal(bytes.TrimSpace(raw), b)
+}
+func loadPolicy(path, sha string) (policy, *tls.Config, error) {
+	var p policy
+	b, e := standingmark.ReadPinnedConfig(path, sha, 128<<10)
+	if e != nil || !exactJSON(b, &p) || p.Version != 1 || p.Role != standingmark.Reader || !id.MatchString(p.HostRef) ||
+		!id.MatchString(p.ReleaseRef) || p.Contract != contract || p.Key != key || p.Source != source || p.Quote != quote ||
+		!validDigest(p.ServerSPKISHA256) || (!dnsName.MatchString(p.ServerName) && p.ServerName != "::1") ||
+		!id.MatchString(p.ReaderUsername) || p.ReaderUsername == "default" || len(p.ReaderPassword) < 32 || len(p.ReaderPassword) > 256 ||
+		p.InitialGeneration == 0 || len(p.LeaseIssuer) != ed25519.PublicKeySize || bytes.Equal(p.LeaseIssuer, make([]byte, ed25519.PublicKeySize)) {
+		return policy{}, nil, errReaderScope
+	}
+	a, e := netip.ParseAddrPort(p.Address)
+	if e != nil || a.Port() == 0 || a.Addr().Zone() != "" || a.Addr().Is4In6() || (!a.Addr().IsLoopback() && !a.Addr().IsPrivate()) {
+		return policy{}, nil, errReaderScope
+	}
+	ca := x509.NewCertPool()
+	if !ca.AppendCertsFromPEM(p.ServerCAPEM) {
+		return policy{}, nil, errReaderScope
+	}
+	pin := p.ServerSPKISHA256
+	c := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: p.ServerName, RootCAs: ca, VerifyConnection: func(s tls.ConnectionState) error {
+		if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 || digest(s.PeerCertificates[0].RawSubjectPublicKeyInfo) != pin {
+			return errReaderScope
+		}
+		return nil
+	}}
+	return p, c, nil
+}
+
+type reader struct {
+	floor      *floorStore
+	lease      *standingmark.Store
+	fetch      func(context.Context) ([]byte, error)
+	now        func() time.Time
+	lastWallMS int64
+}
+
+func openReader(policyPath, leasePath, dir, sha string) (*reader, error) {
+	p, c, e := loadPolicy(policyPath, sha)
+	if e != nil {
+		return nil, e
+	}
+	s, e := standingmark.Open(standingmark.Pins{Role: p.Role, HostRef: p.HostRef, ReleaseRef: p.ReleaseRef, PolicySHA256: sha,
+		LeasePath: leasePath, StateDir: dir, Issuer: p.LeaseIssuer, InitialGeneration: p.InitialGeneration})
+	if e != nil {
+		return nil, errReaderScope
+	}
+	f, e := openFloor(dir, sha)
+	if e != nil {
+		s.Close()
+		return nil, e
+	}
+	// A consumed generation cannot silently recommence if its independent
+	// signed high-water record was removed. Only the explicit fixture seed
+	// permits a first start without that record.
+	if f.state.LeaseGeneration != 0 {
+		if _, e := readOwned(f.root, "highwater.json"); e != nil {
+			f.close()
+			s.Close()
+			return nil, errReaderScope
+		}
+	}
+	return &reader{floor: f, lease: s, now: time.Now, lastWallMS: f.state.WallUnixMS,
+		fetch: func(ctx context.Context) ([]byte, error) { return readOneTLS(ctx, p, c) }}, nil
+}
+func (r *reader) close() {
+	if r != nil {
+		r.floor.close()
+		r.lease.Close()
+	}
+}
+func (r *reader) check() (standingmark.Claims, error) {
+	n := r.now().UTC()
+	ms := n.UnixMilli()
+	if n.IsZero() || ms < r.lastWallMS || r.floor.check() != nil {
+		return standingmark.Claims{}, errReaderScope
+	}
+	r.lastWallMS = ms
+	raw := r.floor.state
+	if raw.Revoked {
+		return standingmark.Claims{}, standingmark.ErrRevoked
+	}
+	c, e := r.lease.Check(n)
+	if errors.Is(e, standingmark.ErrRevoked) {
+		raw.Revoked, raw.WallUnixMS = true, ms
+		if r.floor.save(raw) != nil {
+			return standingmark.Claims{}, errReaderScope
+		}
+		return standingmark.Claims{}, standingmark.ErrRevoked
+	}
+	if e != nil || c.Generation < raw.LeaseGeneration || (c.Generation == raw.LeaseGeneration && c.ExpiresUnixMS != raw.LeaseExpiresUnixMS) {
+		return standingmark.Claims{}, errReaderScope
+	}
+	if c.Generation > raw.LeaseGeneration {
+		raw.LeaseGeneration, raw.LeaseExpiresUnixMS, raw.WallUnixMS = c.Generation, c.ExpiresUnixMS, ms
+		if r.floor.save(raw) != nil {
+			return standingmark.Claims{}, errReaderScope
+		}
+	}
+	return c, nil
+}
+func (r *reader) step(ctx context.Context) (evidence, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return evidence{}, errReaderScope
+	}
+	a, e := r.check()
+	if e != nil {
+		return evidence{}, e
+	}
+	work, stop := context.WithDeadline(ctx, a.Deadline())
+	raw, readErr := r.fetch(work)
+	readCanceled := work.Err() != nil
+	stop()
+	// Authenticate exact same lease again after the network read. A newer
+	// standing lease starts the next poll, not authority for this sample.
+	b, e := r.check()
+	if e != nil {
+		return evidence{}, e
+	}
+	if a != b || readErr != nil || readCanceled || ctx.Err() != nil {
+		return evidence{}, errReadWithheld
+	}
+	checkedAt := r.now().UTC()
+	if checkedAt.UnixMilli() < r.lastWallMS || !checkedAt.Before(b.Deadline()) {
+		return evidence{}, errReadWithheld
+	}
+	r.lastWallMS = checkedAt.UnixMilli()
+	m, e := parseMark(raw, checkedAt)
+	if e != nil {
+		return evidence{}, errReadWithheld
+	}
+	st := r.floor.state
+	if m.SourceUnixMS < st.MarkUnixMS || (m.SourceUnixMS == st.MarkUnixMS && m.RawDigest != st.MarkDigest) {
+		return evidence{}, errReadWithheld
+	}
+	if m.SourceUnixMS == st.MarkUnixMS {
+		return evidence{}, nil
+	}
+	st.MarkUnixMS, st.MarkDigest, st.WallUnixMS = m.SourceUnixMS, m.RawDigest, r.lastWallMS
+	if r.floor.save(st) != nil {
+		return evidence{}, errReaderScope
+	}
+	confirmed, gateErr := r.check()
+	if gateErr != nil {
+		return evidence{}, gateErr
+	}
+	if confirmed != b || r.lastWallMS >= m.SourceUnixMS+maxMarkAge.Milliseconds() {
+		return evidence{}, errReadWithheld
+	}
+	return evidence{State: "MARK_VERIFIED", SourceTimestampUnixMS: m.SourceUnixMS, LeaseGeneration: b.Generation}, nil
+}
+
+func paths(root string) (string, string, string) {
+	return filepath.Join(root, "policy.json"), filepath.Join(root, "lease.json"), filepath.Join(root, "state")
+}
