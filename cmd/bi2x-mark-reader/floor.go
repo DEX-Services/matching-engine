@@ -36,19 +36,34 @@ func privateOwner(i os.FileInfo, mode os.FileMode) bool {
 	s, ok := i.Sys().(*syscall.Stat_t)
 	return ok && int(s.Uid) == os.Geteuid() && i.Mode().Perm() == mode
 }
+func regularOwnedState(st os.FileInfo) bool {
+	return st != nil && st.Mode().IsRegular() && privateOwner(st, 0600) &&
+		st.Size() > 0 && st.Size() <= 16384 && st.Sys().(*syscall.Stat_t).Nlink == 1
+}
+
 func readOwned(root *os.Root, name string) ([]byte, error) {
+	if name == "" || filepath.Base(name) != name || name == "." || name == ".." {
+		return nil, errReaderScope
+	}
+	// os.Root limits escape from the root, but contained symlinks are
+	// not a valid way to select authenticated state or fixture evidence.
+	before, e := root.Lstat(name)
+	if e != nil || !regularOwnedState(before) {
+		return nil, errReaderScope
+	}
 	f, e := root.OpenFile(name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if e != nil {
 		return nil, errReaderScope
 	}
 	defer f.Close()
 	st, e := f.Stat()
-	if e != nil || !st.Mode().IsRegular() || !privateOwner(st, 0600) || st.Size() <= 0 || st.Size() > 16384 ||
-		st.Sys().(*syscall.Stat_t).Nlink != 1 {
+	if e != nil || !regularOwnedState(st) || !os.SameFile(before, st) {
 		return nil, errReaderScope
 	}
 	b, e := io.ReadAll(io.LimitReader(f, 16385))
-	if e != nil || int64(len(b)) != st.Size() {
+	after, statErr := root.Lstat(name)
+	if e != nil || int64(len(b)) != st.Size() || statErr != nil || !regularOwnedState(after) ||
+		!os.SameFile(st, after) || after.Size() != st.Size() || !after.ModTime().Equal(st.ModTime()) {
 		return nil, errReaderScope
 	}
 	return b, nil
@@ -61,12 +76,16 @@ func openFloor(path, sha string) (*floorStore, error) {
 	if e != nil || p != path {
 		return nil, errReaderScope
 	}
+	before, e := os.Lstat(path)
+	if e != nil || !before.IsDir() || !privateOwner(before, 0700) {
+		return nil, errReaderScope
+	}
 	r, e := os.OpenRoot(path)
 	if e != nil {
 		return nil, errReaderScope
 	}
 	st, e := r.Stat(".")
-	if e != nil || !st.IsDir() || !privateOwner(st, 0700) {
+	if e != nil || !st.IsDir() || !privateOwner(st, 0700) || !os.SameFile(before, st) {
 		r.Close()
 		return nil, errReaderScope
 	}

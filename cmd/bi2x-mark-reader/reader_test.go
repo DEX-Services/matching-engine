@@ -308,3 +308,48 @@ func TestNativeBI2XStandingReaderInterop(t *testing.T) {
 	}
 	t.Log("NATIVE_BI2X_STANDING_READER_" + strings.ReplaceAll(strings.ToUpper(request.Expect), "-", "_"))
 }
+
+func TestStandingReaderRejectsLinkedOwnerFloorAndMarker(t *testing.T) {
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	sha := strings.Repeat("a", 64)
+	seedFixtureFloor(t, dir, sha)
+	f, e := openFloor(dir, sha)
+	if e != nil || f == nil {
+		t.Fatal("genuine rooted floor refused", e)
+	}
+	defer f.close()
+	target := filepath.Join(dir, "pointed-floor.json")
+	if e = os.Rename(filepath.Join(dir, floorFile), target); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(filepath.Base(target), filepath.Join(dir, floorFile)); e != nil {
+		t.Fatal(e)
+	}
+	if e = f.check(); !errors.Is(e, errReaderScope) {
+		t.Fatal("running reader trusted linked floor")
+	}
+	if cold, e := openFloor(dir, sha); cold != nil || !errors.Is(e, errReaderScope) {
+		t.Fatal("cold reader trusted linked floor")
+	}
+	if e = os.Remove(filepath.Join(dir, floorFile)); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Link(target, filepath.Join(dir, floorFile)); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = readOwned(f.root, floorFile); !errors.Is(e, errReaderScope) {
+		t.Fatal("reader trusted multiply linked protected file")
+	}
+	if e = os.Remove(filepath.Join(dir, floorFile)); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Symlink(filepath.Base(target), filepath.Join(dir, "reader-fixture.marker")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e = readOwned(f.root, "reader-fixture.marker"); !errors.Is(e, errReaderScope) {
+		t.Fatal("fixture evidence trusted a contained alias")
+	}
+}
