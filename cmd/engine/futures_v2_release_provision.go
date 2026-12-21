@@ -23,14 +23,15 @@ import (
 const standardV2OperatorDirectory = "/etc/bitdx/futures-v2"
 const standardV2OperatorAnchor = "hold.json"
 const standardV2OperatorManifest = "candidate.json"
+const standardV2OperatorFeed = "platform-feed.json"
 
 var errV2OperatorProvision = errors.New("protected Futures V2 operator provisioning unavailable")
 
 type standardV2OperatorHold struct {
-	Version          int
-	HostRef, Release string
-	Symbols          []string
-	CandidateSHA256  string
+	Version                             int
+	HostRef, Release                    string
+	Symbols                             []string
+	CandidateSHA256, PlatformFeedSHA256 string
 }
 
 type standardV2OperatorTLS struct {
@@ -71,6 +72,7 @@ type standardV2ProductionProvision struct {
 	cfg      standardV2CandidateConfig
 	provider *standardV2SignedRuntimeProvider
 	listener standardV2PrivateListenerConfig
+	platform *standardV2PlatformFeed
 }
 
 func (*standardV2ProductionProvision) String() string {
@@ -82,6 +84,9 @@ func (*standardV2ProductionProvision) MarshalJSON() ([]byte, error) {
 }
 
 func (p *standardV2ProductionProvision) close() {
+	if p != nil {
+		p.platform.close()
+	}
 	if p != nil && p.provider != nil {
 		for _, l := range p.provider.Lanes {
 			if l.Close != nil {
@@ -132,20 +137,35 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 		return nil, errV2OperatorProvision
 	}
 	p := &standardV2ProductionProvision{hold: holds}
+	if h.PlatformFeedSHA256 != "" {
+		var wire standardV2OperatorPlatformFeed
+		f, e := readProtectedV2OperatorFile(root, standardV2OperatorFeed, owner, 128<<10, true)
+		if e != nil || !validStandardV2Digest(h.PlatformFeedSHA256) || subtle.ConstantTimeCompare([]byte(h.PlatformFeedSHA256), []byte(standardV2PreflightDigest(f))) != 1 ||
+			standardV2PreflightDecode(f, &wire) != nil {
+			return nil, errV2OperatorProvision
+		}
+		p.platform, e = newStandardV2PlatformFeed(wire, h)
+		if e != nil {
+			return nil, e
+		}
+	}
 	if h.CandidateSHA256 == "" {
 		// Explicit durable hold-only policy permits safe legacy maintenance
 		// without standing up any new private matcher authority.
 		return p, nil
 	}
 	if !validStandardV2Digest(h.CandidateSHA256) {
+		p.close()
 		return nil, errV2OperatorProvision
 	}
 	payload, e := readProtectedV2OperatorFile(root, standardV2OperatorManifest, owner, 6<<20, true)
 	if e != nil || subtle.ConstantTimeCompare([]byte(h.CandidateSHA256), []byte(standardV2PreflightDigest(payload))) != 1 {
+		p.close()
 		return nil, errV2OperatorProvision
 	}
 	var wire standardV2OperatorCandidate
 	if standardV2PreflightDecode(payload, &wire) != nil {
+		p.close()
 		return nil, errV2OperatorProvision
 	}
 	if e = p.load(h, wire, now); e != nil {
@@ -315,9 +335,14 @@ func (p *standardV2ProductionProvision) prepare(ctx context.Context, r *matching
 type standardV2StageEntry struct {
 	Symbol string
 	State  string
+	Feed   string
 }
 
 func standardV2StagingInventory(reg *matching.Registry, staged *standardV2CandidateService) []standardV2StageEntry {
+	return standardV2StagingInventoryWithPlatform(reg, staged, "NOT_CONFIGURED")
+}
+
+func standardV2StagingInventoryWithPlatform(reg *matching.Registry, staged *standardV2CandidateService, platform string) []standardV2StageEntry {
 	var out []standardV2StageEntry
 	for _, m := range currentMarkets {
 		if m.market != models.Futures {
@@ -329,6 +354,10 @@ func standardV2StagingInventory(reg *matching.Registry, staged *standardV2Candid
 			// The BI2X platform feed requires its own downstream evidence,
 			// not the external USD/USDT scopes used for other contracts.
 			row.State = "PLATFORM_FEED_AND_RUNTIME_GATE_PENDING"
+			row.Feed = platform
+			if platform == "EXACT_NATIVE_FEED_OBSERVED" {
+				row.State = "PLATFORM_WALLET_RUNTIME_PENDING"
+			}
 		case reg != nil && errors.Is(reg.CheckLegacyBook(m.symbol, m.market), matching.ErrFuturesBookHeld):
 			row.State = "V1_HELD_V2_NOT_STAGED"
 			if staged != nil && staged.startup != nil && staged.startup.dispatch != nil {
@@ -340,4 +369,48 @@ func standardV2StagingInventory(reg *matching.Registry, staged *standardV2Candid
 		out = append(out, row)
 	}
 	return out
+}
+
+// Covers all Futures only if the exact catalog is represented once and
+// every entry has reached signed wallet + matcher recovery. A healthy
+// feed sample cannot satisfy the missing wallet stage on its own.
+func standardV2AllFuturesStaged(rows []standardV2StageEntry) bool {
+	want := map[string]bool{}
+	for _, m := range currentMarkets {
+		if m.market == models.Futures {
+			want[m.symbol] = true
+		}
+	}
+	if len(rows) != len(want) {
+		return false
+	}
+	for _, row := range rows {
+		if !want[row.Symbol] || row.State != "STAGED_ONLY" {
+			return false
+		}
+		if row.Symbol == standardV2BI2XContract && row.Feed != "EXACT_NATIVE_FEED_OBSERVED" {
+			return false
+		}
+		delete(want, row.Symbol)
+	}
+	return len(want) == 0
+}
+
+func (p *standardV2ProductionProvision) platformState(ctx context.Context) string {
+	if p == nil || p.platform == nil {
+		return "NOT_CONFIGURED"
+	}
+	_, e := p.platform.read(ctx)
+	switch {
+	case e == nil:
+		return "EXACT_NATIVE_FEED_OBSERVED"
+	case errors.Is(e, errV2PlatformQuote):
+		return "QUOTE_NOT_APPROVED"
+	case errors.Is(e, errV2PlatformIdentity):
+		return "SOURCE_OR_FRAME_NOT_APPROVED"
+	case errors.Is(e, errV2PlatformStale):
+		return "STALE_OR_FUTURE"
+	default:
+		return "UNAVAILABLE"
+	}
 }

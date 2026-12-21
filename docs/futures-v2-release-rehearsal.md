@@ -271,3 +271,29 @@ exposes it). BI2X is listed as platform-feed/runtime pending, retains its
 existing platform feed/V1 behavior, and is **not** mapped onto external-USDT
 feed approval. Before live activation it must acquire its own verified path.
 Cross/Market/general exit coverage is not extended by this wiring.
+
+### BI2X platform readiness is not wallet readiness
+
+A protected staging hold may pin an optional separate root-owned
+`platform-feed.json` by adding its exact digest as `PlatformFeedSHA256`.
+The file contains the host/release reference, exact `BI2X-BI2XUSD`
+contract, dedicated original `v2mark:BI2X` key, `bitdxfeed:BI2X` source,
+`BI2XUSD` quote, and a named least-privilege Redis ACL reader with
+explicit TLS server name, trusted CA and leaf public-key fingerprint.
+The matcher performs a bounded read-only GETRANGE to that one key; no
+fallback to `price:BI2X`, Binance, Coinbase or historical/cached values.
+A source must publish the exact native decimal and its original millisecond
+time, fresh within four seconds; neither the reader nor its test mocks an
+economic conversion between labels. The currently checked-in BI2X feed
+uses the legacy `BI2X/BIUSDB` label and is unchanged; the separate trusted
+publisher deliberately refuses publishing that label as a `BI2XUSD` mark.
+
+Even a valid native price only makes the feed dimension observed. BI2X
+still does not have a separately approved **standard** wallet/lease,
+signed recovery and secure publication scope, and this change doesn't add
+it to any of those mutation whitelists. The standard ten-contract
+readiness check therefore stays closed with nine candidate Books and a
+valid synthetic BI2X feed. Production needs an independently approved
+native quote publisher/read role and explicit BI2X canonical wallet plus
+recovery scope. No V2 listener starts; the V1 BI2X market and its feed are
+left as-is.

@@ -1509,7 +1509,8 @@ func main() {
 		// Do not bind the private mutation server before all required
 		// contracts, including the independently fed platform token, can
 		// pass the complete release and receipt-publisher gates.
-		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", standardV2StagingInventory(reg, staged))
+		coverage := standardV2StagingInventoryWithPlatform(reg, staged, v2Provision.platformState(ctx))
+		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", coverage, "all_contracts_staged", standardV2AllFuturesStaged(coverage))
 	}
 	if recoveryMgr != nil {
 		go recoveryMgr.runFlusher(ctx, 250*time.Millisecond)
