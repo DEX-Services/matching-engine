@@ -85,6 +85,33 @@ func TestNativeBI2XHeldCancelUsesDedicatedWallet(t *testing.T) {
 		rec.book.Stop()
 		t.Fatal("fixture signed inventory differs from the partial cancel case")
 	}
+	if f.Phase == "warm" {
+		// An active staged wallet intent correctly makes startup unresolved.
+		// Notify the independent fixture owner only AFTER verifying/restoring
+		// the native pre-intent checkpoint; never bypass the live check.
+		if e := os.WriteFile(filepath.Join(dir, "matcher-recovered"), []byte("BI2X_MATCHER_RECOVERED_V1\n"), 0600); e != nil {
+			rec.book.Stop()
+			t.Fatal(e)
+		}
+		approved := filepath.Join(dir, "cancel-approved")
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			info, e := os.Lstat(approved)
+			if e == nil {
+				if !info.Mode().IsRegular() || !walletBookOwned(info, 0600) ||
+					string(walletBookPrivateFile(t, dir, "cancel-approved")) != "BI2X_CANCEL_APPROVED_V1\n" {
+					rec.book.Stop()
+					t.Fatal("unexpected independent cancellation approval marker")
+				}
+				break
+			}
+			if !os.IsNotExist(e) || time.Now().After(deadline) || t.Context().Err() != nil {
+				rec.book.Stop()
+				t.Fatal("independent cancellation approval did not arrive", e)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	c, e := wallet.NewBI2XHeldCancelClient(cfg("cancel", f.CancelOrigin, "spiffe://fixture.local/shared-held-bi2x-cancel-writer"), f.CancelSPKI,
 		f.Release, f.ReleaseEpoch, f.Generation, f.Token, standardV2PreflightDigest([]byte(f.Token)))
 	if e != nil {
