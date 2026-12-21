@@ -44,21 +44,21 @@ func TestNativeBI2XHeldCloseUsesDedicatedWallet(t *testing.T) {
 			u.Path == "" && u.RawPath == "" && u.User == nil && !u.ForceQuery && u.RawQuery == "" && u.Fragment == ""
 	}
 	if standardV2PreflightDecode(walletBookPrivateFile(t, dir, "inputs.json"), &f) != nil ||
-		(f.Phase != "warm" && f.Phase != "cold" && f.Phase != "unfunded") || !isLocal(f.CloseOrigin) ||
+		(f.Phase != "warm" && f.Phase != "cold" && f.Phase != "underfunded") || !isLocal(f.CloseOrigin) ||
 		f.Release != "canonical-fixture-release" || f.Writer != "fixture-independent-bi2x-writer" || f.ReleaseEpoch != 11 || f.Generation != 15 ||
 		(f.Phase != "cold" && (!isLocal(f.RecoveryOrigin) || f.Approval != "fixture-independent-checkpoint-issuer" ||
 			f.PairSigner.Equal(f.Signer))) ||
 		(f.Phase == "warm" && (f.Checkpoint != "fixture-bi2x-preclose-checkpoint" || f.Sequence != 4)) ||
 		(f.Phase == "cold" && f.Checkpoint != "fixture-bi2x-preclose-checkpoint") ||
-		(f.Phase == "unfunded" && (f.Checkpoint != "fixture-bi2x-postclose-checkpoint" || f.Sequence != 5)) {
+		(f.Phase == "underfunded" && (f.Checkpoint != "fixture-bi2x-postclose-checkpoint" || f.Sequence != 5)) {
 		t.Fatal("unexpected paired close native fixture scope")
 	}
 	p := f.SignedPair.Approval.Pair
 	if p.Scope.Symbol != standardV2BI2XContract || p.Scope.Release != f.Release || p.Scope.Writer != f.Writer || p.Scope.Epoch != f.Generation ||
 		p.Scope.Checkpoint != f.Checkpoint || p.QtyRaw != 100_000_000 || p.Long.LimitRaw != 11_000_000_000 || !p.LongMaker ||
 		f.SignedPair.Approval.FeePolicyRef != "fixture-bi2x-independently-zero-closing-fee" ||
-		(f.Phase == "unfunded" && f.SignedPair.Approval.ApprovalRef != "fixture-bi2x-underfunded-dual-approval") ||
-		(f.Phase != "unfunded" && f.SignedPair.Approval.ApprovalRef != "fixture-bi2x-funded-dual-approval") {
+		(f.Phase == "underfunded" && f.SignedPair.Approval.ApprovalRef != "fixture-bi2x-underfunded-dual-approval") ||
+		(f.Phase != "underfunded" && f.SignedPair.Approval.ApprovalRef != "fixture-bi2x-funded-dual-approval") {
 		t.Fatal("pair has unsupported exact release or economics")
 	}
 	cfg := func(prefix, origin, writer string) wallet.Config {
@@ -177,7 +177,7 @@ func TestNativeBI2XHeldCloseUsesDedicatedWallet(t *testing.T) {
 		mutate(&bad.Approval)
 		call(bi2xPrivateHeldClosePath, bad, 409)
 	}
-	if f.Phase == "unfunded" {
+	if f.Phase == "underfunded" {
 		call(bi2xPrivateHeldClosePath, f.SignedPair, 409)
 		call(bi2xPrivateHeldClosePath, f.SignedPair, 409) // prepared but uncommitted cannot rematch
 		t.Log("canonical same-contract BI2X funding insufficient; actual native matcher produced no committed close")
