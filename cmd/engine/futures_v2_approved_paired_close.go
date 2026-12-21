@@ -48,9 +48,13 @@ func standardV2PairedCloseApprovalBytes(a standardV2PairedCloseApproval) []byte 
 }
 
 func verifyStandardV2PairedCloseApproval(p standardV2PairedClosePins, v standardV2SignedPairedClose, now time.Time) error {
+	return verifyExactHeldPairedApproval(p, v, now, v.Approval.Pair.valid(p.Scope))
+}
+
+func verifyExactHeldPairedApproval(p standardV2PairedClosePins, v standardV2SignedPairedClose, now time.Time, validPair bool) error {
 	a := v.Approval
 	if len(p.Key) != ed25519.PublicKeySize || len(v.Signature) != ed25519.SignatureSize ||
-		p.ReleaseEpoch < 1 || now.IsZero() || a.Version != 1 || !a.Pair.valid(p.Scope) ||
+		p.ReleaseEpoch < 1 || now.IsZero() || a.Version != 1 || !validPair ||
 		a.ReleaseEpoch != p.ReleaseEpoch || a.ApprovalRef != p.ApprovalRef || a.FeePolicyRef != p.FeePolicyRef ||
 		!v2DispatchID.MatchString(p.ApprovalRef) || !v2DispatchID.MatchString(p.FeePolicyRef) ||
 		!v2DispatchID.MatchString(a.LongConsentRef) || !v2DispatchID.MatchString(a.ShortConsentRef) ||

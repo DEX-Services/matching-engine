@@ -115,7 +115,7 @@ func TestNativeSharedHeldBI2XJoinsTenStagedAndNeverAdmits(t *testing.T) {
 		t.Fatal("native platform proof went stale")
 	}
 	candidate := &standardV2CandidateService{startup: staged}
-	foreignRelease := *entry
+	foreignRelease := standardV2BI2XHeldRecovered{book: entry.book, snapshot: entry.snapshot}
 	foreignRelease.snapshot.Release = "fixture-unrelated-release"
 	if standardV2AllFuturesStaged(standardV2StagingInventoryWithBI2X(reg, candidate, "EXACT_NATIVE_FEED_OBSERVED", &foreignRelease)) {
 		t.Fatal("mixed-release recovery completed all-ten stage")

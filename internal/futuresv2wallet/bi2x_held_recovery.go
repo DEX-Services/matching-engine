@@ -58,16 +58,22 @@ func (c *BI2XHeldRecoveryClient) Close() {
 }
 
 func (c *BI2XHeldRecoveryClient) Read(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
-	return c.read(ctx, false)
+	return c.read(ctx, false, false)
 }
 
 // ReadForCancel exactly extends held recovery with canonical cancellation
 // evidence. The normal opening-only startup reader still rejects these effects.
 func (c *BI2XHeldRecoveryClient) ReadForCancel(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
-	return c.read(ctx, true)
+	return c.read(ctx, true, false)
 }
 
-func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled bool) (BI2XHeldRecoverySnapshot, error) {
+// Closing recovery requires an independently approved exact exit mirror.
+// Normal opening staging and cancellation-only recovery cannot use it.
+func (c *BI2XHeldRecoveryClient) ReadForClose(ctx context.Context) (BI2XHeldRecoverySnapshot, error) {
+	return c.read(ctx, true, true)
+}
+
+func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled, closed bool) (BI2XHeldRecoverySnapshot, error) {
 	var z BI2XHeldRecoverySnapshot
 	if c == nil || ctx == nil {
 		return z, ErrAuthority
@@ -94,6 +100,11 @@ func (c *BI2XHeldRecoveryClient) read(ctx context.Context, cancelled bool) (BI2X
 			prefix = "reserve-v2-"
 		case "opening":
 			prefix = "book-"
+		case "closing":
+			if !closed {
+				return z, ErrAuthority
+			}
+			prefix = "close-"
 		case "cancel":
 			if !cancelled {
 				return z, ErrAuthority

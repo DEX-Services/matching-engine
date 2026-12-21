@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/matching"
@@ -33,8 +34,9 @@ type standardV2BI2XHeldStage struct {
 }
 
 type standardV2BI2XHeldRecovered struct {
-	book     *matching.Engine                // never installed in either router/registry
-	snapshot wallet.BI2XHeldRecoverySnapshot // native positions/effects/outbox; read-only, no publish provenance
+	book        *matching.Engine                // never installed in either router/registry
+	snapshot    wallet.BI2XHeldRecoverySnapshot // native positions/effects/outbox; read-only, no publish provenance
+	claimedExit atomic.Bool                     // one owner of this disposable exit mirror, never both routes
 }
 
 func newStandardV2BI2XHeldStage(w standardV2OperatorBI2XHeld, h standardV2OperatorHold) (*standardV2BI2XHeldStage, error) {
@@ -64,17 +66,33 @@ type standardV2BI2XHeldNoSettle struct{}
 func (standardV2BI2XHeldNoSettle) Settle(*models.Trade) error { return errV2LaneAuthority }
 
 func (s *standardV2BI2XHeldStage) prepare(ctx context.Context, legacy *matching.Registry) (*standardV2BI2XHeldRecovered, error) {
-	return s.prepareForExit(ctx, legacy, false)
+	if s == nil {
+		return nil, errV2LaneAuthority
+	}
+	return s.prepareExact(ctx, legacy, s.w.Read)
 }
 
 func (s *standardV2BI2XHeldStage) prepareForExit(ctx context.Context, legacy *matching.Registry, cancelled bool) (*standardV2BI2XHeldRecovered, error) {
+	if s == nil {
+		return nil, errV2LaneAuthority
+	}
+	if cancelled {
+		return s.prepareExact(ctx, legacy, s.w.ReadForCancel)
+	}
+	return s.prepareExact(ctx, legacy, s.w.Read)
+}
+
+func (s *standardV2BI2XHeldStage) prepareForClose(ctx context.Context, legacy *matching.Registry) (*standardV2BI2XHeldRecovered, error) {
+	if s == nil {
+		return nil, errV2LaneAuthority
+	}
+	return s.prepareExact(ctx, legacy, s.w.ReadForClose)
+}
+
+func (s *standardV2BI2XHeldStage) prepareExact(ctx context.Context, legacy *matching.Registry, read func(context.Context) (wallet.BI2XHeldRecoverySnapshot, error)) (*standardV2BI2XHeldRecovered, error) {
 	if s == nil || legacy == nil || s.scope.Symbol != standardV2BI2XContract ||
 		!errors.Is(legacy.CheckLegacyBook(s.scope.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
 		return nil, errV2LaneAuthority
-	}
-	read := s.w.Read
-	if cancelled {
-		read = s.w.ReadForCancel
 	}
 	snap, e := read(ctx)
 	if e != nil {

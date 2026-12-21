@@ -44,7 +44,11 @@ func (p standardV2ClosePair) effectID() string {
 	}{1, p.Scope.Release, p.Scope.Symbol, p.Long.LotID, p.Short.LotID, p.Long.Version, p.Short.Version})
 }
 func (p standardV2ClosePair) valid(scope futuresV2Scope) bool {
-	if p.Scope != scope || !futuresv2scope.EligibleContract(scope.Symbol) || scope.Epoch < 1 || scope.DrainOnly ||
+	return futuresv2scope.EligibleContract(scope.Symbol) && p.validExact(scope)
+}
+
+func (p standardV2ClosePair) validExact(scope futuresV2Scope) bool {
+	if p.Scope != scope || scope.Epoch < 1 || scope.DrainOnly ||
 		!v2DispatchID.MatchString(scope.Release) || !v2DispatchID.MatchString(scope.Writer) || !v2DispatchID.MatchString(scope.Checkpoint) ||
 		p.QtyRaw <= 0 || p.Long.LotID == p.Short.LotID || p.Long.Account == p.Short.Account || p.Long.OrderID == p.Short.OrderID ||
 		p.Long.LimitRaw > p.Short.LimitRaw {
@@ -67,8 +71,7 @@ type standardV2PairedCloseAuthority interface {
 type standardV2PairedCloseGate struct {
 	ctx       context.Context
 	authority standardV2PairedCloseAuthority
-	client    standardV2WalletExecutor
-	lease     wallet.Lease
+	execute   func(context.Context, wallet.Command) (wallet.Receipt, error)
 	p         standardV2ClosePair
 	closed    bool
 }
@@ -118,12 +121,21 @@ func (g *standardV2PairedCloseGate) Settle(t *models.Trade) error {
 		PriceRaw: int64(t.Price), QuantityRaw: int64(t.Quantity)}
 	digest := standardV2Hash(c)
 	proof, e := g.authority.PreparePairedClose(g.ctx, c, digest)
-	if e != nil || proof.Fence != p.Scope || proof.CandidateDigest != digest || proof.EffectID != p.effectID() ||
+	if e != nil {
+		if wallet.IsOwnedCancelDenied(e) {
+			return errV2Conflict
+		}
+		if errors.Is(e, wallet.ErrUnknown) {
+			return wallet.ErrUnknown
+		}
+		return errV2LaneAuthority
+	}
+	if proof.Fence != p.Scope || proof.CandidateDigest != digest || proof.EffectID != p.effectID() ||
 		!v2DispatchID.MatchString(proof.EvidenceID) {
 		return errV2LaneAuthority
 	}
 	cmd := wallet.Command{Version: wallet.Version, Kind: "execute", EffectID: proof.EffectID, Symbol: p.Scope.Symbol, EvidenceID: proof.EvidenceID}
-	r, e := g.client.Execute(g.ctx, g.lease, cmd)
+	r, e := g.execute(g.ctx, cmd)
 	if e != nil {
 		var rejected *wallet.Rejected
 		if errors.As(e, &rejected) {
@@ -157,7 +169,17 @@ func matchStandardV2PairedClose(ctx context.Context, legacy *matching.Registry, 
 }
 func rehearseStandardV2PairedClose(ctx context.Context, legacy *matching.Registry, p standardV2ClosePair,
 	a standardV2PairedCloseAuthority, client standardV2WalletExecutor, lease wallet.Lease, pub matching.EventPublisher) (*models.Trade, error) {
-	if ctx == nil || legacy == nil || a == nil || client == nil || pub == nil || !p.valid(p.Scope) ||
+	if client == nil || !p.valid(p.Scope) {
+		return nil, errV2LaneAuthority
+	}
+	return matchExactHeldPairedBook(ctx, legacy, p, a, func(c context.Context, cmd wallet.Command) (wallet.Receipt, error) {
+		return client.Execute(c, lease, cmd)
+	}, pub)
+}
+
+func matchExactHeldPairedBook(ctx context.Context, legacy *matching.Registry, p standardV2ClosePair, a standardV2PairedCloseAuthority,
+	execute func(context.Context, wallet.Command) (wallet.Receipt, error), pub matching.EventPublisher) (*models.Trade, error) {
+	if ctx == nil || legacy == nil || a == nil || execute == nil || pub == nil || !p.validExact(p.Scope) ||
 		!errors.Is(legacy.CheckLegacyBook(p.Scope.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
 		return nil, errV2LaneAuthority
 	}
@@ -166,7 +188,7 @@ func rehearseStandardV2PairedClose(ctx context.Context, legacy *matching.Registr
 	if a.AssertCurrent(ctx, p.Scope) != nil {
 		return nil, errV2LaneAuthority
 	}
-	g := &standardV2PairedCloseGate{ctx: ctx, authority: a, client: client, lease: lease, p: p}
+	g := &standardV2PairedCloseGate{ctx: ctx, authority: a, execute: execute, p: p}
 	book := matching.NewEngine(p.Scope.Symbol, models.Futures, pub, g, nil, 0)
 	defer book.Stop()
 	order := func(l standardV2CloseLeg, side models.OrderSide) *models.Order {

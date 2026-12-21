@@ -40,7 +40,7 @@ func newBI2XHeldCancelLane(ctx context.Context, legacy *matching.Registry, recov
 		return nil, errV2LaneAuthority
 	}
 	s := recovered.snapshot
-	if !w.Matches(s.Release, s.Writer, s.ReleaseEpoch, s.WriterGeneration) {
+	if !w.Matches(s.Release, s.Writer, s.ReleaseEpoch, s.WriterGeneration) || !recovered.claimedExit.CompareAndSwap(false, true) {
 		return nil, errV2LaneAuthority
 	}
 	return &bi2xHeldCancelLane{scope: futuresV2Scope{Symbol: s.Symbol, Release: s.Release, Checkpoint: s.Checkpoint, Writer: s.Writer, Epoch: s.WriterGeneration},

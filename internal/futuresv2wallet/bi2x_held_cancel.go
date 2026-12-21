@@ -119,7 +119,7 @@ func bi2xHeldExitRoundTrip(ctx context.Context, h *http.Client, target string, l
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusBadRequest, http.StatusConflict:
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity:
 		return nil, &Rejected{Status: res.StatusCode}
 	}
 	media, _, e := mime.ParseMediaType(res.Header.Get("Content-Type"))
