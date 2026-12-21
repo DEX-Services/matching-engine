@@ -582,7 +582,7 @@ func main() {
 	// Use the same lifecycle as the standard candidate seam, but install
 	// neither approved evidence nor a live provider here. The active-mode
 	// gate above remains in force; ordinary startup preserves current V1.
-	futuresStartup, err := prepareStandardFuturesV2Startup(ctx, reg, standardV2CandidateConfig{}, nil, time.Now().UTC())
+	futuresStartup, err := registerStandardFuturesV2Runtime(ctx, reg, standardV2CandidateConfig{}, nil, time.Now().UTC())
 	if err != nil {
 		slog.Error("Futures routing unavailable", "err", err)
 		os.Exit(1)

@@ -67,3 +67,39 @@ reconciled rollback result only qualifies for human review. Exit 1 means
 proof was refused; exit 2 means the invocation was invalid. Unknown switches
 never fall through into normal matching startup. The no-argument service
 continues to enforce its existing activation guard.
+
+### Normal matcher startup registration boundary
+
+The standard binary now goes through `registerStandardFuturesV2Runtime`.
+Default startup supplies neither a release packet nor a runtime provider; V1 is
+unchanged, held markets have no automatic fallback, and V2 activation is still
+refused before infrastructure. There is no activation flag. A future protected
+composer must explicitly supply exact signed release evidence and every held
+contract's real runtime dependencies. Test fixtures are not startup inputs.
+
+For each authorized held contract, the provider verifies the approved release,
+market, custody and cash evidence, current writer lease and exact visible
+outbox. It sends a fresh, nonce-bound startup challenge to private pinned wallet
+mTLS `POST /internal/v2/futures/runtime-evidence`; the claimant does not
+supply candidate signing keys. This read-only exchange returns exact runtime
+statements independently signed by the configured wallet and delivery
+authorities, including narrow funded-exit and durable-receiver capability.
+The canonical evidence bytes are
+`BITDX_FUTURES_V2_RUNTIME_V1/<wallet|delivery>\n` followed by the canonical Go
+JSON struct. Recipient, cluster, topic, exact broker list/ISR digest and
+independently pinned verifier public key are included. Wallet, delivery,
+and verifier keys must be distinct. Expired, substituted or replayed
+statements are refused. The wallet's distinct signed recovery endpoint is
+then re-read and projected to the independently approved held Book digest.
+Secure Kafka metadata must match the provisioned topology. Metadata is not
+an ACL, signed receipt or proof of funds.
+
+The production wallet does not yet serve this signed runtime challenge and
+issue the necessary independent attestations; the complete canonical owned
+Book authority and real durable delivery runner are also unmounted. The
+lower-level standard order/cancel wrappers and partial SQL bindings do not
+call a real cross-service sink. The exact stage is intentionally blocked
+until the protected app-specific composer, receipt importer, on-commit
+wallet fence, independently reconciled and funded custody, and funded
+standard exit/recovery are verifiable. Do not weaken the gate or treat
+a declaration in environment configuration as signed authority.
