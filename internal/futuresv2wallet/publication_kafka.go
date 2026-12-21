@@ -35,7 +35,11 @@ func (t IsolatedKafkaTarget) valid() bool {
 }
 
 func (t IsolatedKafkaTarget) eligible(e PublicationJournalEvent) bool {
-	return t.valid() && e.stream == t.Stream && e.destination == t.Destination && e.expiresAt.After(time.Now().UTC()) &&
+	return t.valid() && kafkaJournalEventEligible(t.Stream, t.Destination, e)
+}
+
+func kafkaJournalEventEligible(stream PublicationStream, destination string, e PublicationJournalEvent) bool {
+	return e.stream == stream && e.destination == destination && e.expiresAt.After(time.Now().UTC()) &&
 		e.archive.DispatchNo > 0 && e.reference.Kind == "opening" && e.reference.EffectID == e.archive.EffectID &&
 		len(e.archive.Exact) > 0 && len(e.archive.Exact) <= maxPublicationEvent && ownedDigest(e.archive.Exact) == e.archive.EventHash
 }
@@ -47,7 +51,11 @@ type KafkaPublicationLocator struct {
 }
 
 func (l KafkaPublicationLocator) forTarget(t IsolatedKafkaTarget) bool {
-	return l.ClusterID == t.ClusterID && l.Topic == t.Topic && l.Partition == 0 && l.Offset >= 0
+	return kafkaLocatorMatches(l, t.ClusterID, t.Topic)
+}
+
+func kafkaLocatorMatches(l KafkaPublicationLocator, cluster, topic string) bool {
+	return l.ClusterID == cluster && l.Topic == topic && l.Partition == 0 && l.Offset >= 0
 }
 
 type isolatedKafkaSession struct {
@@ -119,15 +127,20 @@ func (p *IsolatedKafkaPublicationProducer) Produce(ctx context.Context, e Public
 	if err := p.s.verifyBroker(ctx); err != nil {
 		return zero, err
 	}
+	return produceKafkaJournalEvent(ctx, p.s.client, p.s.target.ClusterID, p.s.target.Topic, e)
+}
+
+func produceKafkaJournalEvent(ctx context.Context, client *kafka.Client, cluster, topic string, e PublicationJournalEvent) (KafkaPublicationLocator, error) {
+	var zero KafkaPublicationLocator
 	raw := e.Archive()
 	key := []byte(raw.EffectID)
 	rs := kafka.NewRecordReader(kafka.Record{Key: kafka.NewBytes(key), Value: kafka.NewBytes(raw.Exact), Headers: kafkaPublicationHeaders(e)})
-	r, err := p.s.client.Produce(ctx, &kafka.ProduceRequest{Topic: p.s.target.Topic, Partition: 0, Records: rs,
+	r, err := client.Produce(ctx, &kafka.ProduceRequest{Topic: topic, Partition: 0, Records: rs,
 		RequiredAcks: kafka.RequireAll, MessageVersion: 2})
 	if err != nil || r == nil || r.Error != nil || r.BaseOffset < 0 || len(r.RecordErrors) != 0 {
 		return zero, ErrPublicationUnknown
 	}
-	return KafkaPublicationLocator{p.s.target.ClusterID, p.s.target.Topic, 0, r.BaseOffset}, nil
+	return KafkaPublicationLocator{cluster, topic, 0, r.BaseOffset}, nil
 }
 
 func kafkaPublicationHeaders(e PublicationJournalEvent) []kafka.Header {
@@ -197,7 +210,12 @@ func (o *IsolatedKafkaDestinationObserver) Observe(ctx context.Context, e Public
 	if err := o.s.verifyBroker(ctx); err != nil {
 		return zero, err
 	}
-	f, err := o.s.client.Fetch(ctx, &kafka.FetchRequest{Topic: at.Topic, Partition: at.Partition, Offset: at.Offset,
+	return observeKafkaJournalEvent(ctx, o.s.client, o.s.target.Stream, o.s.target.Destination, o.s.target.ClusterID, o.s.target.Topic, o.id, o.key, o.store, e, at)
+}
+
+func observeKafkaJournalEvent(ctx context.Context, client *kafka.Client, stream PublicationStream, destination, cluster, topic, verifier string, key ed25519.PrivateKey, store KafkaObservedStore, e PublicationJournalEvent, at KafkaPublicationLocator) (SignedKafkaDestinationEvidence, error) {
+	var zero SignedKafkaDestinationEvidence
+	f, err := client.Fetch(ctx, &kafka.FetchRequest{Topic: at.Topic, Partition: at.Partition, Offset: at.Offset,
 		IsolationLevel: kafka.ReadCommitted, MinBytes: 1, MaxBytes: 64 << 10, MaxWait: 500 * time.Millisecond})
 	if err != nil || f == nil {
 		return zero, ErrPublicationUnknown
@@ -225,16 +243,16 @@ func (o *IsolatedKafkaDestinationObserver) Observe(ctx context.Context, e Public
 	if !verified || !e.expiresAt.After(time.Now().UTC()) {
 		return zero, ErrAuthority
 	}
-	now := KafkaDestinationEvidence{Version: 1, Stream: e.stream, Destination: e.destination, DispatchNo: e.archive.DispatchNo,
-		EffectID: e.archive.EffectID, EventDigest: e.archive.EventHash, Location: at, Verifier: o.id}
-	saved, err := o.store.PersistObserved(ctx, now)
+	now := KafkaDestinationEvidence{Version: 1, Stream: stream, Destination: destination, DispatchNo: e.archive.DispatchNo,
+		EffectID: e.archive.EffectID, EventDigest: e.archive.EventHash, Location: at, Verifier: verifier}
+	saved, err := store.PersistObserved(ctx, now)
 	if err != nil {
 		return zero, err
 	}
-	if !sameKafkaLogicalEvidence(saved, now) || !saved.Location.forTarget(o.s.target) {
+	if !sameKafkaLogicalEvidence(saved, now) || !kafkaLocatorMatches(saved.Location, cluster, topic) {
 		return zero, ErrAuthority
 	}
-	return SignedKafkaDestinationEvidence{Evidence: saved, Signature: ed25519.Sign(o.key, kafkaEvidenceBytes(saved))}, nil
+	return SignedKafkaDestinationEvidence{Evidence: saved, Signature: ed25519.Sign(key, kafkaEvidenceBytes(saved))}, nil
 }
 
 func exactKafkaRecord(e PublicationJournalEvent, r *kafka.Record) bool {
@@ -276,10 +294,17 @@ func kafkaEvidenceBytes(e KafkaDestinationEvidence) []byte {
 // approved consumer identity/public key. It does not import evidence to the
 // canonical wallet; only the independently authorized importer can do that.
 func VerifyKafkaDestinationAttestation(t IsolatedKafkaTarget, event PublicationJournalEvent, signed SignedKafkaDestinationEvidence, verifier string, key ed25519.PublicKey) (DestinationAttestation, error) {
+	if !t.eligible(event) {
+		return DestinationAttestation{}, ErrAuthority
+	}
+	return verifyKafkaJournalAttestation(t.Stream, t.Destination, t.ClusterID, t.Topic, event, signed, verifier, key)
+}
+
+func verifyKafkaJournalAttestation(stream PublicationStream, destination, cluster, topic string, event PublicationJournalEvent, signed SignedKafkaDestinationEvidence, verifier string, key ed25519.PublicKey) (DestinationAttestation, error) {
 	var zero DestinationAttestation
 	e := signed.Evidence
-	if !t.eligible(event) || !recoveryID.MatchString(verifier) || len(key) != ed25519.PublicKeySize ||
-		e.Version != 1 || e.Stream != t.Stream || e.Destination != t.Destination || !e.Location.forTarget(t) ||
+	if !recoveryID.MatchString(verifier) || len(key) != ed25519.PublicKeySize ||
+		e.Version != 1 || e.Stream != stream || e.Destination != destination || !kafkaLocatorMatches(e.Location, cluster, topic) ||
 		e.EffectID != event.archive.EffectID || e.EventDigest != event.archive.EventHash ||
 		e.DispatchNo != event.archive.DispatchNo || e.Verifier != verifier {
 		return zero, ErrAuthority
