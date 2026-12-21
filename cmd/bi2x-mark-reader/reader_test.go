@@ -214,6 +214,7 @@ func TestNativeBI2XStandingReaderInterop(t *testing.T) {
 		Expect               string `json:"expect"`
 		PolicySHA256         string `json:"policySha256"`
 		ExpectedSourceUnixMS int64  `json:"expectedSourceUnixMs,omitempty"`
+		ExpectedPrice        string `json:"expectedPrice,omitempty"`
 	}
 	if e != nil || json.Unmarshal(b, &request) != nil || !validDigest(request.PolicySHA256) {
 		t.Fatal("bad fixture request")
@@ -251,7 +252,23 @@ func TestNativeBI2XStandingReaderInterop(t *testing.T) {
 	defer r.close()
 	actual := r.fetch
 	calls := 0
-	r.fetch = func(ctx context.Context) ([]byte, error) { calls++; return actual(ctx) }
+	matchedPrice := false
+	r.fetch = func(ctx context.Context) ([]byte, error) {
+		calls++
+		b, e := actual(ctx)
+		if request.ExpectedPrice != "" && e == nil {
+			// Compare the exact TLS bytes with the matcher parser; never echo
+			// the mark or credentials as part of the fixture verdict.
+			if m, parseErr := parseMark(b, r.now().UTC()); parseErr == nil {
+				if m.Price.String() != request.ExpectedPrice {
+					t.Error("native parser did not preserve the independent fixture decimal")
+				} else {
+					matchedPrice = true
+				}
+			}
+		}
+		return b, e
+	}
 	if request.Expect == "serve" {
 		ctx, stop := context.WithTimeout(t.Context(), 12*time.Second)
 		defer stop()
@@ -269,7 +286,7 @@ func TestNativeBI2XStandingReaderInterop(t *testing.T) {
 	switch request.Expect {
 	case "fresh":
 		if e != nil || calls != 1 || x.State != "MARK_VERIFIED" || x.SourceTimestampUnixMS <= 0 ||
-			(request.ExpectedSourceUnixMS > 0 && x.SourceTimestampUnixMS != request.ExpectedSourceUnixMS) {
+			(request.ExpectedSourceUnixMS > 0 && x.SourceTimestampUnixMS != request.ExpectedSourceUnixMS) || (request.ExpectedPrice != "" && !matchedPrice) {
 			t.Fatal("exact true TLS probe did not verify", e)
 		}
 		b, _ := json.Marshal(x)
