@@ -111,41 +111,52 @@ type standardV2PrivateCancelLane struct {
 	Cancel func(context.Context, futuresV2Scope, wallet.OwnedCancelRequest) (wallet.OwnedCancelResult, error)
 }
 
+func readExactPrivateHeldCancelInput(w http.ResponseWriter, r *http.Request, path string, d *futuresV2OrderDispatch, pin standardV2PrivateGatewayIdentity) (recoveredFuturesV2Lane, wallet.OwnedCancelRequest, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.URL.Path != path || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.RawPath != "" {
+		http.NotFound(w, r)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	if !pin.matches(r) {
+		http.Error(w, "private gateway identity unavailable", 403)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	mt, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if e != nil || mt != "application/json" || len(r.Header.Values("Content-Type")) != 1 || len(r.Header.Values("Content-Encoding")) != 0 ||
+		len(r.Header.Values(futuresV2GatewayProofHeader)) != 0 || len(r.Header.Values("Authorization")) != 0 ||
+		len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("Origin")) != 0 {
+		http.Error(w, "invalid exact cancellation", 400)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+	var in wallet.OwnedCancelRequest
+	if e != nil || standardV2PreflightDecode(raw, &in) != nil || !in.Valid() {
+		http.Error(w, "invalid exact cancellation", 400)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	if d == nil || d.legacy == nil || d.closed.Load() || !errors.Is(d.legacy.CheckLegacyBook(in.Command.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
+		http.Error(w, "owned lane unavailable", 503)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	entry, found := d.lanes[in.Command.Symbol]
+	if !found || entry.scope.Release != in.ReleaseRef {
+		http.Error(w, "owned cancel release unavailable", 503)
+		return recoveredFuturesV2Lane{}, wallet.OwnedCancelRequest{}, false
+	}
+	return entry, in, true
+}
 func standardV2PrivateHeldCancelHTTP(d *futuresV2OrderDispatch, pin standardV2PrivateGatewayIdentity, lanes map[string]standardV2PrivateCancelLane) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Path != standardV2PrivateHeldCancelPath || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.RawPath != "" {
-			http.NotFound(w, r)
+		entry, in, ok := readExactPrivateHeldCancelInput(w, r, standardV2PrivateHeldCancelPath, d, pin)
+		if !ok {
 			return
 		}
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", 405)
-			return
-		}
-		if !pin.matches(r) {
-			http.Error(w, "private gateway identity unavailable", 403)
-			return
-		}
-		mt, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if e != nil || mt != "application/json" || len(r.Header.Values("Content-Type")) != 1 || len(r.Header.Values("Content-Encoding")) != 0 ||
-			len(r.Header.Values(futuresV2GatewayProofHeader)) != 0 || len(r.Header.Values("Authorization")) != 0 ||
-			len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("Origin")) != 0 {
-			http.Error(w, "invalid exact cancellation", 400)
-			return
-		}
-		raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
-		var in wallet.OwnedCancelRequest
-		if e != nil || standardV2PreflightDecode(raw, &in) != nil || !in.Valid() {
-			http.Error(w, "invalid exact cancellation", 400)
-			return
-		}
-		if d == nil || d.closed.Load() || !errors.Is(d.legacy.CheckLegacyBook(in.Command.Symbol, models.Futures), matching.ErrFuturesBookHeld) {
-			http.Error(w, "owned lane unavailable", 503)
-			return
-		}
-		entry, found := d.lanes[in.Command.Symbol]
 		l, ok := lanes[in.Command.Symbol]
-		if !found || !ok || l.Cancel == nil || entry.scope.Release != in.ReleaseRef || l.Epoch != in.ReleaseEpoch {
+		if !ok || l.Cancel == nil || l.Epoch != in.ReleaseEpoch {
 			http.Error(w, "owned cancel release unavailable", 503)
 			return
 		}

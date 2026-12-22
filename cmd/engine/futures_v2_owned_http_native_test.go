@@ -365,6 +365,17 @@ func nativePrivateHeldTLSRoundtrip(t *testing.T, ctx context.Context, dir string
 	}}))
 	cancelObserved := make(chan wallet.OwnedCancelResult, 4)
 	if cfg.Phase == "private-cancel" {
+		mux.HandleFunc(standardV2PrivateHeldCancelStatePath, standardV2PrivateHeldCancelStateHTTP(d, pin, map[string]standardV2PrivateCancelStateLane{l.scope.Symbol: {
+			Epoch: cfg.ReleaseEpoch,
+			Read: func(c context.Context, scope futuresV2Scope, in wallet.OwnedCancelRequest) (standardV2OwnedCancelState, error) {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				if l.blocked {
+					return standardV2OwnedCancelState{}, errV2LaneAuthority
+				}
+				return readPrivateOwnedCancelState(c, scope, in, l.authority, l.lease, func() error { return l.AssertCurrent(c, scope) })
+			},
+		}}))
 		mux.HandleFunc(standardV2PrivateHeldCancelPath, standardV2PrivateHeldCancelHTTP(d, pin, map[string]standardV2PrivateCancelLane{l.scope.Symbol: {
 			Epoch: cfg.ReleaseEpoch, Cancel: func(c context.Context, scope futuresV2Scope, in wallet.OwnedCancelRequest) (wallet.OwnedCancelResult, error) {
 				l.mu.Lock()
@@ -536,6 +547,52 @@ func runNativeBackendHeldCancelRoundtrip(t *testing.T, ctx context.Context, driv
 	if !strictNativeCancelPlan(raw, &in) || in.Command.OrderID != before.ID || in.Command.UserID != before.AccountID || in.Command.ExpectedVersion != 2 {
 		t.Fatal("wrong canonical cancel handoff plan")
 	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	readTransport := &http.Transport{
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots,
+			ServerName: "127.0.0.1", Certificates: []tls.Certificate{peer}, VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 {
+					return errV2LaneAuthority
+				}
+				cert := cs.PeerCertificates[0]
+				if len(cert.URIs) != 1 || cert.URIs[0].String() != server.URI ||
+					standardV2PreflightDigest(cert.RawSubjectPublicKeyInfo) != server.PublicKeyDigest {
+					return errV2LaneAuthority
+				}
+				return nil
+			}},
+	}
+	defer readTransport.CloseIdleConnections()
+	readClient := &http.Client{Transport: readTransport, Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	inspect := func() standardV2OwnedCancelState {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+standardV2PrivateHeldCancelStatePath, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err := readClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out standardV2OwnedCancelState
+		data, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+		if err != nil || len(data) > 4096 || res.StatusCode != 200 || standardV2PreflightDecode(data, &out) != nil ||
+			!out.validFor(in, out.WriterGeneration) || out.FilledRaw != int64(before.Filled) ||
+			bytes.Contains(data, []byte("walletTotal")) {
+			t.Fatalf("native owned cancellation inquiry rejected: HTTP %d", res.StatusCode)
+		}
+		return out
+	}
+	pre := inspect()
+	if pre.Status != models.StatusPartiallyFilled || pre.Version != 2 || pre.OpenHoldRaw != 22_000_000 ||
+		pre.PositionHoldRaw != 22_000_000 || pre.EffectID != "" {
+		t.Fatal("native owner inquiry did not prove exact filled state and remainder lock")
+	}
 	dir, e := os.MkdirTemp("/tmp", "bitdx-v2-wallet-interop-")
 	if e != nil {
 		t.Fatal(e)
@@ -584,6 +641,11 @@ func runNativeBackendHeldCancelRoundtrip(t *testing.T, ctx context.Context, driv
 	if _, ok := book.OrderByID(before.ID); ok {
 		t.Fatal("confirmed canceled remainder stayed in the native Book")
 	}
+	post := inspect()
+	if post.Status != models.StatusCancelled || post.Version != 3 || post.OpenHoldRaw != 0 ||
+		post.PositionHoldRaw != pre.PositionHoldRaw || post.EffectID != first.Receipt.EffectID {
+		t.Fatal("native owner inquiry did not preserve the position and prove the exact terminal effect")
+	}
 	write(exchange, "cancel-first-confirmed", []byte(first.Receipt.EffectID))
 	waitNativeCancelFile(t, ctx, exchange, "cancel-ready-replay")
 	run()
@@ -594,7 +656,10 @@ func runNativeBackendHeldCancelRoundtrip(t *testing.T, ctx context.Context, driv
 	if _, ok := book.OrderByID(before.ID); ok {
 		t.Fatal("cold replay recreated a canceled Book order")
 	}
-	t.Log("actual normal backend cancel HTTP through pinned matcher and native wallet confirmed the same partial-order receipt after cold PostgreSQL restart")
+	if cold := inspect(); cold != post {
+		t.Fatal("cold native owner inquiry changed the terminal order state or receipt")
+	}
+	t.Log("actual private owner inquiry and normal backend cancel HTTP through pinned matcher and native wallet confirmed the same partial-order receipt after cold PostgreSQL restart")
 }
 
 func strictNativeCancelPlan(raw []byte, out *wallet.OwnedCancelRequest) bool {
