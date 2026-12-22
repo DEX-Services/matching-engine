@@ -135,12 +135,24 @@ func (e *Engine) sweep() {
 		quoteAsset string
 	}
 	crossGroups := make(map[crossKey][]*settlement.Position)
+	// A recovered legacy row for a held contract is not ours to assess.
+	// For Cross, do not recalculate equity using an incomplete portfolio.
+	// Fence this account's Cross assessments before reading config or marks.
+	heldCrossAccounts := make(map[string]bool)
+	for _, pos := range allPositions {
+		if pos.Size.IsPositive() && pos.IsCrossMargin() && !e.legacyPositionAllowed(pos) {
+			heldCrossAccounts[pos.AccountID] = true
+		}
+	}
 
 	for _, pos := range allPositions {
-		if pos.Size.IsZero() || e.accountHeld(pos.AccountID) {
+		if pos.Size.IsZero() || !e.legacyPositionAllowed(pos) || e.accountHeld(pos.AccountID) {
 			continue
 		}
 		if pos.IsCrossMargin() {
+			if heldCrossAccounts[pos.AccountID] {
+				continue
+			}
 			cfg, err := e.symbols.Get(pos.Symbol, models.Futures)
 			if err != nil {
 				continue
@@ -523,8 +535,18 @@ func (e *Engine) forceCloseOption(pos *settlement.OptionsPosition, reservedColla
 	}
 }
 
+// legacyPositionAllowed consults the same immutable ownership registry used
+// by legacy order entry. A rejected book submit is too late: liquidation
+// can otherwise set or clear position state before it submits an order.
+func (e *Engine) legacyPositionAllowed(pos *settlement.Position) bool {
+	return pos != nil && e.registry != nil && e.registry.CheckLegacyBook(pos.Symbol, models.Futures) == nil
+}
+
 // checkIsolated evaluates a single isolated-margin position for liquidation.
 func (e *Engine) checkIsolated(pos *settlement.Position) {
+	if !e.legacyPositionAllowed(pos) {
+		return
+	}
 	cfg, err := e.symbols.Get(pos.Symbol, models.Futures)
 	if err != nil || cfg.MaintenanceMarginRate.IsZero() {
 		return
@@ -537,6 +559,9 @@ func (e *Engine) checkIsolated(pos *settlement.Position) {
 }
 
 func (e *Engine) checkIsolatedAtMark(pos *settlement.Position, mark, maintenanceRate fixedpoint.Fixed) {
+	if !e.legacyPositionAllowed(pos) {
+		return
+	}
 	var assessedRate *fixedpoint.Fixed
 	underMaintenance := !pos.MarginRatio(mark).GreaterThanOrEqual(maintenanceRate)
 	if e.feeAwareIsolatedEligible != nil && !pos.IsCrossMargin() &&
@@ -569,6 +594,11 @@ func (e *Engine) checkCross(positions []*settlement.Position, accountID, quoteAs
 	// largest loss must not starve liquidatable positions on other books.
 	attempted := make(map[string]bool, len(positions))
 	for len(positions) > 0 && !e.accountHeld(accountID) {
+		for _, pos := range positions {
+			if !e.legacyPositionAllowed(pos) {
+				return
+			}
+		}
 		marks = make(map[string]fixedpoint.Fixed, len(positions))
 		available = e.ledger.Available(accountID, models.Futures, quoteAsset)
 		equity, maintenance = available, 0
@@ -660,7 +690,7 @@ func (e *Engine) forceClose(assessed *settlement.Position, markPrice fixedpoint.
 }
 
 func (e *Engine) forceCloseAtRate(assessed *settlement.Position, markPrice fixedpoint.Fixed, assessedRate *fixedpoint.Fixed) {
-	if assessed == nil || !markPrice.IsPositive() || e.accountHeld(assessed.AccountID) {
+	if !e.legacyPositionAllowed(assessed) || !markPrice.IsPositive() || e.accountHeld(assessed.AccountID) {
 		return
 	}
 	pos := e.settlement.SetLiquidationPending(assessed, true)
