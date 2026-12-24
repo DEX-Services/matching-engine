@@ -35,6 +35,7 @@ const (
 	reqProtection
 	reqSpotBudgetPreview
 	reqV2OwnedLimitPreview
+	reqV2VerifyRestoredProjection
 )
 
 // StateCollector receives, from the engine goroutine, every resting-order
@@ -369,6 +370,16 @@ func (e *Engine) v2OwnedLimitPreview(order *models.Order, bestOnly bool) (orderb
 	return r.v2OwnedLimitPreview, r.err
 }
 
+// VerifyV2OwnedRestoredProjection checks the actual private Book after
+// restoring independently approved rows, without a new execution or event.
+func (e *Engine) VerifyV2OwnedRestoredProjection(expected []*models.Order) error {
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqV2VerifyRestoredProjection, orders: expected, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.err
+}
+
 // AllOrders returns every resting order in this engine's book. Blocks until
 // processed by the engine goroutine, consistent with Submit/Cancel/Modify.
 func (e *Engine) AllOrders() []*models.Order {
@@ -643,6 +654,13 @@ func (e *Engine) handle(req request) {
 			res.v2OwnedLimitPreview, res.err = e.book.V2OwnedPostOnlyPreview(req.order)
 		} else {
 			res.v2OwnedLimitPreview, res.err = e.book.V2OwnedLimitPreview(req.order)
+		}
+
+	case reqV2VerifyRestoredProjection:
+		if e.halted.Load() {
+			res.err = orderbook.ErrV2OwnedMirrorScope
+		} else {
+			res.err = e.book.VerifyV2OwnedRestoredProjection(req.orders)
 		}
 
 	case reqAllOrders:

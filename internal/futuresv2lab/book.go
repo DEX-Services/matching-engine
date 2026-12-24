@@ -202,11 +202,24 @@ func (s *Settlement) Settle(t *models.Trade) error {
 
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 	defer cancel()
-	if e = s.writer.RecordMatch(ctx, t.ID, x); e != nil {
+	writeCtx := ctx
+	if a := s.markIntent; a != nil {
+		// The existing min(mark, policy) expiry fences the tagged write.
+		// Recording immutable evidence may block until after that expiry.
+		var stop context.CancelFunc
+		writeCtx, stop = context.WithDeadline(ctx, a.expires)
+		defer stop()
+	}
+	if e = s.writer.RecordMatch(writeCtx, t.ID, x); e != nil {
 		return e
 	}
+	if a := s.markIntent; a != nil && (writeCtx.Err() != nil || !a.expires.After(time.Now())) {
+		// Keep the original immutable evidence for reconciliation, but do
+		// not dispatch an effect after the marked authorization expired.
+		return ErrMarkedGapDenied
+	}
 	effect := effectFor(t.ID)
-	if _, e = s.wallet.Execute(ctx, Command{Version: 2, Kind: "execute", EffectID: effect, Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident, WindowID: windowID, WindowVersion: windowVersion}); e != nil {
+	if _, e = s.wallet.Execute(writeCtx, Command{Version: 2, Kind: "execute", EffectID: effect, Symbol: s.symbol, EvidenceID: t.ID, IncidentID: incident, WindowID: windowID, WindowVersion: windowVersion}); e != nil {
 		return e
 	}
 	if s.wallet.writerLease != nil {

@@ -109,8 +109,16 @@ unpublished effects, stale/current-head mismatch or any unavailable contract
 keeps the whole candidate unavailable. Nothing from a local lease file or
 from Redis substitutes for canonical wallet authority.
 
-Before returning any dispatcher, preparation rechecks every recovered
-writer after the final Book is restored. An error cancels preparation and
+Before returning any dispatcher, preparation verifies the complete actual
+restored private Book against the approved ordinary recovery projection:
+both sides' price order, per-price FIFO CreatedNS/ID priority, exact order
+and owner terms, filled/remaining quantity and status, closed membership
+and both native reverse indexes. A partial, extra, malformed or reordered
+mirror does not install a writer. This check does not infer wallet versions,
+held balances or an authoritative current V3 source head, and cannot turn
+the startup LIMIT_GTC snapshot into a post-commit V3 recovery.
+Preparation rechecks every recovered writer after this final readback.
+An error cancels preparation and
 closes every partially opened Book and transport. Held contracts keep a
 deny route, never V1; non-enrolled contracts retain their prior V1 route.
 Closing a prepared candidate also refuses new held requests. This lifecycle

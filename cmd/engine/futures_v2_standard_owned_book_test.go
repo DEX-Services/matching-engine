@@ -522,3 +522,20 @@ func TestStandardV2OwnedBookReceiptCaptureCorrelation(t *testing.T) {
 		}
 	}
 }
+
+func TestStandardV2OwnedBookRefusesAboveCanonicalRecoveryCapacity(t *testing.T) {
+	ctx := context.Background()
+	scope := standardExecutionScope()
+	f := newOwnedFixture(t, filepath.Join(t.TempDir(), "oversize-recovery.json"), scope)
+	for i := 0; i <= orderbook.V2OwnedRestoredOrderCapacity; i++ {
+		r := futuresV2Request{Operation: futuresV2Place, Symbol: scope.Symbol, Account: "fixture-maker-" + strconv.Itoa(i), ClientID: "maker",
+			Side: models.Buy, Price: fp.FromInt64(100), Qty: fp.FromInt64(1), Leverage: 10}
+		id := standardV2OrderID(scope, r)
+		f.Orders[id] = standardV2OwnedOrder{ID: id, Place: r, Version: 1, HeldRaw: 10_000_000, CreatedNS: int64(i + 1), Status: models.StatusOpen}
+	}
+	lane := &standardV2OwnedBook{ctx: ctx, scope: scope, a: f, exec: f}
+	defer lane.Close()
+	if _, e := lane.Recover(ctx, scope.Symbol); !errors.Is(e, errV2LaneAuthority) || lane.ref != nil || len(f.Commands) != 0 || len(f.Applied) != 0 {
+		t.Fatal("out-of-contract recovery installed a mirror or changed fixture custody", e)
+	}
+}

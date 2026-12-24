@@ -155,7 +155,8 @@ func (b *standardV2OwnedBook) Recover(ctx context.Context, symbol string) (futur
 		return futuresV2Scope{}, errV2LaneAuthority
 	}
 	snap, e := b.a.ReadBook(ctx, b.scope)
-	if e != nil || snap.Scope != b.scope || snap.UnresolvedEffects != 0 {
+	if e != nil || snap.Scope != b.scope || snap.UnresolvedEffects != 0 ||
+		len(snap.Orders) > orderbook.V2OwnedRestoredOrderCapacity {
 		return futuresV2Scope{}, errV2LaneAuthority
 	}
 	cp, e := b.a.RecoverCutover(ctx, b.scope)
@@ -192,7 +193,8 @@ func (b *standardV2OwnedBook) Recover(ctx context.Context, symbol string) (futur
 	}
 	gate := &standardV2BookSettlement{ctx: b.ctx, scope: b.scope, authority: b.a, client: b.exec, lease: b.lease}
 	book := matching.NewEngine(symbol, models.Futures, standardV2MirrorEvents{}, gate, nil, 0)
-	if e := book.Restore(rows); e != nil || b.a.AssertCurrent(ctx, b.scope) != nil {
+	if e := book.Restore(rows); e != nil || book.VerifyV2OwnedRestoredProjection(rows) != nil ||
+		b.a.AssertCurrent(ctx, b.scope) != nil {
 		book.Stop()
 		return futuresV2Scope{}, errV2LaneAuthority
 	}

@@ -5,6 +5,7 @@ package futuresv2lab
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -134,5 +135,70 @@ func TestClientRefusesExternalAddressRedirectAndDefiniteRejectionDoesNotRetry(t 
 	h, ok := e.(*HTTPError)
 	if !ok || h.Status != 307 || calls.Load() != 1 {
 		t.Fatalf("client unexpectedly followed redirect or retried: err=%v count=%d", e, calls.Load())
+	}
+}
+
+type expiredMarkedEvidence struct {
+	id       string
+	match    MatchEvidence
+	deadline time.Time
+	calls    int
+	until    time.Time
+}
+
+func (w *expiredMarkedEvidence) RecordMatch(ctx context.Context, id string, x MatchEvidence) error {
+	w.id, w.match, w.calls = id, x, w.calls+1
+	w.deadline, _ = ctx.Deadline()
+	// Synthetic durable evidence acknowledgement arrives only after its
+	// pre-existing fixed marked authority expires.
+	wait := time.Until(w.until)
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		<-timer.C
+	}
+	return nil
+}
+
+func TestMarkedGapEvidenceAckAfterExpiryRefusesExecute(t *testing.T) {
+	writer := &expiredMarkedEvidence{}
+	// Deliberately no HTTP client: wrong dispatch would return ErrWriterLease,
+	// never connect to a wallet or exercise an external system.
+	s, e := NewSettlement(context.Background(), testSymbol, writer, &Client{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	buy, sell := order("buyer-visible", "buyer", models.Buy, "1", true, true), order("seller-visible", "seller", models.Sell, "1", false, true)
+	buy.ReduceOnlyGeneration, sell.ReduceOnlyGeneration = "buy-lot", "sell-lot"
+	for _, b := range []Binding{{buy.ID, buy.AccountID, buy.ReduceOnlyGeneration, models.Buy, 1, buy.Quantity, true},
+		{sell.ID, sell.AccountID, sell.ReduceOnlyGeneration, models.Sell, 1, sell.Quantity, true}} {
+		if e = s.Bind(b); e != nil {
+			t.Fatal(e)
+		}
+	}
+	start := time.Now()
+	expire := start.Add(300 * time.Millisecond)
+	writer.until = expire
+	s.markIntent = &markedGapIntent{maker: buy.ID, taker: sell.ID, forcedLot: sell.ReduceOnlyGeneration,
+		oppositeLot: buy.ReduceOnlyGeneration, mode: "bankruptcy-gap", incident: "fixture-incident", side: models.Sell,
+		actualPrice: buy.Price, quantity: buy.Quantity, expires: expire, markPrice: buy.Price,
+		observed: start, policy: "fixture-policy"}
+	trade := &models.Trade{ID: "fixture-trade", Symbol: testSymbol, Market: models.Futures,
+		MakerOrderID: buy.ID, TakerOrderID: sell.ID, MakerSide: models.Buy, Price: buy.Price, Quantity: buy.Quantity,
+		ExecutedAt: start, BuyOrder: buy, SellOrder: sell}
+	if e = s.Settle(trade); !errors.Is(e, ErrMarkedGapDenied) {
+		t.Fatal("late marked proof dispatched or wrong refusal", e)
+	}
+	if writer.calls != 1 || writer.id != trade.ID || writer.deadline.IsZero() || writer.deadline.After(expire) ||
+		writer.match.IncidentID != "fixture-incident" || writer.match.Mode != "bankruptcy-gap" ||
+		writer.match.MarkPriceRaw != int64(buy.Price) || writer.match.ObservedAtUnixNano != start.UnixNano() ||
+		writer.match.PolicyID != "fixture-policy" || writer.match.ForcedSide != "SELL" {
+		t.Fatal("original immutable mark evidence or exact deadline not retained")
+	}
+	for _, o := range []*models.Order{buy, sell} {
+		b := s.bound[o.ID]
+		if b.Version != 1 || b.Remaining != o.Quantity {
+			t.Fatal("denied marked effect changed binding")
+		}
 	}
 }
