@@ -162,11 +162,11 @@ func newStandardV2BI2XHeldRuntimeProof(w standardV2OperatorBI2XHeldRuntime, h st
 }
 
 func (p *standardV2BI2XHeldRuntimeProof) state(ctx context.Context, reg *matching.Registry, stock *standardV2CandidateService,
-	mirror *standardV2BI2XHeldRecovered, coverage []standardV2StageEntry, now time.Time) string {
+	mirror *standardV2BI2XHeldRecovered, coverage []standardV2StageEntry, sourceTime, now time.Time) string {
 	if p == nil {
 		return bi2xRuntimeOff
 	}
-	if ctx == nil || ctx.Err() != nil || now.IsZero() || now.Unix() >= p.expires ||
+	if ctx == nil || ctx.Err() != nil || !freshStandardV2PlatformSourceTime(sourceTime, now) || now.Unix() >= p.expires ||
 		p.readHead == nil || !allTenHolds(reg) || !sameStandardStagedRelease(stock, p.release) ||
 		stock.legacy != reg || stock.release != p.release || stock.bindState.Load() != 0 || stock.startup.dispatch.closed.Load() ||
 		!standardV2AllFuturesStaged(coverage) || mirror == nil || mirror.book == nil {
@@ -180,9 +180,12 @@ func (p *standardV2BI2XHeldRuntimeProof) state(ctx context.Context, reg *matchin
 	}
 	bounded, stop := context.WithTimeout(ctx, 4*time.Second)
 	defer stop()
-	if bounded.Err() != nil || p.readHead(bounded, s, int64(len(s.Outbox))) != nil ||
-		bounded.Err() != nil || !allTenHolds(reg) || stock.bindState.Load() != 0 || stock.startup.dispatch.closed.Load() ||
-		!time.Now().Before(time.Unix(p.expires, 0)) {
+	if bounded.Err() != nil || p.readHead(bounded, s, int64(len(s.Outbox))) != nil {
+		return bi2xRuntimeWithheld
+	}
+	after := time.Now().UTC()
+	if bounded.Err() != nil || !allTenHolds(reg) || stock.bindState.Load() != 0 || stock.startup.dispatch.closed.Load() ||
+		!after.Before(time.Unix(p.expires, 0)) || !freshStandardV2PlatformSourceTime(sourceTime, after) {
 		return bi2xRuntimeWithheld
 	}
 	// Receipt observer is configured and pinned, not called. A journal head

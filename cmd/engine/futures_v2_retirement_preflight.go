@@ -124,7 +124,7 @@ func verifyV1RetirementExports(pinsRaw []byte, independentlyApprovedSHA string, 
 	keys := make(map[string]struct{}, len(retirementSources))
 	for i, want := range retirementSources {
 		pin, envelope := p.Sources[i], b.Envelopes[i]
-		if pin.Source != want.name || len(pin.PublicKey) != ed25519.PublicKeySize ||
+		if pin.Source != want.name || !validOperatorPublicKey(pin.PublicKey) ||
 			!validStandardV2Digest(pin.Head) || !validStandardV2Digest(pin.SHA256) ||
 			len(envelope.Body) == 0 || len(envelope.Body) > 16<<10 ||
 			standardV2PreflightDigest(envelope.Body) != pin.SHA256 {
@@ -164,30 +164,110 @@ func verifyV1RetirementExports(pinsRaw []byte, independentlyApprovedSHA string, 
 	}, nil
 }
 
+// The unsigned count projection is not another source signature. Correlate
+// it only with independently pinned signed fence and aggregate evidence. An
+// offline packet cannot establish that a database read or writer stop occurred.
+type retirementEngineEvidence struct {
+	FencePinsJSON []byte
+	Fence         retirementEngineSignedFence
+	Observation   retirementEngineCountExport
+}
+
+func verifyV1RetirementEngineEvidence(pinsRaw []byte, independentlyApprovedSHA string, bundleRaw, evidenceRaw []byte,
+	independentFencePinsSHA string, now time.Time) (retirementReport, error) {
+	report, err := verifyV1RetirementExports(pinsRaw, independentlyApprovedSHA, bundleRaw, now)
+	if err != nil {
+		return retirementReport{}, retirementRefusal
+	}
+	var p retirementPins
+	var b retirementBundle
+	var evidence retirementEngineEvidence
+	if len(evidenceRaw) == 0 || len(evidenceRaw) > 64<<10 ||
+		standardV2PreflightDecode(pinsRaw, &p) != nil ||
+		standardV2PreflightDecode(bundleRaw, &b) != nil ||
+		standardV2PreflightDecode(evidenceRaw, &evidence) != nil ||
+		verifyRetirementEngineFence(evidence.FencePinsJSON, independentFencePinsSHA, evidence.Fence, now) != nil {
+		return retirementReport{}, retirementRefusal
+	}
+	canonical, err := json.Marshal(evidence)
+	var fencePins retirementEngineFencePins
+	var engine retirementAggregate
+	f, o := evidence.Fence.Fence, evidence.Observation
+	if err != nil || !bytes.Equal(canonical, evidenceRaw) ||
+		standardV2PreflightDecode(evidence.FencePinsJSON, &fencePins) != nil ||
+		standardV2PreflightDecode(b.Envelopes[0].Body, &engine) != nil ||
+		f.Release != p.Release || f.ReleaseEpoch != p.ReleaseEpoch || f.LegacyGeneration != p.LegacyGeneration ||
+		f.Fence != p.FenceDigest || f.FencedUnix != p.FencedUnix || f.Expires > p.ExpiresUnix ||
+		f.ExpectedSourceHead != p.Sources[0].Head ||
+		o.Version != 1 || o.Source != "engine" || o.Release != f.Release || o.ReleaseEpoch != f.ReleaseEpoch ||
+		o.Fence != f.Fence || o.ExpectedAndVerifiedHead != f.ExpectedSourceHead ||
+		!o.Unsigned || !o.EngineSourceOnly || !slices.Equal(o.UnverifiedSources, retirementEngineUnverifiedSources()) ||
+		o.ObservedUnix != engine.ObservedUnix || o.ObservedUnix < f.FencedUnix || o.ObservedUnix >= f.Expires ||
+		len(o.Rows) != len(report.Contracts) {
+		return retirementReport{}, retirementRefusal
+	}
+	for _, pin := range p.Sources {
+		if bytes.Equal(pin.PublicKey, fencePins.PublicKey) {
+			return retirementReport{}, retirementRefusal
+		}
+	}
+	rows := append(slices.Clone(o.Rows), o.Unattributed)
+	named, unknown, err := validateRetirementEngineProjection(f, o.Checkpoint, rows)
+	if err != nil {
+		return retirementReport{}, retirementRefusal
+	}
+	// The signed engine aggregate already verified every engine counter zero.
+	// Independently require the exact count projection to be all zero, including
+	// UnresolvedEngineJournal, which v1's engine aggregate does not include.
+	for i, row := range named {
+		if row != (retirementEngineCount{Symbol: report.Contracts[i]}) {
+			return retirementReport{}, retirementRefusal
+		}
+	}
+	if unknown != (retirementEngineCount{}) {
+		return retirementReport{}, retirementRefusal
+	}
+	report.Status = "SIGNED_V1_ZERO_EXPORTS_AND_PINNED_ENGINE_COUNTS_CORRELATED_FOR_OPERATOR_REVIEW"
+	return report, nil
+}
+
 func runV1RetirementPreflight(args []string, now time.Time, stdout, stderr io.Writer) int {
-	usage := "Usage: matching-engine " + retirementPreflightCommand + " --pins FILE --pins-sha256 APPROVED_DIGEST --bundle FILE"
+	usage := "Usage: matching-engine " + retirementPreflightCommand + " --pins FILE --pins-sha256 APPROVED_DIGEST --bundle FILE [--engine-evidence FILE --engine-fence-pins-sha256 APPROVED_DIGEST]"
 	if len(args) == 1 && args[0] == "--help" {
 		fmt.Fprintln(stdout, usage)
 		return 0
 	}
-	flags := make(map[string]string, 3)
-	if len(args) == 6 {
-		for i := 0; i < 6; i += 2 {
+	flags := make(map[string]string, 5)
+	if len(args) == 6 || len(args) == 10 {
+		for i := 0; i < len(args); i += 2 {
 			k, v := args[i], args[i+1]
-			if (k != "--pins" && k != "--pins-sha256" && k != "--bundle") || flags[k] != "" || v == "" {
+			if (k != "--pins" && k != "--pins-sha256" && k != "--bundle" &&
+				k != "--engine-evidence" && k != "--engine-fence-pins-sha256") || flags[k] != "" || v == "" {
 				break
 			}
 			flags[k] = v
 		}
 	}
-	if len(flags) != 3 || !validStandardV2Digest(flags["--pins-sha256"]) {
+	withEngine := len(args) == 10
+	if len(flags)*2 != len(args) || flags["--pins"] == "" || flags["--bundle"] == "" ||
+		!validStandardV2Digest(flags["--pins-sha256"]) ||
+		(withEngine && (flags["--engine-evidence"] == "" || !validStandardV2Digest(flags["--engine-fence-pins-sha256"]))) ||
+		(!withEngine && (len(flags) != 3 || flags["--engine-evidence"] != "" || flags["--engine-fence-pins-sha256"] != "")) {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	pins, pErr := readStandardV2PreflightFile(flags["--pins"], 8192)
 	bundle, bErr := readStandardV2PreflightFile(flags["--bundle"], 72<<10)
 	if pErr == nil && bErr == nil {
-		if r, e := verifyV1RetirementExports(pins, flags["--pins-sha256"], bundle, now); e == nil {
+		r, e := verifyV1RetirementExports(pins, flags["--pins-sha256"], bundle, now)
+		if withEngine {
+			var raw []byte
+			raw, e = readStandardV2PreflightFile(flags["--engine-evidence"], 64<<10)
+			if e == nil {
+				r, e = verifyV1RetirementEngineEvidence(pins, flags["--pins-sha256"], bundle, raw, flags["--engine-fence-pins-sha256"], now)
+			}
+		}
+		if e == nil {
 			// The process has no DB, wallets, Redis/Kafka, network listeners or
 			// effect API. A valid report never retires V1 or enables V2.
 			if e = json.NewEncoder(stdout).Encode(r); e == nil {

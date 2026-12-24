@@ -12,6 +12,52 @@ Exact internal Futures contract keys, ASCII-sorted: ADA-BI2XUSD, AVAX-BI2XUSD, B
 4. **Retire operational execution before public V2.** Preserve immutable V1 history, ledger/receipts, verified backup/checksums and exact prior held binary/config/restore inputs. Take a fresh aggregate and compare heads under the persistent fence. An independent, signed, monotonically advanced retirement decision must be enforced by ingress, engine and wallet so old Futures cannot match, fund, replay or silently reopen across a restart or binary rollback. Never drop tables, rewrite historical receipts, delete V1 records, or retire Spot. Prepare and health-check the explicit all-ten authenticated private/backend dispatch. Only after the full gate and authorized release is verified may one global public V2 dispatch change occur; no single-market public activation first. Verify routing and operator evidence without live orders; frontend publish stays separate.
 5. **Abort vs recover.** Before a possible V2 write, only positive signed zero effects/wallet/outbox/held state permits stopping the candidate and restoring the prior *held* service. It does not itself clear the V1 fence. Any durable effect, unknown outcome, lost reply or absent proof is post-write: stop new exposure, retain holds, keep authorized cancels, funded reductions and receipt recovery for affected lanes, reconcile original IDs and restart forward from the latest verified checkpoint. No V1 handback or old binary may execute unless separately approved after fully reconciled V2 lots, order/fee/reserve/cash locks, liabilities, append-only receipt prefix and matching published/outbox cursors, and after revoking stale V2 writers. Old V1 remains operationally retired unless a separately reviewed handback explicitly changes that.
 
+## Runtime configuration, independent authority and economic prerequisites
+
+**Checked-in schemas are not deployed configuration or release authority.**
+Keep public Futures V2 closed by default. The protected release anchor and
+candidate bind the exact host, release/epoch, held contract roster and
+independently approved candidate digest. Verify actual distinct least-privilege
+wallet, journal, observer and gateway identities and grants, current wallet
+writer generation/lease, signed recovery checkpoint sequence and snapshot
+digest/signer, publisher lease, exact Kafka target, independent delivery/verifier
+and close-policy pins. Production registration requires current nonce-bound
+signed wallet/delivery evidence, signed recovery, caught-up journal and
+verified fence. Healthy endpoints, a successful parse, local flags or fixture
+proofs do not establish these facts. Verify actual deployment independently;
+do not put credentials, signed raw records or account data into this runbook.
+
+**Economics and initial Treasury custody.** Preserve approved normal fees and
+account discounts, and require genuine supported, tested native settlement
+before offering each exit mode. No general reduce-only behavior is implied by
+a held private fixture. Ordinary clearing needs approved same-contract
+noncustomer Treasury custody in BI2XUSD, not customer, Spot, unrelated
+contract or insurance funds. First allocation requires independently reconciled
+source and destination evidence, exact actor/contract/currency/release/epoch,
+approved amount/cap and time window, exclusive empty receiving custody and
+immutable atomic receipt. ABCD alone performs any actual Treasury funding
+through the authorized Admin flow after the verified prerequisites; neither
+this review, a migration nor an example creates funding or authority. First
+allocation is not a top-up, reallocation or transfer-back capability. Missing,
+insufficient or ambiguous funding/approval must refuse. Proposed/example
+fee and limit values do not certify production settings.
+
+**Release and rollback boundary.** Fresh QA of exact frozen integrated
+artifacts using synthetic data and independent receipts is required. Prior
+scoped PostgreSQL cold-close and matcher-restart tests are separate evidence,
+not full canonical acceptance. Current-binary held rollback retains the
+independently enforced durable writer fence and requires positive signed
+no-write proof. Arbitrary older binaries cannot be assumed to enforce new
+guards: external ingress/wallet/writer fencing must survive restart and
+rollback. Durable or uncertain effects require hold and reconcile/recover
+forward under the verified checkpoint. Do not authorize V1 execution, clear
+the fence, retire Spot or publish frontend from this review.
+
+See the existing protected matcher provision and registration sources and
+the backend companion Treasury first-allocation and owned-opening binding
+documentation for schema-level constraints; live configuration and funding
+are separate evidence.
+
 ## Sources and limits of the collector
 
 - **Engine:** engine_state_orders (strictly scope Futures; open matchable and stop/attached conditionals), engine_state_positions (open and liquidation pending), engine_state_meta (final flush and generation), missing settled effects/engine_state_fills, client_order_reservations pending (link exact validated order market/contract or record unattributed). A mutable dashboard/cache is not a substitute.
@@ -27,6 +73,32 @@ A cross-source direct production exporter is intentionally not provided: no revi
 Pins bind release, epoch, positive legacy generation, persisted fence hash, fenced time, expiry, and ordered engine/wallet/journal pins (independent public key, exact source head and raw aggregate JSON SHA-256). Each base64 envelope body is canonical Go JSON for the typed aggregate and signed with Ed25519 over domain `BITDX_FUTURES_V2_RETIREMENT_AGGREGATE_V1\\n` followed by its exact raw body. Both independently pinned source heads and both generations must be equal before/after. All fixed keys explicitly present and zero, and all ten exact per-contract rows plus unattributed counters. Unknown/null/missing/duplicate fields, wildcard keys, incomplete evidence, substituted heads, signatures, or shared signing keys refuse. Sources observed after fence, no future timestamps, at most five minutes old at verification. Pin a new packet instead of editing it or calculating its expected digest alongside an untrusted bundle.
 
 Exit 0 only prints a bounded aggregate review report with both retirementPerformed and v2ActivationPerformed false. Verify the current persistent fence separately before any deployment decision. Exit 1 refuses proof; exit 2 refuses arguments. No service or network initializes.
+
+## Optional pinned engine projection correlation
+
+The same offline command additionally accepts the pair `--engine-evidence FILE`
+and `--engine-fence-pins-sha256 OUT_OF_BAND_APPROVED_SHA`. The evidence file
+contains the canonical JSON encoding of `retirementEngineEvidence`: the
+existing exact engine-fence pin bytes, signed fence and unsigned,
+engine-source-only count export. Use independent fence pins distinct from
+all three signed aggregate-source keys. The engine aggregate's pinned head
+and observation time must match the signed fence and count projection, with
+the same release, epoch, fence and legacy generation. All ten rows and
+the unattributed row must be present and every count must be zero, including
+the collector's supplemental unresolved engine journal count. No wallet,
+delivery, pending protection/funding, or bot source is inferred from engine
+counts. The packet cannot prove that a read happened, nor establish/advance
+a writer fence; obtain it through the already approved engine read process.
+
+The expected digests must be provided from genuine independent approval; the
+command cannot establish their custody, and distinct verification keys alone
+do not prove independent operators. The correlated status is a stronger
+offline consistency review of the supplied pinned projection, not retirement
+or activation. Both decision booleans stay
+false. The original signed-only review remains available and does not imply
+count correlation. Neither path authorizes a listener, wallet action, V1
+handback or release; a real persistent current fence and independent source
+operation evidence remain necessary.
 
 ## Exact remaining implementation and validation
 

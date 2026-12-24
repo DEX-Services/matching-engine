@@ -206,3 +206,146 @@ func TestRetirementActualNormalBinary(t *testing.T) {
 		t.Log("ACTUAL_SYDNEY_RETIREMENT_NORMAL_CLI_ISOLATED_PASS")
 	}
 }
+
+func retirementEngineEvidenceFixture(t *testing.T, now time.Time, edit func(*retirementEngineCountExport)) ([]byte, []byte, retirementEngineEvidence, string) {
+	t.Helper()
+	meta := retirementEngineCheckpoint{Generation: 71, TrackingSinceNS: now.Add(-time.Hour).UnixNano(), LastFlushNS: now.Add(-time.Minute).UnixNano()}
+	o := retirementEngineCountExport{
+		Version: 1, Source: "engine", Release: "fixture-retirement", ReleaseEpoch: 64,
+		Fence: strings.Repeat("a", 64), Checkpoint: meta, ObservedUnix: now.Unix() - 1,
+		Unsigned: true, EngineSourceOnly: true, UnverifiedSources: retirementEngineUnverifiedSources(),
+	}
+	for _, symbol := range retirementContractCatalog() {
+		o.Rows = append(o.Rows, retirementEngineCount{Symbol: symbol})
+	}
+	if edit != nil {
+		edit(&o)
+	}
+	head := retirementEngineSourceHead(o.Checkpoint, o.Rows, o.Unattributed)
+	o.ExpectedAndVerifiedHead = head
+	pins, bundle := retirementFixture(t, now, func(i int, a *retirementAggregate) {
+		if i == 0 {
+			a.HeadBefore, a.HeadAfter = head, head
+		}
+	}, func(p *retirementPins, _ *retirementBundle) { p.Sources[0].Head = head })
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{42}, ed25519.SeedSize))
+	f := retirementEngineFence{
+		Version: 1, Source: "engine", Release: o.Release, Database: "fixture", TLSName: "fixture",
+		Reader: "bitdx_v1_engine_retirement_reader", Fence: o.Fence, ReleaseEpoch: o.ReleaseEpoch,
+		LegacyGeneration: o.Checkpoint.Generation, FencedUnix: now.Unix() - 60, Expires: now.Unix() + 30,
+		ExpectedTrackingSinceNS: o.Checkpoint.TrackingSinceNS, ExpectedLastFlushNS: o.Checkpoint.LastFlushNS,
+		ExpectedSourceHead: head, EngineWriterStopped: true, Symbols: retirementContractCatalog(),
+	}
+	evidence := retirementEngineEvidence{
+		FencePinsJSON: retirementMarshal(t, retirementEngineFencePins{Version: 1, PublicKey: key.Public().(ed25519.PublicKey)}),
+		Fence:         retirementEngineSignedFence{Fence: f, Signature: ed25519.Sign(key, retirementEngineFenceBytes(f))},
+		Observation:   o,
+	}
+	return pins, bundle, evidence, standardV2PreflightDigest(evidence.FencePinsJSON)
+}
+
+func TestRetirementCorrelatesEngineCountProjection(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	p, b, ev, fenceSHA := retirementEngineEvidenceFixture(t, now, nil)
+	verify := func(p, b []byte, ev retirementEngineEvidence, sha string) (retirementReport, error) {
+		return verifyV1RetirementEngineEvidence(p, standardV2PreflightDigest(p), b, retirementMarshal(t, ev), sha, now)
+	}
+	r, err := verify(p, b, ev, fenceSHA)
+	if err != nil || r.Status != "SIGNED_V1_ZERO_EXPORTS_AND_PINNED_ENGINE_COUNTS_CORRELATED_FOR_OPERATOR_REVIEW" ||
+		!r.ReadOnly || r.Retirement || r.V2Activation || len(r.Contracts) != 10 {
+		t.Fatal("correlated read-only proof refused", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*retirementEngineCountExport)
+	}{
+		{"named-extra-journal", func(o *retirementEngineCountExport) { o.Rows[0].UnresolvedEngineJournal = 1 }},
+		{"unknown-extra-journal", func(o *retirementEngineCountExport) { o.Unattributed.UnresolvedEngineJournal = 1 }},
+		{"working", func(o *retirementEngineCountExport) { o.Rows[0].WorkingOrders = 1 }},
+		{"conditional", func(o *retirementEngineCountExport) { o.Unattributed.ConditionalOrders = 1 }},
+		{"position", func(o *retirementEngineCountExport) { o.Rows[0].OpenPositions = 1 }},
+		{"unresolved-client", func(o *retirementEngineCountExport) { o.Unattributed.UnresolvedClientSubmissions = 1 }},
+		{"missing-fill", func(o *retirementEngineCountExport) { o.Unattributed.MissingSettledFills = 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, b, ev, sha := retirementEngineEvidenceFixture(t, now, tc.edit)
+			if _, err := verify(p, b, ev, sha); err == nil {
+				t.Fatal("nonzero native projection accepted despite authentic synthetic signatures")
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*retirementEngineEvidence)
+	}{
+		{"wrong-release", func(e *retirementEngineEvidence) { e.Observation.Release = "other" }},
+		{"wrong-fence", func(e *retirementEngineEvidence) { e.Observation.Fence = strings.Repeat("b", 64) }},
+		{"wrong-head", func(e *retirementEngineEvidence) { e.Observation.ExpectedAndVerifiedHead = strings.Repeat("b", 64) }},
+		{"different-checkpoint", func(e *retirementEngineEvidence) { e.Observation.Checkpoint.LastFlushNS++ }},
+		{"different-observation-time", func(e *retirementEngineEvidence) { e.Observation.ObservedUnix-- }},
+		{"unsigned-claim", func(e *retirementEngineEvidence) { e.Observation.Unsigned = false }},
+		{"engine-only-claim", func(e *retirementEngineEvidence) { e.Observation.EngineSourceOnly = false }},
+		{"incomplete-unverified", func(e *retirementEngineEvidence) { e.Observation.UnverifiedSources = nil }},
+		{"missing-contract", func(e *retirementEngineEvidence) { e.Observation.Rows = e.Observation.Rows[:9] }},
+		{"wrong-signature", func(e *retirementEngineEvidence) { e.Fence.Signature[0] ^= 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, b, ev, sha := retirementEngineEvidenceFixture(t, now, nil)
+			tc.edit(&ev)
+			if _, err := verify(p, b, ev, sha); err == nil {
+				t.Fatal("tampered evidence accepted")
+			}
+		})
+	}
+	if _, err := verify(p, b, ev, strings.Repeat("9", 64)); err == nil {
+		t.Fatal("unapproved fence pins accepted")
+	}
+	shared := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	ev.FencePinsJSON = retirementMarshal(t, retirementEngineFencePins{Version: 1, PublicKey: shared.Public().(ed25519.PublicKey)})
+	ev.Fence.Signature = ed25519.Sign(shared, retirementEngineFenceBytes(ev.Fence.Fence))
+	if _, err := verify(p, b, ev, standardV2PreflightDigest(ev.FencePinsJSON)); err == nil {
+		t.Fatal("shared fence and aggregate signer accepted")
+	}
+}
+
+func TestRetirementEngineEvidenceCLIIsReadOnly(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	p, b, e, sha := retirementEngineEvidenceFixture(t, now, nil)
+	dir := t.TempDir()
+	pinPath, bundlePath, evidencePath := filepath.Join(dir, "pins.json"), filepath.Join(dir, "bundle.json"), filepath.Join(dir, "engine.json")
+	for path, raw := range map[string][]byte{pinPath: p, bundlePath: b, evidencePath: retirementMarshal(t, e)} {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := []string{"--pins", pinPath, "--pins-sha256", standardV2PreflightDigest(p), "--bundle", bundlePath}
+	full := append(slices.Clone(old), "--engine-evidence", evidencePath, "--engine-fence-pins-sha256", sha)
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		code   int
+		status string
+	}{
+		{"signed-only", old, 0, "SIGNED_V1_ZERO_EXPORTS_VERIFIED_FOR_OPERATOR_REVIEW"},
+		{"correlated", full, 0, "SIGNED_V1_ZERO_EXPORTS_AND_PINNED_ENGINE_COUNTS_CORRELATED_FOR_OPERATOR_REVIEW"},
+		{"incomplete", full[:8], 2, ""},
+		{"wrong-fence-pin", append(slices.Clone(full[:9]), strings.Repeat("9", 64)), 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			if code := runV1RetirementPreflight(tc.args, now, &out, &stderr); code != tc.code {
+				t.Fatalf("exit %d != %d", code, tc.code)
+			}
+			if tc.code != 0 {
+				if out.Len() != 0 {
+					t.Fatal("failure printed proof")
+				}
+				return
+			}
+			var r retirementReport
+			if json.Unmarshal(out.Bytes(), &r) != nil || r.Status != tc.status || !r.ReadOnly || r.Retirement || r.V2Activation {
+				t.Fatal("unexpected verdict")
+			}
+		})
+	}
+}

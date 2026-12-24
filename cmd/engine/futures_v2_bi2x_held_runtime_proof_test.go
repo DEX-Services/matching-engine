@@ -104,7 +104,7 @@ func TestProtectedBI2XHeldRuntimeConstructsRealScopedClientsWithoutDialOrActivat
 		t.Fatal("protected runtime packet not loaded", e)
 	}
 	p, e := newStandardV2BI2XHeldRuntimeProof(buf, h, base, stock, now)
-	if e != nil || p == nil || p.readHead == nil || p.state(t.Context(), nil, nil, nil, nil, now) != bi2xRuntimeWithheld {
+	if e != nil || p == nil || p.readHead == nil || p.state(t.Context(), nil, nil, nil, nil, time.Time{}, now) != bi2xRuntimeWithheld {
 		t.Fatal("actual scoped typed client construction with no installed market failed", e)
 	}
 	defer p.close()
@@ -192,23 +192,65 @@ func TestNormalBI2XHeldRuntimeReadCannotBypassExactTenOrBind(t *testing.T) {
 		}}
 	bad := *mirror
 	bad.snapshot.Sequence++
-	if ((*standardV2BI2XHeldRuntimeProof)(nil)).state(t.Context(), reg, stock, mirror, success, now) != bi2xRuntimeOff ||
-		p.state(t.Context(), other, stock, mirror, success, now) != bi2xRuntimeWithheld ||
-		p.state(t.Context(), reg, stock, mirror, success[1:], now) != bi2xRuntimeWithheld ||
-		p.state(t.Context(), reg, stock, &bad, success, now) != bi2xRuntimeWithheld ||
-		p.state(t.Context(), reg, stock, mirror, success, now.Add(time.Hour)) != bi2xRuntimeWithheld || calls != 0 {
+	if ((*standardV2BI2XHeldRuntimeProof)(nil)).state(t.Context(), reg, stock, mirror, success, now, now) != bi2xRuntimeOff ||
+		p.state(t.Context(), other, stock, mirror, success, now, now) != bi2xRuntimeWithheld ||
+		p.state(t.Context(), reg, stock, mirror, success[1:], now, now) != bi2xRuntimeWithheld ||
+		p.state(t.Context(), reg, stock, &bad, success, now, now) != bi2xRuntimeWithheld ||
+		p.state(t.Context(), reg, stock, mirror, success, now, now.Add(time.Hour)) != bi2xRuntimeWithheld || calls != 0 {
 		t.Fatal("read proof reached a session without the exact current ten")
 	}
 	stock.bindState.Store(1)
-	if p.state(t.Context(), reg, stock, mirror, success, now) != bi2xRuntimeWithheld || calls != 0 {
+	if p.state(t.Context(), reg, stock, mirror, success, now, now) != bi2xRuntimeWithheld || calls != 0 {
 		t.Fatal("bound runtime approved as unbound proof")
 	}
 	stock.bindState.Store(0)
-	if p.state(t.Context(), reg, stock, mirror, success, now) != bi2xRuntimeReadProof || calls != 1 ||
+	if p.state(t.Context(), reg, stock, mirror, success, now, now) != bi2xRuntimeReadProof || calls != 1 ||
 		reg.CheckLegacyBook(standardV2BI2XContract, models.Spot) != nil ||
 		!errors.Is(reg.CheckLegacyBook(standardV2BI2XContract, models.Futures), matching.ErrFuturesBookHeld) ||
 		stock.bindState.Load() != 0 {
 		t.Fatal("exact read proof changed admission or Spot")
+	}
+	now = time.Now().UTC()
+	if p.state(t.Context(), reg, stock, mirror, success, now.Add(-standardV2BI2XMarkAge), now) != bi2xRuntimeWithheld || calls != 1 {
+		t.Fatal("expired source reached journal read")
+	}
+	// A sample fresh on entry expires during the already bounded read.
+	sourceTime := now.Add(-standardV2BI2XMarkAge + 200*time.Millisecond)
+	p.readHead = func(ctx context.Context, _ wallet.BI2XHeldRecoverySnapshot, _ int64) error {
+		calls++
+		timer := time.NewTimer(time.Until(sourceTime.Add(standardV2BI2XMarkAge)))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if p.state(t.Context(), reg, stock, mirror, success, sourceTime, now) != bi2xRuntimeWithheld || calls != 2 ||
+		stock.bindState.Load() != 0 || reg.CheckLegacyBook(standardV2BI2XContract, models.Spot) != nil ||
+		!errors.Is(reg.CheckLegacyBook(standardV2BI2XContract, models.Futures), matching.ErrFuturesBookHeld) {
+		t.Fatal("expired read proof reported current or changed ownership")
+	}
+}
+
+func TestStandardV2PlatformSourceTimeStrictBoundary(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	for _, tc := range []struct {
+		source, now time.Time
+		want        bool
+	}{
+		{time.Time{}, now, false},
+		{now, time.Time{}, false},
+		{now.Add(time.Nanosecond), now, false},
+		{now.Add(-standardV2BI2XMarkAge - time.Nanosecond), now, false},
+		{now.Add(-standardV2BI2XMarkAge), now, false},
+		{now.Add(-standardV2BI2XMarkAge + time.Nanosecond), now, true},
+		{now, now, true},
+	} {
+		if got := freshStandardV2PlatformSourceTime(tc.source, tc.now); got != tc.want {
+			t.Fatal("strict native mark age mismatch")
+		}
 	}
 }
 

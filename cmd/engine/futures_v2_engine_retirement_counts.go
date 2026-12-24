@@ -232,7 +232,11 @@ func collectRetirementEngineCounts(ctx context.Context, pool *pgxpool.Pool, pins
 		Version: 1, Source: "engine", Release: p.Release, Fence: p.Fence, ReleaseEpoch: p.ReleaseEpoch, Checkpoint: b,
 		ObservedUnix: now.Unix(), ExpectedAndVerifiedHead: p.ExpectedSourceHead, Rows: rows, Unattributed: unknown,
 		Unsigned: true, EngineSourceOnly: true,
-		UnverifiedSources: []string{"wallet and all collateral/fee/liability registers", "queued/deferred protection and funding",
-			"durable pending wallet sync, broker/consumer, and bot retries", "persistent writer exclusion across nodes, process restart, or binary rollback"},
+		UnverifiedSources: retirementEngineUnverifiedSources(),
 	}, nil
+}
+
+func retirementEngineUnverifiedSources() []string {
+	return []string{"wallet and all collateral/fee/liability registers", "queued/deferred protection and funding",
+		"durable pending wallet sync, broker/consumer, and bot retries", "persistent writer exclusion across nodes, process restart, or binary rollback"}
 }

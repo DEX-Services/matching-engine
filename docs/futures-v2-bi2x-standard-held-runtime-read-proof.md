@@ -31,7 +31,10 @@ dedicated canonical journal already covers the entire verified outbox without
 a pending next event, then checks pinned Kafka metadata. An observer's server
 URI/SPKI and independent verifier key are pinned but this check does not call
 the receiver, obtain a delivery receipt, publish, ACK, configure ACLs, or test
-a real broker grant. This intentionally uses no producer Step.
+a real broker grant. This intentionally uses no producer Step. The original source timestamp must
+still be strictly fresh after the bounded journal/broker read and at the final
+staging log; an expired sample withholds the read proof and staged coverage.
+No additional source read, timestamp output or mark substitution occurs.
 
 Potential output values: `NOT_CONFIGURED`, `HELD_RUNTIME_PROOF_WITHHELD`,
 or `HELD_RECOVERY_AND_JOURNAL_BROKER_READ_PROVED`. These are subordinate to

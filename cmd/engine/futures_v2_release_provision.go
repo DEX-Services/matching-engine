@@ -471,20 +471,29 @@ func standardV2AllFuturesStaged(rows []standardV2StageEntry) bool {
 }
 
 func (p *standardV2ProductionProvision) platformState(ctx context.Context) string {
+	state, _ := p.platformStateWithSourceTime(ctx)
+	return state
+}
+
+func freshStandardV2PlatformSourceTime(source, now time.Time) bool {
+	return !source.IsZero() && !now.IsZero() && !source.After(now) && source.Add(standardV2BI2XMarkAge).After(now)
+}
+
+func (p *standardV2ProductionProvision) platformStateWithSourceTime(ctx context.Context) (string, time.Time) {
 	if p == nil || p.platform == nil {
-		return "NOT_CONFIGURED"
+		return "NOT_CONFIGURED", time.Time{}
 	}
-	_, e := p.platform.read(ctx)
+	observed, e := p.platform.read(ctx)
 	switch {
 	case e == nil:
-		return "EXACT_NATIVE_FEED_OBSERVED"
+		return "EXACT_NATIVE_FEED_OBSERVED", observed.ObservedAt
 	case errors.Is(e, errV2PlatformQuote):
-		return "QUOTE_NOT_APPROVED"
+		return "QUOTE_NOT_APPROVED", time.Time{}
 	case errors.Is(e, errV2PlatformIdentity):
-		return "SOURCE_OR_FRAME_NOT_APPROVED"
+		return "SOURCE_OR_FRAME_NOT_APPROVED", time.Time{}
 	case errors.Is(e, errV2PlatformStale):
-		return "STALE_OR_FUTURE"
+		return "STALE_OR_FUTURE", time.Time{}
 	default:
-		return "UNAVAILABLE"
+		return "UNAVAILABLE", time.Time{}
 	}
 }

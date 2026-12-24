@@ -1529,8 +1529,15 @@ func main() {
 		if bi2xHeld != nil {
 			defer bi2xHeld.book.Stop()
 		}
-		coverage := standardV2StagingInventoryWithBI2X(reg, staged, v2Provision.platformState(ctx), bi2xHeld)
-		bi2xRuntimeProof := v2Provision.bi2xRuntime.state(ctx, reg, staged, bi2xHeld, coverage, time.Now().UTC())
+		platformState, sourceTime := v2Provision.platformStateWithSourceTime(ctx)
+		coverage := standardV2StagingInventoryWithBI2X(reg, staged, platformState, bi2xHeld)
+		bi2xRuntimeProof := v2Provision.bi2xRuntime.state(ctx, reg, staged, bi2xHeld, coverage, sourceTime, time.Now().UTC())
+		if platformState == "EXACT_NATIVE_FEED_OBSERVED" && !freshStandardV2PlatformSourceTime(sourceTime, time.Now().UTC()) {
+			coverage = standardV2StagingInventoryWithBI2X(reg, staged, "STALE_OR_FUTURE", bi2xHeld)
+			if bi2xRuntimeProof == bi2xRuntimeReadProof {
+				bi2xRuntimeProof = bi2xRuntimeWithheld
+			}
+		}
 		slog.Info("Futures V2 staged coverage; all admission remains closed", "contracts", coverage,
 			"all_contracts_staged", standardV2AllFuturesStaged(coverage), "bi2x_held_runtime_read_proof", bi2xRuntimeProof)
 	}
