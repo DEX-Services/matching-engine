@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package bi2xstandingreader
 
 import (
 	"bufio"
@@ -19,7 +19,7 @@ import (
 )
 
 type mark struct {
-	Price        fixedpoint.Fixed // exact parser output, never logged or exported by this sidecar
+	Price        fixedpoint.Fixed // exact parser output, never logged or emitted by the CLI
 	SourceUnixMS int64
 	RawDigest    string
 }

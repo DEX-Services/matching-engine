@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package bi2xstandingreader
 
 import (
 	"bytes"
@@ -13,10 +13,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
+	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/standingmark"
 )
 
@@ -96,13 +99,52 @@ func loadPolicy(path, sha string) (policy, *tls.Config, error) {
 	return p, c, nil
 }
 
+// Reader owns the existing single protected standing lease/floor session.
+// The exported handle has no caller-settable fetch, clock, policy or Redis
+// command surface. All observation and close operations serialize here.
+type Reader struct{ core *reader }
+
+const configDir = "/etc/bitdx/bi2x-mark-reader"
+const stateDir = "/var/lib/bitdx/bi2x-mark-reader"
+
 type reader struct {
+	mu         sync.Mutex
+	closed     bool
 	floor      *floorStore
 	lease      *standingmark.Store
 	fetch      func(context.Context) ([]byte, error)
 	now        func() time.Time
 	lastWallMS int64
 }
+
+// Open opens the same owner-private policy/lease/floor session as the
+// original CLI. No path or pin supplied by an untrusted request is admissible.
+func Open(sha string) (*Reader, error) {
+	if os.Geteuid() == 0 {
+		return nil, errReaderScope
+	}
+	core, e := openReader(filepath.Join(configDir, "policy.json"), filepath.Join(configDir, "lease.json"), stateDir, sha)
+	if e != nil {
+		return nil, e
+	}
+	return &Reader{core: core}, nil
+}
+
+// Copies of this handle still refer to the same serialized core and floor;
+// no alternate production path, caller clock or duplicate floor owner.
+func (r *Reader) Observe(ctx context.Context) (*wallet.BI2XStandingObservationV1, error) {
+	if r == nil || r.core == nil {
+		return nil, errReaderScope
+	}
+	return r.core.Observe(ctx)
+}
+func (r *Reader) Close() {
+	if r != nil && r.core != nil {
+		r.core.close()
+	}
+}
+
+func ValidPolicyDigest(s string) bool { return validDigest(s) }
 
 func openReader(policyPath, leasePath, dir, sha string) (*reader, error) {
 	p, c, e := loadPolicy(policyPath, sha)
@@ -133,10 +175,17 @@ func openReader(policyPath, leasePath, dir, sha string) (*reader, error) {
 		fetch: func(ctx context.Context) ([]byte, error) { return readOneTLS(ctx, p, c) }}, nil
 }
 func (r *reader) close() {
-	if r != nil {
-		r.floor.close()
-		r.lease.Close()
+	if r == nil {
+		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
+	r.floor.close()
+	r.lease.Close()
 }
 func (r *reader) check() (standingmark.Claims, error) {
 	n := r.now().UTC()
@@ -168,13 +217,30 @@ func (r *reader) check() (standingmark.Claims, error) {
 	}
 	return c, nil
 }
-func (r *reader) step(ctx context.Context) (evidence, error) {
+
+// Observe returns the exact typed internal result only after the same
+// durable monotonic floor save, current unchanged signed lease and final
+// source-age check. A duplicate source or refusal cannot yield a sample.
+// No raw mark/frame is logged or exposed by the CLI.
+func (r *reader) Observe(ctx context.Context) (*wallet.BI2XStandingObservationV1, error) {
+	if r == nil {
+		return nil, errReaderScope
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.floor == nil || r.lease == nil || r.now == nil || r.fetch == nil {
+		return nil, errReaderScope
+	}
+	return r.observe(ctx)
+}
+
+func (r *reader) observe(ctx context.Context) (*wallet.BI2XStandingObservationV1, error) {
 	if ctx == nil || ctx.Err() != nil {
-		return evidence{}, errReaderScope
+		return nil, errReaderScope
 	}
 	a, e := r.check()
 	if e != nil {
-		return evidence{}, e
+		return nil, e
 	}
 	work, stop := context.WithDeadline(ctx, a.Deadline())
 	raw, readErr := r.fetch(work)
@@ -184,39 +250,43 @@ func (r *reader) step(ctx context.Context) (evidence, error) {
 	// standing lease starts the next poll, not authority for this sample.
 	b, e := r.check()
 	if e != nil {
-		return evidence{}, e
+		return nil, e
 	}
 	if a != b || readErr != nil || readCanceled || ctx.Err() != nil {
-		return evidence{}, errReadWithheld
+		return nil, errReadWithheld
 	}
 	checkedAt := r.now().UTC()
 	if checkedAt.UnixMilli() < r.lastWallMS || !checkedAt.Before(b.Deadline()) {
-		return evidence{}, errReadWithheld
+		return nil, errReadWithheld
 	}
 	r.lastWallMS = checkedAt.UnixMilli()
 	m, e := parseMark(raw, checkedAt)
 	if e != nil {
-		return evidence{}, errReadWithheld
+		return nil, errReadWithheld
 	}
 	st := r.floor.state
 	if m.SourceUnixMS < st.MarkUnixMS || (m.SourceUnixMS == st.MarkUnixMS && m.RawDigest != st.MarkDigest) {
-		return evidence{}, errReadWithheld
+		return nil, errReadWithheld
 	}
 	if m.SourceUnixMS == st.MarkUnixMS {
-		return evidence{}, nil
+		return nil, nil
 	}
 	st.MarkUnixMS, st.MarkDigest, st.WallUnixMS = m.SourceUnixMS, m.RawDigest, r.lastWallMS
 	if r.floor.save(st) != nil {
-		return evidence{}, errReaderScope
+		return nil, errReaderScope
 	}
 	confirmed, gateErr := r.check()
 	if gateErr != nil {
-		return evidence{}, gateErr
+		return nil, gateErr
 	}
-	if confirmed != b || r.lastWallMS >= m.SourceUnixMS+maxMarkAge.Milliseconds() {
-		return evidence{}, errReadWithheld
+	if confirmed != b || ctx.Err() != nil || r.lastWallMS >= m.SourceUnixMS+maxMarkAge.Milliseconds() {
+		return nil, errReadWithheld
 	}
-	return evidence{State: "MARK_VERIFIED", SourceTimestampUnixMS: m.SourceUnixMS, LeaseGeneration: b.Generation}, nil
+	return &wallet.BI2XStandingObservationV1{
+		HostRef: confirmed.HostRef, ReleaseRef: confirmed.ReleaseRef, ReaderPolicySHA256: confirmed.PolicySHA256,
+		ReaderLeaseGeneration: confirmed.Generation, ReaderLeaseStartMillis: confirmed.NotBeforeUnixMS, ReaderLeaseEndMillis: confirmed.ExpiresUnixMS,
+		PriceRaw: int64(m.Price), SourceTimestampMillis: m.SourceUnixMS, ReadAtMillis: r.lastWallMS, RawFrameSHA256: m.RawDigest,
+	}, nil
 }
 
 func paths(root string) (string, string, string) {

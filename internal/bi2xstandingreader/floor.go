@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package bi2xstandingreader
 
 import (
 	"crypto/rand"

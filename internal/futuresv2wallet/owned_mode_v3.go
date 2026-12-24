@@ -206,6 +206,41 @@ func ownerModeStockV3(s string) bool {
 		return false
 	}
 }
+
+// Private closed selector: public stock V3 methods remain stock-only.
+type ownerModeScopeV3 uint8
+
+const (
+	ownerModeStockScopeV3 ownerModeScopeV3 = 1
+	ownerModeBI2XScopeV1  ownerModeScopeV3 = 2
+)
+const bi2xAtomicInnerVersion = 4
+const BI2XAtomicCustodyLaneV1 = "BI2X_ONLY"
+const bi2xAtomicSymbol = "BI2X-BI2XUSD"
+
+func ownerModeScopeVersionV3(scope ownerModeScopeV3) int {
+	switch scope {
+	case ownerModeStockScopeV3:
+		return OwnerModeVersionV3
+	case ownerModeBI2XScopeV1:
+		return bi2xAtomicInnerVersion
+	default:
+		return 0
+	}
+}
+func ownerModeScopeSymbolV3(scope ownerModeScopeV3, symbol string) bool {
+	switch scope {
+	case ownerModeStockScopeV3:
+		return ownerModeStockV3(symbol)
+	case ownerModeBI2XScopeV1:
+		return symbol == bi2xAtomicSymbol
+	default:
+		return false
+	}
+}
+func ownerModeRestingInScopeV3(scope ownerModeScopeV3, i OwnerModeIntentV3) bool {
+	return i.PostOnly || (scope == ownerModeBI2XScopeV1 && i.TimeInForce == "GTC")
+}
 func ownerModeSideV3(s string) bool { return s == "LONG" || s == "SHORT" }
 
 // OwnerModeOrderIDV3 preserves the existing owned-order V2 identity
@@ -216,12 +251,18 @@ func OwnerModeOrderIDV3(symbol, release, owner, client string) string {
 	return "v2-" + ownerModeDigestV3(raw)
 }
 func (i OwnerModeIntentV3) ValidateEnvelope() error {
-	if i.Version != OwnerModeVersionV3 || !ownerModeStockV3(i.Symbol) || i.ReleaseEpoch < 1 ||
+	return i.validateEnvelopeInScopeV3(ownerModeStockScopeV3)
+}
+func (i OwnerModeIntentV3) validateEnvelopeInScopeV3(scope ownerModeScopeV3) error {
+	if i.Version != ownerModeScopeVersionV3(scope) || !ownerModeScopeSymbolV3(scope, i.Symbol) || i.ReleaseEpoch < 1 ||
 		!ownerModeIDsV3(i.ReleaseRef, i.OwnerID, i.OrderID, i.IntentRef, i.PolicyRef, i.CustodyRef) ||
 		!ownerModeClientV3.MatchString(i.ClientID) || i.OrderID != OwnerModeOrderIDV3(i.Symbol, i.ReleaseRef, i.OwnerID, i.ClientID) ||
 		!ownerModeDigestsV3(i.PolicySHA256, i.CustodySHA256) ||
 		i.CustodyVersion < 1 || !ownerModeSideV3(i.Side) || i.MarginMode != "ISOLATED" || i.QtyRaw < 1 ||
 		i.Leverage < 1 || i.Leverage > 100 || i.MaxPriceRaw < 1 || i.NotBeforeUnix < 1 || i.ExpiresUnix <= i.NotBeforeUnix {
+		return ErrOwnerModeInvalidV3
+	}
+	if scope == ownerModeBI2XScopeV1 && (i.ReduceOnly || i.Leverage > 50) {
 		return ErrOwnerModeInvalidV3
 	}
 	switch i.OrderType {
@@ -240,6 +281,10 @@ func (i OwnerModeIntentV3) ValidateEnvelope() error {
 	}
 	if i.PostOnly {
 		if i.OrderType != "LIMIT" || i.TimeInForce != "GTC" || i.ReduceOnly {
+			return ErrOwnerModeInvalidV3
+		}
+	} else if scope == ownerModeBI2XScopeV1 && i.TimeInForce == "GTC" {
+		if i.OrderType != "LIMIT" || i.ReduceOnly {
 			return ErrOwnerModeInvalidV3
 		}
 	} else if i.TimeInForce != "IOC" && i.TimeInForce != "FOK" {
@@ -279,6 +324,16 @@ func OwnerModeIntentDigestV3(i OwnerModeIntentV3) (string, error) {
 	}
 	return ownerModeDigestV3(raw), nil
 }
+func ownerModeIntentDigestInScopeV3(i OwnerModeIntentV3, scope ownerModeScopeV3) (string, error) {
+	if e := i.validateEnvelopeInScopeV3(scope); e != nil {
+		return "", e
+	}
+	raw, e := json.Marshal(i)
+	if e != nil || len(raw) > ownerModeMaxIntentBytesV3 {
+		return "", ErrOwnerModeInvalidV3
+	}
+	return ownerModeDigestV3(raw), nil
+}
 func (i OwnerModeIntentV3) acceptsPriceV3(price int64) bool {
 	if price < 1 || price > i.MaxPriceRaw {
 		return false
@@ -293,9 +348,12 @@ func (i OwnerModeIntentV3) acceptsPriceV3(price int64) bool {
 	return price >= bound
 }
 func (p OwnerModePlanV3) ValidateEnvelope() error {
+	return p.validateEnvelopeInScopeV3(ownerModeStockScopeV3)
+}
+func (p OwnerModePlanV3) validateEnvelopeInScopeV3(scope ownerModeScopeV3) error {
 	i := p.Intent
-	d, e := OwnerModeIntentDigestV3(i)
-	if e != nil || p.Version != OwnerModeVersionV3 || d != p.IntentSHA256 ||
+	d, e := ownerModeIntentDigestInScopeV3(i, scope)
+	if e != nil || p.Version != ownerModeScopeVersionV3(scope) || d != p.IntentSHA256 ||
 		!ownerModeIDsV3(p.PlanRef, p.ApprovalRef, p.WriterID, p.CheckpointRef) ||
 		!ownerModeDigestsV3(p.ApprovalSHA256, p.SourceHeadSHA256, p.BookHeadSHA256) ||
 		p.WriterGeneration < 1 || p.CheckpointSequence < 1 || p.BookSequence < 1 ||
@@ -359,7 +417,7 @@ func (p OwnerModePlanV3) ValidateEnvelope() error {
 		seenTrade[f.TradeID] = true
 		seenEvidence[f.EvidenceID] = true
 	}
-	if i.PostOnly {
+	if ownerModeRestingInScopeV3(scope, i) {
 		if cross || remaining != i.QtyRaw || p.MatchableQtyRaw != 0 || p.Remainder != nil {
 			return ErrOwnerModeInvalidV3
 		}
@@ -418,9 +476,15 @@ func DecodeOwnerModePlanV3(raw []byte) (OwnerModePlanV3, error) {
 	return p, nil
 }
 func (r OwnerModeStoredReceiptV3) ValidateEnvelope() error {
-	if r.Version != OwnerModeVersionV3 || !ownerModeIDsV3(r.EffectID) || !ownerModeStockV3(r.Symbol) ||
+	return r.validateEnvelopeInScopeV3(ownerModeStockScopeV3)
+}
+func (r OwnerModeStoredReceiptV3) validateEnvelopeInScopeV3(scope ownerModeScopeV3) error {
+	if r.Version != ownerModeScopeVersionV3(scope) || !ownerModeIDsV3(r.EffectID) || !ownerModeScopeSymbolV3(scope, r.Symbol) ||
 		!ownerModeDigestsV3(r.PlanSHA256, r.CommandSHA256) || r.WriterGeneration < 1 || r.QtyRaw < 1 || r.ReceiptVersion < 1 ||
 		r.Status != "applied" || r.Replayed || r.RevenueRaw < 0 || r.RecoveredProfitRaw < 0 || r.TreasuryRaw < 0 || r.UnfundedRaw != 0 {
+		return ErrOwnerModeInvalidV3
+	}
+	if scope == ownerModeBI2XScopeV1 && (r.RevenueRaw != 0 || r.RecoveredProfitRaw != 0 || r.TreasuryRaw != 0 || r.UnfundedRaw != 0) {
 		return ErrOwnerModeInvalidV3
 	}
 	switch r.Kind {
@@ -454,7 +518,14 @@ func DecodeOwnerModeStoredReceiptV3(raw []byte) (OwnerModeStoredReceiptV3, error
 	}
 	return r, nil
 }
-func ownerModeReceiptMatchesV3(r *OwnerModeReceiptV3, spec *OwnerModeEffectV3, p OwnerModePlanV3, planSHA, kind, evidence string, qty int64) bool {
+func decodeOwnerModeStoredReceiptInScopeV3(raw []byte, scope ownerModeScopeV3) (OwnerModeStoredReceiptV3, error) {
+	var r OwnerModeStoredReceiptV3
+	if !ownerModeDecodeV3(raw, &r, ownerModeMaxReceiptBytesV3) || r.validateEnvelopeInScopeV3(scope) != nil {
+		return OwnerModeStoredReceiptV3{}, ErrOwnerModeInvalidV3
+	}
+	return r, nil
+}
+func ownerModeReceiptMatchesInScopeV3(r *OwnerModeReceiptV3, spec *OwnerModeEffectV3, p OwnerModePlanV3, planSHA, kind, evidence string, qty int64, scope ownerModeScopeV3) bool {
 	if spec == nil {
 		return r == nil
 	}
@@ -463,15 +534,21 @@ func ownerModeReceiptMatchesV3(r *OwnerModeReceiptV3, spec *OwnerModeEffectV3, p
 		r.ReceiptSHA256 != ownerModeDigestV3(r.ReceiptBytes) {
 		return false
 	}
-	receipt, e := DecodeOwnerModeStoredReceiptV3(r.ReceiptBytes)
+	receipt, e := decodeOwnerModeStoredReceiptInScopeV3(r.ReceiptBytes, scope)
 	return e == nil && receipt.EffectID == spec.EffectID && receipt.Kind == kind && receipt.Symbol == p.Intent.Symbol &&
 		receipt.EvidenceID == evidence && receipt.PlanSHA256 == planSHA && receipt.CommandSHA256 == spec.CommandSHA256 &&
 		receipt.WriterGeneration == p.WriterGeneration && receipt.QtyRaw == qty
 }
 func (o OwnerModeOutcomeV3) ValidateEnvelope(p OwnerModePlanV3) error {
 	d, e := OwnerModePlanDigestV3(p)
+	if e != nil {
+		return ErrOwnerModeInvalidV3
+	}
+	return o.validateEnvelopeInScopeV3(p, d, ownerModeStockScopeV3)
+}
+func (o OwnerModeOutcomeV3) validateEnvelopeInScopeV3(p OwnerModePlanV3, d string, scope ownerModeScopeV3) error {
 	i := p.Intent
-	if e != nil || o.Version != OwnerModeVersionV3 || d != o.PlanSHA256 ||
+	if o.Version != ownerModeScopeVersionV3(scope) || d != o.PlanSHA256 ||
 		o.DecisionUnix < p.ObservedUnix || o.DecisionUnix >= p.ExpiresUnix || o.WriterGeneration != p.WriterGeneration ||
 		!ownerModeValidDigestV3(o.DecisionEvidenceSHA256) || o.Fills == nil ||
 		o.FilledRaw < 0 || o.CanceledRaw < 0 || o.RestingRaw < 0 {
@@ -484,12 +561,12 @@ func (o OwnerModeOutcomeV3) ValidateEnvelope(p OwnerModePlanV3) error {
 		}
 	} else {
 		if o.Outcome != "COMMITTED" || o.RefusalReason != "" || !ownerModeIDsV3(o.AtomicCommitRef) ||
-			len(o.Fills) != len(p.Fills) || !ownerModeReceiptMatchesV3(o.Reserve, p.Reserve, p, d, "reserve", "", i.QtyRaw) {
+			len(o.Fills) != len(p.Fills) || !ownerModeReceiptMatchesInScopeV3(o.Reserve, p.Reserve, p, d, "reserve", "", i.QtyRaw, scope) {
 			return ErrOwnerModeInvalidV3
 		}
 		remaining := i.QtyRaw
 		for j, f := range p.Fills {
-			if !ownerModeReceiptMatchesV3(&o.Fills[j], &f.Effect, p, d, "execute", f.EvidenceID, f.QtyRaw) {
+			if !ownerModeReceiptMatchesInScopeV3(&o.Fills[j], &f.Effect, p, d, "execute", f.EvidenceID, f.QtyRaw, scope) {
 				return ErrOwnerModeInvalidV3
 			}
 			remaining -= f.QtyRaw
@@ -497,12 +574,12 @@ func (o OwnerModeOutcomeV3) ValidateEnvelope(p OwnerModePlanV3) error {
 		if o.FilledRaw != i.QtyRaw-remaining {
 			return ErrOwnerModeInvalidV3
 		}
-		if i.PostOnly {
+		if ownerModeRestingInScopeV3(scope, i) {
 			if o.RestingRaw != remaining || o.CanceledRaw != 0 || o.Remainder != nil {
 				return ErrOwnerModeInvalidV3
 			}
 		} else if o.RestingRaw != 0 || o.CanceledRaw != remaining ||
-			!ownerModeReceiptMatchesV3(o.Remainder, p.Remainder, p, d, "cancel", "", remaining) {
+			!ownerModeReceiptMatchesInScopeV3(o.Remainder, p.Remainder, p, d, "cancel", "", remaining, scope) {
 			return ErrOwnerModeInvalidV3
 		}
 	}

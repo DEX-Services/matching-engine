@@ -42,3 +42,31 @@ fsynced owner-only observation watermark persists timestamp and exact frame
 digest, not the raw price. Every observer test uses disposable endpoints,
 short-lived issuer keys and synthetic prices. This does not install a producer,
 reader role, ACL, wallet, signed production policy or deployment.
+
+The same guarded implementation now lives in the private
+`internal/bi2xstandingreader` package; the separate CLI retains its exact
+system paths, flags, polling period and redacted output. The only production
+constructor opens those same owner-protected paths and session lock. A copied
+opaque handle refers to the same serialized core: it cannot create a second
+floor or lease owner. Existing fixture tests retain their names, with the
+test package entry point now `./internal/bi2xstandingreader`. The historical
+native interop receipt remains attached to its earlier exact code; future
+native QA must use the new package and is not asserted here.
+
+A private typed observation now carries the exact parsed fixed-point price,
+original source timestamp, original frame digest and actual checked policy,
+host/release, reader generation/window and final checked observation time.
+It exists only on the same successful monotonic durable floor save and
+unchanged final lease/freshness check; a duplicate, canceled, changed lease
+or refusal emits no typed sample. The CLI still exposes only its existing
+redacted timestamp/generation status. No new I/O, listener, exchange feed,
+fallback or public price is introduced.
+
+The separate `BI2XAtomicPlanV1` codec binds that exact observation to the
+independently signed singleton BI2X native mark and a separate custody lane.
+Stock-nine V3 public plan/receipt APIs remain strict and do not accept that
+inner version or BI2X. The matcher can compare a signed plan only against
+the same fresh captured observation from this actual protected reader; it
+does not fetch a replacement sample after signing. Mark correlation is not
+owner consent, a current native checkpoint, segregated collateral, policy or
+an independently admitted wallet executor. No new runtime path is mounted.

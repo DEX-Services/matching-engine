@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package main
+package bi2xstandingreader
 
 import (
 	"context"
@@ -88,7 +88,10 @@ func signedReader(t *testing.T, root string, p policy, k ed25519.PrivateKey, d s
 }
 
 func TestStandingReaderRequiresLeaseAndPersistentMonotonicSource(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -310,7 +313,10 @@ func TestNativeBI2XStandingReaderInterop(t *testing.T) {
 }
 
 func TestStandingReaderRejectsLinkedOwnerFloorAndMarker(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -382,5 +388,72 @@ func TestStandingReaderRejectsKnownWriterPrincipal(t *testing.T) {
 				t.Fatal("known non-reader principal constructed a reader")
 			}
 		})
+	}
+}
+
+func TestStandingReaderTypedObservationAfterFinalDurableCheck(t *testing.T) {
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	var err error
+	dir, err = filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, l, st := paths(dir)
+	if e := os.Mkdir(st, 0700); e != nil {
+		t.Fatal(e)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	p, sha, k := policyFixture(t, dir, now)
+	seedFixtureFloor(t, st, sha)
+	from, to := now.Add(-time.Second), now.Add(time.Minute)
+	signedReader(t, dir, p, k, sha, 1, from, to, standingmark.Reader, "active")
+	r, e := openReader(path, l, st, sha)
+	if e != nil {
+		t.Fatal(e)
+	}
+	handle := &Reader{core: r}
+	defer handle.Close()
+	copyHandle := *handle
+	// Opening a second actual floor/session owner must fail before any
+	// mark I/O, even when the typed API is available.
+	if extra, e := openReader(path, l, st, sha); e == nil || extra != nil {
+		if extra != nil {
+			extra.close()
+		}
+		t.Fatal("second standing session acquired")
+	}
+	calls := 0
+	frame := rawMark(now.UnixMilli(), quote, "7.5")
+	clock := now
+	r.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
+	r.fetch = func(context.Context) ([]byte, error) { calls++; return frame, nil }
+	obs, e := handle.Observe(t.Context())
+	if e != nil || obs == nil || calls != 1 || obs.HostRef != p.HostRef || obs.ReleaseRef != p.ReleaseRef || obs.ReaderPolicySHA256 != sha ||
+		obs.ReaderLeaseGeneration != 1 || obs.ReaderLeaseStartMillis != from.UnixMilli() || obs.ReaderLeaseEndMillis != to.UnixMilli() ||
+		obs.PriceRaw != 750000000 || obs.SourceTimestampMillis != now.UnixMilli() || obs.ReadAtMillis != r.lastWallMS ||
+		obs.ReadAtMillis <= obs.SourceTimestampMillis || obs.RawFrameSHA256 != digest(frame) ||
+		r.floor.state.MarkUnixMS != obs.SourceTimestampMillis || r.floor.state.MarkDigest != obs.RawFrameSHA256 {
+		t.Fatal("typed observation not the final durable exact source/lease observation", e)
+	}
+	// No duplicate, out-of-policy or post-close typed sample may appear.
+	if again, e := copyHandle.Observe(t.Context()); e != nil || again != nil || calls != 2 {
+		t.Fatal("duplicate typed mark was emitted", e)
+	}
+	frame = rawMark(clock.UnixMilli(), quote, "7.6")
+	r.fetch = func(context.Context) ([]byte, error) {
+		calls++
+		signedReader(t, dir, p, k, sha, 2, clock.Add(-time.Second), clock.Add(time.Minute), standingmark.Reader, "active")
+		return frame, nil
+	}
+	if x, e := handle.Observe(t.Context()); x != nil || !errors.Is(e, errReadWithheld) {
+		t.Fatal("changed lease authorized old mark", e)
+	}
+	handle.Close()
+	before := calls
+	if x, e := copyHandle.Observe(t.Context()); x != nil || e == nil || calls != before {
+		t.Fatal("closed reader emitted or fetched", e)
 	}
 }
