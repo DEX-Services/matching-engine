@@ -86,9 +86,22 @@ idempotency replay can be read-only after later activity, but cannot restore
 an old image. Fresh private Book reconstruction requires the exact original
 immediate-post image to still match the current separately approved head,
 followed by the actual native price/FIFO/index readback and an unchanged
-second exact native read before adoption. Only this dedicated opening
-contract is supported here; cancellation and close need their own typed
-original outcome and recovery verification.
+second exact native read before adoption. Cancellation and paired close
+now use a distinct typed action/receipt and separate signed exit recovery
+domain, binding original action/effect/plan and raw JSONB receipt bytes
+to the independently approved current checkpoint and exact native
+pre/post/current source and Book image. Native cancellation releases only
+the actual canceled resting remainder, not earlier opening lots. Recovery
+checks the canceled order absence and exact receipt/custody; preservation of
+all earlier lots is enforced by native same-transaction SQL, not an
+independent comparison with an enumerated pre-image. Whole/final
+close requires the two consumed lots absent; a nonfinal partial close
+requires actual active residual lot identity/version and exact stored
+quantity/basis/risk/fee from the original native slice. In particular
+the residual basis is never recomputed from entry price. Original exit
+replay may return the immutable receipt under a new current independent
+observation, but cannot adopt the historical image. No new exit role
+transport, signer, order action or live handler is installed here.
 
 No V3 mutation listener or executor is mounted. A real implementation
 must admit the protected owner intent in the same V2/V3 idempotency

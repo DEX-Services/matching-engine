@@ -364,14 +364,27 @@ func VerifyOwnerModeRecoveryV3(pin OwnerModeRecoveryPinV3, planRaw, readerRaw, m
 	return OwnerModeVerifiedRecoveryV3{manifest: m, outcome: outRaw, book: book, immediate: immediate}, nil
 }
 
-func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV3, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte) ([]OwnerModeRecoveryBookRowV3, bool) {
-	i := plan.Intent
+type ownerModeRecoveryImagesV3 struct {
+	book        []OwnerModeRecoveryBookRowV3
+	orders      map[string]OwnerModeRecoveryBookRowV3
+	cust        map[string]ownerModeRecoveryCustodyV3
+	lots        map[string]ownerModeRecoveryLotV3
+	effects     map[string]ownerModeRecoveryEffectV3
+	events      map[string]bool
+	actualCount int
+}
+
+// The dedicated exit migration extends the existing cumulative source image
+// with independently enrolled clearing custody and exit receipt memberships,
+// without changing field names. Parsing these complete original signed
+// bytes is shared; opening and exit decisions have separate semantic checks.
+func readOwnerModeRecoveryImagesV3(release, symbol, writer string, epoch, generation int64, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte) (*ownerModeRecoveryImagesV3, bool) {
 	var sb ownerModeRecoveryBookImageV3
 	var ss ownerModeRecoverySourceImageV3
 	if !ownerModeReadObjectV3(bookRaw, &sb, "version", "releaseRef", "releaseEpoch", "symbol", "bookSequence", "orders") ||
-		sb.Version != 3 || sb.ReleaseRef != i.ReleaseRef || sb.ReleaseEpoch != i.ReleaseEpoch || sb.Symbol != i.Symbol || sb.BookSequence != r.PostBookSequence || sb.Orders == nil || len(sb.Orders) > 512 ||
+		sb.Version != 3 || sb.ReleaseRef != release || sb.ReleaseEpoch != epoch || sb.Symbol != symbol || sb.BookSequence != r.PostBookSequence || sb.Orders == nil || len(sb.Orders) > 512 ||
 		!ownerModeReadObjectV3(sourceRaw, &ss, "version", "releaseRef", "releaseEpoch", "symbol", "writerId", "writerGeneration", "sourceSequence", "bookSequence", "bookSha256", "custody", "positions", "effects", "outcomes", "outbox") ||
-		ss.Version != 3 || ss.ReleaseRef != i.ReleaseRef || ss.ReleaseEpoch != i.ReleaseEpoch || ss.Symbol != i.Symbol || ss.WriterID != plan.WriterID || ss.WriterGeneration != plan.WriterGeneration ||
+		ss.Version != 3 || ss.ReleaseRef != release || ss.ReleaseEpoch != epoch || ss.Symbol != symbol || ss.WriterID != writer || ss.WriterGeneration != generation ||
 		ss.SourceSequence != r.PostSourceSequence || ss.BookSequence != r.PostBookSequence || ss.BookSHA256 != r.PostBookSHA256 ||
 		ss.Custody == nil || len(ss.Custody) > 4096 || ss.Positions == nil || len(ss.Positions) > 1024 || ss.Effects == nil || len(ss.Effects) > 2048 ||
 		ss.Outcomes == nil || len(ss.Outcomes) > 2048 || ss.Outbox == nil || len(ss.Outbox) > 2048 {
@@ -381,17 +394,12 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 	refs := map[string]bool{}
 	for _, raw := range ss.Custody {
 		var c ownerModeRecoveryCustodyV3
-		if !ownerModeReadObjectV3(raw, &c, "ownerId", "custodyRef", "version", "custodySha256") || !ownerModeIDsV3(c.OwnerID, c.CustodyRef) || c.Version < 1 ||
+		if !ownerModeReadObjectV3(raw, &c, "ownerId", "custodyRef", "version", "custodySha256") || !atomicV3ExitID(c.OwnerID) || !atomicV3ExitID(c.CustodyRef) || c.Version < 1 ||
 			!ownerModeValidDigestV3(c.CustodySHA256) || cust[c.OwnerID].OwnerID != "" || refs[c.CustodyRef] {
 			return nil, false
 		}
 		cust[c.OwnerID] = c
 		refs[c.CustodyRef] = true
-	}
-	c, ok := cust[i.OwnerID]
-	if !ok || c.CustodyRef != i.CustodyRef || (out.Outcome == "COMMITTED" && c.Version <= i.CustodyVersion) ||
-		(out.Outcome == "REFUSED" && (c.Version != i.CustodyVersion || c.CustodySHA256 != i.CustodySHA256)) {
-		return nil, false
 	}
 	book := make([]OwnerModeRecoveryBookRowV3, 0, len(sb.Orders))
 	orders := map[string]OwnerModeRecoveryBookRowV3{}
@@ -400,7 +408,7 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 	for _, raw := range sb.Orders {
 		var o OwnerModeRecoveryBookRowV3
 		if !ownerModeReadObjectV3(raw, &o, "id", "account", "clientId", "side", "priceRaw", "maxPriceRaw", "qtyRaw", "filledRaw", "remainingRaw", "leverage", "heldRaw", "heldRiskRaw", "heldFeeRaw", "createdNS", "version", "policyRef", "policySha256", "custodyRef", "custodyVersion", "custodySha256") ||
-			!ownerModeIDsV3(o.ID, o.Account, o.PolicyRef, o.CustodyRef) || !ownerModeClientV3.MatchString(o.ClientID) || o.ID != OwnerModeOrderIDV3(i.Symbol, i.ReleaseRef, o.Account, o.ClientID) ||
+			!ownerModeIDsV3(o.ID, o.Account, o.PolicyRef, o.CustodyRef) || !ownerModeClientV3.MatchString(o.ClientID) || o.ID != OwnerModeOrderIDV3(symbol, release, o.Account, o.ClientID) ||
 			orders[o.ID].ID != "" || !ownerModeSideV3(o.Side) || o.PriceRaw <= 0 || o.MaxPriceRaw < o.PriceRaw || (o.Side == "LONG" && o.MaxPriceRaw != o.PriceRaw) ||
 			o.QtyRaw < 1 || o.FilledRaw < 0 || o.FilledRaw >= o.QtyRaw || o.RemainingRaw != o.QtyRaw-o.FilledRaw || o.Leverage < 1 || o.Leverage > 100 ||
 			o.HeldRiskRaw <= 0 || o.HeldFeeRaw < 0 || o.CreatedNS <= 0 || o.CreatedNS < last || (o.CreatedNS == last && o.ID <= prior) || o.Version < 1 ||
@@ -427,16 +435,6 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 	if ask > 0 && bid >= ask {
 		return nil, false
 	}
-	taker, exists := orders[i.OrderID]
-	if out.Outcome == "COMMITTED" && i.PostOnly {
-		if !exists || taker.Account != i.OwnerID || taker.ClientID != i.ClientID || taker.Side != i.Side || taker.PriceRaw != i.LimitPriceRaw || taker.MaxPriceRaw != i.MaxPriceRaw ||
-			taker.QtyRaw != i.QtyRaw || taker.FilledRaw != 0 || taker.RemainingRaw != i.QtyRaw || taker.Leverage != i.Leverage || taker.Version != 1 ||
-			taker.PolicyRef != i.PolicyRef || taker.PolicySHA256 != i.PolicySHA256 || taker.CustodyRef != i.CustodyRef {
-			return nil, false
-		}
-	} else if exists {
-		return nil, false
-	}
 	lots := map[string]ownerModeRecoveryLotV3{}
 	for _, raw := range ss.Positions {
 		var l ownerModeRecoveryLotV3
@@ -451,6 +449,64 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 			return nil, false
 		}
 		lots[l.ID] = l
+	}
+	outcomes := map[string]string{}
+	for _, raw := range ss.Outcomes {
+		var o ownerModeRecoveryOutcomeV3
+		if !ownerModeReadObjectV3(raw, &o, "planSha256", "outcomeSha256") || !ownerModeDigestsV3(o.PlanSHA256, o.OutcomeSHA256) || outcomes[o.PlanSHA256] != "" {
+			return nil, false
+		}
+		outcomes[o.PlanSHA256] = o.OutcomeSHA256
+	}
+	if outcomes[r.PlanSHA256] != r.OutcomeSHA256 {
+		return nil, false
+	}
+	effects := map[string]ownerModeRecoveryEffectV3{}
+	actualCount := 0
+	for _, raw := range ss.Effects {
+		var e ownerModeRecoveryEffectV3
+		if !ownerModeReadObjectV3(raw, &e, "effectId", "planSha256", "receiptSha256") || !atomicV3ExitID(e.EffectID) || !ownerModeDigestsV3(e.PlanSHA256, e.ReceiptSHA256) ||
+			effects[e.EffectID].EffectID != "" || outcomes[e.PlanSHA256] == "" {
+			return nil, false
+		}
+		effects[e.EffectID] = e
+		if e.PlanSHA256 == r.PlanSHA256 {
+			actualCount++
+		}
+	}
+	events := map[string]bool{}
+	for _, raw := range ss.Outbox {
+		var e ownerModeRecoveryEventV3
+		if !ownerModeReadObjectV3(raw, &e, "planSha256", "eventSha256") || !ownerModeDigestsV3(e.PlanSHA256, e.EventSHA256) ||
+			outcomes[e.PlanSHA256] == "" || events[e.PlanSHA256] {
+			return nil, false
+		}
+		events[e.PlanSHA256] = true
+	}
+	return &ownerModeRecoveryImagesV3{book, orders, cust, lots, effects, events, actualCount}, true
+}
+
+func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV3, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte) ([]OwnerModeRecoveryBookRowV3, bool) {
+	i := plan.Intent
+	v, ok := readOwnerModeRecoveryImagesV3(i.ReleaseRef, i.Symbol, plan.WriterID, i.ReleaseEpoch, plan.WriterGeneration, r, bookRaw, sourceRaw)
+	if !ok {
+		return nil, false
+	}
+	cust, orders, lots, effects, events, actualCount := v.cust, v.orders, v.lots, v.effects, v.events, v.actualCount
+	c, ok := cust[i.OwnerID]
+	if !ok || c.CustodyRef != i.CustodyRef || (out.Outcome == "COMMITTED" && c.Version <= i.CustodyVersion) ||
+		(out.Outcome == "REFUSED" && (c.Version != i.CustodyVersion || c.CustodySHA256 != i.CustodySHA256)) {
+		return nil, false
+	}
+	taker, exists := orders[i.OrderID]
+	if out.Outcome == "COMMITTED" && i.PostOnly {
+		if !exists || taker.Account != i.OwnerID || taker.ClientID != i.ClientID || taker.Side != i.Side || taker.PriceRaw != i.LimitPriceRaw || taker.MaxPriceRaw != i.MaxPriceRaw ||
+			taker.QtyRaw != i.QtyRaw || taker.FilledRaw != 0 || taker.RemainingRaw != i.QtyRaw || taker.Leverage != i.Leverage || taker.Version != 1 ||
+			taker.PolicyRef != i.PolicyRef || taker.PolicySHA256 != i.PolicySHA256 || taker.CustodyRef != i.CustodyRef {
+			return nil, false
+		}
+	} else if exists {
+		return nil, false
 	}
 	for _, f := range plan.Fills {
 		c, ok := cust[f.MakerOwnerID]
@@ -475,30 +531,6 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 			if !ok || l.Account != want.owner || l.Side != want.side || l.OriginOrderID != want.order || l.QtyRaw != f.QtyRaw || l.EntryPriceRaw != f.PriceRaw || l.Version != 1 {
 				return nil, false
 			}
-		}
-	}
-	outcomes := map[string]string{}
-	for _, raw := range ss.Outcomes {
-		var o ownerModeRecoveryOutcomeV3
-		if !ownerModeReadObjectV3(raw, &o, "planSha256", "outcomeSha256") || !ownerModeDigestsV3(o.PlanSHA256, o.OutcomeSHA256) || outcomes[o.PlanSHA256] != "" {
-			return nil, false
-		}
-		outcomes[o.PlanSHA256] = o.OutcomeSHA256
-	}
-	if outcomes[r.PlanSHA256] != r.OutcomeSHA256 {
-		return nil, false
-	}
-	effects := map[string]ownerModeRecoveryEffectV3{}
-	actualCount := 0
-	for _, raw := range ss.Effects {
-		var e ownerModeRecoveryEffectV3
-		if !ownerModeReadObjectV3(raw, &e, "effectId", "planSha256", "receiptSha256") || !ownerModeIDsV3(e.EffectID) || !ownerModeDigestsV3(e.PlanSHA256, e.ReceiptSHA256) ||
-			effects[e.EffectID].EffectID != "" || outcomes[e.PlanSHA256] == "" {
-			return nil, false
-		}
-		effects[e.EffectID] = e
-		if e.PlanSHA256 == r.PlanSHA256 {
-			actualCount++
 		}
 	}
 	expectedCount := 0
@@ -526,17 +558,8 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 	if actualCount != expectedCount {
 		return nil, false
 	}
-	events := map[string]bool{}
-	for _, raw := range ss.Outbox {
-		var e ownerModeRecoveryEventV3
-		if !ownerModeReadObjectV3(raw, &e, "planSha256", "eventSha256") || !ownerModeDigestsV3(e.PlanSHA256, e.EventSHA256) ||
-			outcomes[e.PlanSHA256] == "" || events[e.PlanSHA256] {
-			return nil, false
-		}
-		events[e.PlanSHA256] = true
-	}
 	if events[r.PlanSHA256] != (out.Outcome == "COMMITTED") {
 		return nil, false
 	}
-	return book, true
+	return v.book, true
 }

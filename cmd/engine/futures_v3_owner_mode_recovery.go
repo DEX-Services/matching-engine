@@ -67,7 +67,7 @@ func (m *standardV3RecoveredMirror) OriginalOutcome() ([]byte, bool) {
 	return bytes.Clone(m.original), true
 }
 
-func standardV3RecoveryReaderPresent(r standardV3NativeRecoveryReader) bool {
+func standardV3RecoveryReaderPresent(r any) bool {
 	if r == nil {
 		return false
 	}
@@ -80,10 +80,12 @@ func standardV3RecoveryReaderPresent(r standardV3NativeRecoveryReader) bool {
 	}
 }
 func validStandardV3RecoveryBinding(b standardV3RecoveryBinding, p wallet.OwnerModeRecoveryPinV3) bool {
-	return standardV3RecoveryReaderPresent(b.reader) && !b.scope.DrainOnly && b.releaseEpoch > 0 &&
-		p.ReleaseEpoch == b.releaseEpoch && p.ReleaseRef == b.scope.Release && p.Symbol == b.scope.Symbol &&
-		p.WriterID == b.scope.Writer && p.WriterGeneration == b.scope.Epoch && p.CurrentCheckpointRef == b.scope.Checkpoint &&
-		b.lease.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) && b.lease.MatchesCommitment(p.LeaseSHA256)
+	return standardV3RecoveryReaderPresent(b.reader) && validStandardV3RecoveryScope(b.scope, b.releaseEpoch, b.lease, p)
+}
+func validStandardV3RecoveryScope(s futuresV2Scope, epoch int64, lease wallet.Lease, p wallet.OwnerModeRecoveryPinV3) bool {
+	return !s.DrainOnly && epoch > 0 && p.ReleaseEpoch == epoch && p.ReleaseRef == s.Release && p.Symbol == s.Symbol &&
+		p.WriterID == s.Writer && p.WriterGeneration == s.Epoch && p.CurrentCheckpointRef == s.Checkpoint &&
+		lease.Matches(s.Symbol, s.Writer, s.Epoch) && lease.MatchesCommitment(p.LeaseSHA256)
 }
 
 // All inputs are fixed, independently approved, exact bytes for the original
@@ -194,27 +196,9 @@ func (a *standardV3RecoveryAttempt) restoreCurrent(ctx context.Context) (*standa
 	if !ok {
 		return nil, wallet.ErrUnknown
 	}
-	rows := make([]*models.Order, 0, len(orders))
-	for _, w := range orders {
-		side := models.Buy
-		if w.Side == "SHORT" {
-			side = models.Sell
-		}
-		status := models.StatusOpen
-		if w.FilledRaw > 0 {
-			status = models.StatusPartiallyFilled
-		}
-		// Only actual native resting order terms enter the mirror. All
-		// held balances, custody/lot and policy versions stay authoritative.
-		rows = append(rows, &models.Order{ID: w.ID, AccountID: w.Account, ClientOrderID: w.ClientID, Symbol: m.Symbol,
-			Market: models.Futures, Type: models.Limit, Side: side, TimeInForce: models.GTC, Price: fixedpoint.Fixed(w.PriceRaw),
-			Quantity: fixedpoint.Fixed(w.QtyRaw), Filled: fixedpoint.Fixed(w.FilledRaw), Status: status,
-			CreatedAt: time.Unix(0, w.CreatedNS).UTC(), Leverage: int(w.Leverage), MarginMode: models.MarginIsolated, QuoteCurrency: "BI2XUSD"})
-	}
-	ref := matching.NewEngine(m.Symbol, models.Futures, standardV2MirrorEvents{}, standardV3RecoveryNoSettlement{}, nil, 0)
-	if e = ref.Restore(rows); e != nil || ref.VerifyV2OwnedRestoredProjection(rows) != nil {
-		ref.Stop()
-		return nil, wallet.ErrUnknown
+	ref, e := restoreVerifiedStandardV3Book(m.Symbol, orders)
+	if e != nil {
+		return nil, e
 	}
 	again, second, e := a.read(checked)
 	if e != nil || !bytes.Equal(raw, second) {
@@ -230,4 +214,33 @@ func (a *standardV3RecoveryAttempt) restoreCurrent(ctx context.Context) (*standa
 		return nil, wallet.ErrUnknown
 	}
 	return &standardV3RecoveredMirror{ref: ref, signed: m, original: o}, nil
+}
+
+// Only verifier-returned complete ordinary resting rows are passed by the
+// fixed opening and exit recovery callers. No wallet holds/lot are
+// reconstructed or applied; the private mirror cannot settle.
+func restoreVerifiedStandardV3Book(symbol string, orders []wallet.OwnerModeRecoveryBookRowV3) (*matching.Engine, error) {
+	rows := make([]*models.Order, 0, len(orders))
+	for _, w := range orders {
+		side := models.Buy
+		if w.Side == "SHORT" {
+			side = models.Sell
+		}
+		status := models.StatusOpen
+		if w.FilledRaw > 0 {
+			status = models.StatusPartiallyFilled
+		}
+		// Only actual native resting order terms enter the mirror. All
+		// held balances, custody/lot and policy versions stay authoritative.
+		rows = append(rows, &models.Order{ID: w.ID, AccountID: w.Account, ClientOrderID: w.ClientID, Symbol: symbol,
+			Market: models.Futures, Type: models.Limit, Side: side, TimeInForce: models.GTC, Price: fixedpoint.Fixed(w.PriceRaw),
+			Quantity: fixedpoint.Fixed(w.QtyRaw), Filled: fixedpoint.Fixed(w.FilledRaw), Status: status,
+			CreatedAt: time.Unix(0, w.CreatedNS).UTC(), Leverage: int(w.Leverage), MarginMode: models.MarginIsolated, QuoteCurrency: "BI2XUSD"})
+	}
+	ref := matching.NewEngine(symbol, models.Futures, standardV2MirrorEvents{}, standardV3RecoveryNoSettlement{}, nil, 0)
+	if e := ref.Restore(rows); e != nil || ref.VerifyV2OwnedRestoredProjection(rows) != nil {
+		ref.Stop()
+		return nil, wallet.ErrUnknown
+	}
+	return ref, nil
 }
