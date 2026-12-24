@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -118,6 +119,45 @@ func loadStandardV2ProductionProvision(now time.Time) (*standardV2ProductionProv
 	return loadProtectedV2Provision(standardV2OperatorDirectory, 0, now)
 }
 
+// A separate root-owned sibling checkpoint is deny-only. If present, it
+// requires the exact same complete typed primary hold identity. It cannot
+// grant an authority, establish a monotonic generation, or survive removal
+// of both roots or execution of a binary which does not enforce this check.
+func readStandardV2RetirementCheckpoint(root string, owner uint32) (*standardV2OperatorHold, error) {
+	path := root + "-retirement"
+	st, e := os.Lstat(path)
+	if errors.Is(e, os.ErrNotExist) {
+		return nil, nil
+	}
+	if e != nil || !protectedV2Directory(path, st, owner) {
+		return nil, errV2OperatorProvision
+	}
+	parent := filepath.Dir(path)
+	if parentStat, e := os.Lstat(parent); e != nil || !protectedV2Directory(parent, parentStat, owner) {
+		return nil, errV2OperatorProvision
+	}
+	raw, e := readProtectedV2OperatorFile(path, standardV2OperatorAnchor, owner, 8192, false)
+	var h standardV2OperatorHold
+	if e != nil || standardV2PreflightDecode(raw, &h) != nil || h.Version != 1 ||
+		!v2DispatchID.MatchString(h.HostRef) || !v2DispatchID.MatchString(h.Release) ||
+		len(h.Symbols) == 0 || !sort.StringsAreSorted(h.Symbols) {
+		return nil, errV2OperatorProvision
+	}
+	if _, e := matching.NewHeldFuturesContracts(h.Symbols); e != nil {
+		return nil, errV2OperatorProvision
+	}
+	return &h, nil
+}
+
+func sameStandardV2RetirementHold(checkpoint *standardV2OperatorHold, h standardV2OperatorHold) bool {
+	if checkpoint == nil {
+		return true
+	}
+	a, e := json.Marshal(checkpoint)
+	b, be := json.Marshal(h)
+	return e == nil && be == nil && bytes.Equal(a, b)
+}
+
 // No active/disabled environment switch, request header, relative path, or
 // caller-provided trust root is read by normal main. Absence of the directory
 // is the legacy default only before the operator establishes a hold. An
@@ -126,8 +166,15 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || now.IsZero() {
 		return nil, errV2OperatorProvision
 	}
+	checkpoint, e := readStandardV2RetirementCheckpoint(root, owner)
+	if e != nil {
+		return nil, errV2OperatorProvision
+	}
 	dir, e := os.Lstat(root)
 	if errors.Is(e, os.ErrNotExist) {
+		if checkpoint != nil {
+			return nil, errV2OperatorProvision
+		}
 		return &standardV2ProductionProvision{}, nil
 	}
 	if e != nil || !protectedV2Directory(root, dir, owner) {
@@ -136,7 +183,7 @@ func loadProtectedV2Provision(root string, owner uint32, now time.Time) (*standa
 	anchor, e := readProtectedV2OperatorFile(root, standardV2OperatorAnchor, owner, 8192, false)
 	var h standardV2OperatorHold
 	if e != nil || standardV2PreflightDecode(anchor, &h) != nil || h.Version != 1 || !v2DispatchID.MatchString(h.HostRef) ||
-		!v2DispatchID.MatchString(h.Release) || len(h.Symbols) == 0 || !sort.StringsAreSorted(h.Symbols) {
+		!v2DispatchID.MatchString(h.Release) || len(h.Symbols) == 0 || !sort.StringsAreSorted(h.Symbols) || !sameStandardV2RetirementHold(checkpoint, h) {
 		return nil, errV2OperatorProvision
 	}
 	holds, e := matching.NewHeldFuturesContracts(h.Symbols)

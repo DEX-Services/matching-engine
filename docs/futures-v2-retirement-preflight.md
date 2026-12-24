@@ -58,6 +58,25 @@ the backend companion Treasury first-allocation and owned-opening binding
 documentation for schema-level constraints; live configuration and funding
 are separate evidence.
 
+## Current-binary deny-only matcher checkpoint
+
+If the separately protected sibling `/etc/bitdx/futures-v2-retirement`
+exists, current matcher startup requires its root-owned `hold.json` to
+decode to exactly the same complete typed hold as the primary
+`/etc/bitdx/futures-v2/hold.json`. An absent, malformed, unprotected or
+different primary with a retained checkpoint, or any invalid checkpoint,
+refuses startup. The sibling cannot grant V2 authority, clear holds or
+supply a generation/lease. No application path creates or updates either
+file, and neither is provisioned by this change. Existing deployments with
+no checkpoint retain their original primary-hold behavior; with both
+directories absent the historical V1 default remains and live V2 stays
+closed. Preserve the checkpoint independently throughout operations.
+
+This is a current-binary additional denial floor, not monotonic generation
+storage, not immunity to removing or rolling back both roots, and not
+proof that older binaries enforce it. External durable ingress, wallet
+and writer fencing remains mandatory across rollback.
+
 ## Sources and limits of the collector
 
 - **Engine:** engine_state_orders (strictly scope Futures; open matchable and stop/attached conditionals), engine_state_positions (open and liquidation pending), engine_state_meta (final flush and generation), missing settled effects/engine_state_fills, client_order_reservations pending (link exact validated order market/contract or record unattributed). A mutable dashboard/cache is not a substitute.

@@ -370,3 +370,106 @@ func TestNativeHeldStageLeavesPriorLegacyRowsAndLocksUnchanged(t *testing.T) {
 	}
 	t.Log("native held startup refused actual pre-existing order/two positions without changing those rows or releasing any lock")
 }
+
+func TestProtectedV2RetirementCheckpointRefusesAnchorLoss(t *testing.T) {
+	const symbol = "BTC-BI2XUSD"
+	root := filepath.Join(t.TempDir(), "primary")
+	sibling := root + "-retirement"
+	owner := uint32(os.Getuid())
+	now := time.Now().UTC()
+	h := standardV2OperatorHold{Version: 1, HostRef: "test-matcher-host", Release: "held-release", Symbols: []string{symbol}}
+	checkOff := func() {
+		t.Helper()
+		p, e := loadProtectedV2Provision(root, owner, now)
+		if e != nil || p == nil || p.provider != nil {
+			t.Fatal("absent-anchor legacy default changed", e)
+		}
+	}
+	refused := func(t *testing.T) {
+		t.Helper()
+		if p, e := loadProtectedV2Provision(root, owner, now); p != nil || !errors.Is(e, errV2OperatorProvision) {
+			t.Fatal("checkpoint did not preserve deny-only state")
+		}
+	}
+	checkOff()
+	if e := os.Mkdir(sibling, 0700); e != nil {
+		t.Fatal(e)
+	}
+	refused(t) // missing checkpoint anchor is not absent checkpoint
+	writeStageFile(t, sibling, standardV2OperatorAnchor, h, 0600)
+	refused(t) // primary directory cannot disappear with retained checkpoint
+	if e := os.Mkdir(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	refused(t) // missing primary anchor cannot fall back
+	writeStageFile(t, root, standardV2OperatorAnchor, h, 0600)
+	p, e := loadProtectedV2Provision(root, owner, now)
+	if e != nil || p == nil || p.provider != nil {
+		t.Fatal("matching held-only anchors refused or gained authority", e)
+	}
+	reg := matching.NewRegistryWithHeldFutures(nil, nil, nil, nil, p.hold)
+	defer reg.StopAll()
+	if !errors.Is(reg.CheckLegacyBook(symbol, models.Futures), matching.ErrFuturesBookHeld) ||
+		reg.CheckLegacyBook(symbol, models.Spot) != nil {
+		t.Fatal("held checkpoint changed exact market scope")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*standardV2OperatorHold)
+	}{
+		{"different-release", func(h *standardV2OperatorHold) { h.Release = "other-release" }},
+		{"different-host", func(h *standardV2OperatorHold) { h.HostRef = "other-host" }},
+		{"different-symbol", func(h *standardV2OperatorHold) { h.Symbols = []string{"ETH-BI2XUSD"} }},
+		{"different-candidate", func(h *standardV2OperatorHold) { h.CandidateSHA256 = strings.Repeat("a", 64) }},
+		{"different-feed", func(h *standardV2OperatorHold) { h.PlatformFeedSHA256 = strings.Repeat("a", 64) }},
+		{"different-BI2X-wallet", func(h *standardV2OperatorHold) { h.BI2XHeldWalletSHA256 = strings.Repeat("a", 64) }},
+		{"different-BI2X-runtime", func(h *standardV2OperatorHold) { h.BI2XHeldRuntimeSHA256 = strings.Repeat("a", 64) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := h
+			tc.edit(&bad)
+			writeStageFile(t, sibling, standardV2OperatorAnchor, bad, 0600)
+			refused(t)
+		})
+	}
+	checkpointPath := filepath.Join(sibling, standardV2OperatorAnchor)
+	writeStageFile(t, sibling, standardV2OperatorAnchor, h, 0600)
+	parent := filepath.Dir(sibling)
+	if e := os.Chmod(parent, 0777); e != nil {
+		t.Fatal(e)
+	}
+	defer os.Chmod(parent, 0700)
+	refused(t)
+	if e := os.Chmod(parent, 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(checkpointPath, []byte("{"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	refused(t)
+	writeStageFile(t, sibling, standardV2OperatorAnchor, h, 0600)
+	if e := os.Chmod(checkpointPath, 0666); e != nil {
+		t.Fatal(e)
+	}
+	refused(t)
+	if e := os.Remove(checkpointPath); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Symlink(filepath.Join(root, standardV2OperatorAnchor), checkpointPath); e != nil {
+		t.Fatal(e)
+	}
+	refused(t)
+	// Removing the optional synthetic sibling restores the pre-checkpoint
+	// held-only behavior, not a V2 provider. Real retirement must retain an
+	// external independently enforced writer fence even across file rollback.
+	if e := os.Remove(checkpointPath); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Remove(sibling); e != nil {
+		t.Fatal(e)
+	}
+	p, e = loadProtectedV2Provision(root, owner, now)
+	if e != nil || p == nil || p.provider != nil {
+		t.Fatal("ordinary hold regression", e)
+	}
+}

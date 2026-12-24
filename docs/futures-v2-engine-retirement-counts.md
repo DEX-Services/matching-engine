@@ -31,6 +31,35 @@ the entire result. A stable read is not proof that old credentials/processes
 cannot write afterward or from another node; that must be an independently
 enforced live fence and is not implemented here.
 
+## Optional engine source signing adapter (not a retirement verdict)
+
+`collectRetirementEngineSignedAggregate` is an explicit composition entry
+point for an independently approved exact read pool, signed source fence and
+authorized separate holder of the engine aggregate signing key. Its separate
+approved signing-pin JSON binds the exact signed fence and fence pin digest,
+source, expiry and public key. The expected pin digests must be obtained from
+actual independent approval; the helper cannot establish that custody itself.
+It neither generates keys nor discovers a signer, establishes grants or reads
+runtime credentials. The injected signer must authenticate and independently
+authorize the exact engine-source body, sign the existing aggregate domain,
+and honor the bounded context. The returned signature is checked against the
+approved distinct public key; an expired or uncertain result is refused.
+
+The existing read-only two-snapshot collector must succeed first. Only complete
+exact engine projection rows, with every named and unattributed counter zero
+including the supplemental unresolved engine journal count, produce the
+existing v1 engine-source envelope and retain the unsigned projection. The
+body binds the matched generation, source-head, actual read-start observation
+time (followed by the verified successful second snapshot before signing) and
+independently signed engine stop assertion. That assertion is specific to
+the engine source, not proof of persistent external fencing; the engine
+source does not attest wallet, delivery, or other journal scopes. Do not
+manufacture other sources, treat the engine envelope as a complete bundle,
+or assume independence merely from separate keys. The later verifier requires
+its own independently approved aggregate pins and all three actual signed
+source envelopes. No normal startup or listener calls this adapter; there is
+no live retirement, V2 enablement, signer implementation or deployment.
+
 ## Measured scope, conservative unknown, and privacy
 
 - Exactly ten Futures rows: canonical open working orders and STOP/attached
