@@ -28,6 +28,18 @@ migration, new trading, capital transfers or BI2X changes.
   identity or legacy retry. This is not a substitute for transactional wallet
   fencing or a fenced durable publication outbox.
 
+For a fresh native owned isolated LIMIT GTC placement, the serialized
+private Book checks the actual matching-order FIFO maker count before the
+canonical reserve. The current backend held-opening response supports at
+most 64 trade IDs. Reject a new crossing exceeding that existing transport
+bound before any wallet write; a smaller order remains admissible even if
+there are more than 64 crossing makers. The preview creates no trades or
+economic plan, and exact persisted placement replay is checked first. A
+post-submit mismatch holds the lane for reconciliation. Other order modes
+remain unavailable through this standard contract: a planning fixture or
+the permissive reserve envelope does not implement their wallet settlement
+or release authority.
+
 The focused tests use authenticated synthetic requests and a real native Book
 for opening, partial execution, order-status lookup and owned cancel. The test
 adapter simulates epoch handoff and rewrites a private temporary fixture file

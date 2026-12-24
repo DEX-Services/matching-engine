@@ -353,3 +353,34 @@ func TestStandingReaderRejectsLinkedOwnerFloorAndMarker(t *testing.T) {
 		t.Fatal("fixture evidence trusted a contained alias")
 	}
 }
+
+func TestStandingReaderRejectsKnownWriterPrincipal(t *testing.T) {
+	// The real standing reader intentionally refuses aliased directories.
+	// Resolve only our synthetic temporary path on macOS before using it.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, sha, _ := policyFixture(t, root, time.Now().UTC())
+	if _, c, e := loadPolicy(filepath.Join(root, "policy.json"), sha); e != nil || c == nil {
+		t.Fatal("ordinary synthetic reader policy refused", e)
+	}
+	for _, user := range []string{"default", "bitdx-v2-bi2x-writer"} {
+		t.Run(user, func(t *testing.T) {
+			bad := p
+			bad.ReaderUsername = user
+			raw, e := json.Marshal(bad)
+			if e != nil {
+				t.Fatal(e)
+			}
+			path := filepath.Join(root, user+".json")
+			writeFixture(t, path, raw)
+			if _, c, e := loadPolicy(path, digest(raw)); !errors.Is(e, errReaderScope) || c != nil {
+				t.Fatal("known non-reader principal constructed a reader")
+			}
+		})
+	}
+}

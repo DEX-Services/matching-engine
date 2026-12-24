@@ -34,6 +34,7 @@ const (
 	reqRestore
 	reqProtection
 	reqSpotBudgetPreview
+	reqV2OwnedLimitFillCount
 )
 
 // StateCollector receives, from the engine goroutine, every resting-order
@@ -90,7 +91,8 @@ type request struct {
 }
 
 type result struct {
-	spotBudgetPreview orderbook.SpotBudgetPreview
+	spotBudgetPreview     orderbook.SpotBudgetPreview
+	v2OwnedLimitFillCount int
 
 	order         *models.Order
 	orderSnapshot *models.Order
@@ -338,6 +340,17 @@ func (e *Engine) PreviewSpotBudgetBuy(order *models.Order) (orderbook.SpotBudget
 	r := <-ch
 	releaseResultCh(ch)
 	return r.spotBudgetPreview, r.err
+}
+
+// V2OwnedLimitFillCount inspects the actual owned Book on the engine
+// goroutine, without matching or changing state. Only the private owned-lane
+// caller may rely on the result while holding exclusive mutation ownership.
+func (e *Engine) V2OwnedLimitFillCount(order *models.Order) (int, error) {
+	ch := acquireResultCh()
+	e.inputCh <- request{kind: reqV2OwnedLimitFillCount, order: order, resultCh: ch}
+	r := <-ch
+	releaseResultCh(ch)
+	return r.v2OwnedLimitFillCount, r.err
 }
 
 // AllOrders returns every resting order in this engine's book. Blocks until
@@ -605,6 +618,13 @@ func (e *Engine) handle(req request) {
 			res.err = fmt.Errorf("symbol %s/%s is halted", e.symbol, e.market)
 		} else {
 			res.spotBudgetPreview, res.err = e.book.PreviewSpotBudgetBuy(req.order)
+		}
+
+	case reqV2OwnedLimitFillCount:
+		if e.halted.Load() {
+			res.err = orderbook.ErrV2OwnedMirrorScope
+		} else {
+			res.v2OwnedLimitFillCount, res.err = e.book.V2OwnedLimitFillCount(req.order)
 		}
 
 	case reqAllOrders:

@@ -15,6 +15,7 @@ import (
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/matching"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 )
 
 // This implementation keeps an in-memory Book mirror. Order/fill/lock state
@@ -281,6 +282,18 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 			return out, errV2Conflict
 		}
 	}
+	// The held gateway has a fixed current receipt capacity. Refuse a
+	// new crossing that could not be represented by that authoritative
+	// response before the wallet is touched. Existing exact replay above
+	// never repeats a reservation or Book submission.
+	preview := standardV2OwnedOrder{ID: id, Place: r}.mirror()
+	expectedFills, e := b.ref.V2OwnedLimitFillCount(preview)
+	if errors.Is(e, orderbook.ErrV2OwnedLimitReceiptCapacity) {
+		return out, errV2Conflict
+	}
+	if e != nil {
+		return out, b.hold()
+	}
 	rec, e := b.reservePlacement(ctx, s, r, id)
 	if e != nil {
 		return out, e
@@ -296,7 +309,7 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 		return out, b.hold()
 	}
 	fills, after, e := b.ref.SubmitSnapshot(row.mirror())
-	if e != nil || after == nil || b.ref.IsHalted() {
+	if e != nil || after == nil || b.ref.IsHalted() || len(fills) != expectedFills {
 		return out, b.hold()
 	}
 	out.OrderID, out.Status, out.Found, out.Quantity, out.Filled = after.ID, after.Status, true, after.Quantity, after.Filled

@@ -65,7 +65,7 @@ func newStandardV2PlatformFeed(p standardV2OperatorPlatformFeed, h standardV2Ope
 		p.Source != standardV2BI2XSource || p.Quote != standardV2BI2XQuote ||
 		e != nil || parse != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != port || host == "" || host != p.ServerName ||
 		!validStandardV2Digest(p.ServerSPKISHA256) || !v2DispatchID.MatchString(p.ReaderUsername) ||
-		p.ReaderUsername == "default" || len(p.ReaderPassword) < 32 || len(p.ReaderPassword) > 256 {
+		p.ReaderUsername == "default" || p.ReaderUsername == "bitdx-v2-bi2x-writer" || len(p.ReaderPassword) < 32 || len(p.ReaderPassword) > 256 {
 		return nil, errV2PlatformIdentity
 	}
 	ca := x509.NewCertPool()

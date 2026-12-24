@@ -254,3 +254,27 @@ func nativeBI2XPlatformProof(t *testing.T) standardV2PlatformObservation {
 	t.Log("native TLS Redis and actual protected reader: original BI2XUSD/bitdxfeed:BI2X proved without legacy fallback; BIUSDB, alternate source, stale tick, wrong TLS pin, writes and unrelated key denied")
 	return m
 }
+
+func TestStandardBI2XPlatformReaderRejectsKnownWriterPrincipal(t *testing.T) {
+	_, ca, _ := protectedTestTLSPair(t)
+	h := standardV2OperatorHold{Version: 1, HostRef: "fixture-host", Release: "fixture-release"}
+	p := standardV2OperatorPlatformFeed{Version: 1, HostRef: h.HostRef, Release: h.Release,
+		Contract: standardV2BI2XContract, Key: standardV2BI2XRedisKey, Source: standardV2BI2XSource, Quote: standardV2BI2XQuote,
+		Address: "127.0.0.1:1", ServerName: "127.0.0.1", ServerSPKISHA256: strings.Repeat("a", 64), ServerCAPEM: ca,
+		ReaderUsername: "fixture-only-reader", ReaderPassword: strings.Repeat("b", 40)}
+	// Constructors only; no Redis connection or authentication is attempted.
+	good, e := newStandardV2PlatformFeed(p, h)
+	if e != nil || good == nil {
+		t.Fatal("ordinary synthetic reader refused", e)
+	}
+	good.close()
+	for _, user := range []string{"default", "bitdx-v2-bi2x-writer"} {
+		t.Run(user, func(t *testing.T) {
+			bad := p
+			bad.ReaderUsername = user
+			if c, e := newStandardV2PlatformFeed(bad, h); !errors.Is(e, errV2PlatformIdentity) || c != nil {
+				t.Fatal("known non-reader principal constructed a reader")
+			}
+		})
+	}
+}

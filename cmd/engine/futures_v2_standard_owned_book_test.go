@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
@@ -340,5 +341,52 @@ func TestStandardV2OwnedBookRejectsCrossedAuthoritativeSnapshot(t *testing.T) {
 	lane := &standardV2OwnedBook{ctx: ctx, scope: s, a: b, exec: b}
 	if _, e := lane.Recover(ctx, s.Symbol); !errors.Is(e, errV2LaneAuthority) || lane.ref != nil || len(b.Commands) != 0 {
 		t.Fatal("restored a crossed canonical book or ran a recovery match")
+	}
+}
+
+func TestStandardV2OwnedBookBoundsReceiptBeforeReserve(t *testing.T) {
+	ctx := context.Background()
+	scope := standardExecutionScope()
+	f := newOwnedFixture(t, filepath.Join(t.TempDir(), "canonical-fixture.json"), scope)
+	for i := 0; i < 65; i++ {
+		r := futuresV2Request{Operation: futuresV2Place, Symbol: scope.Symbol, Account: "fixture-maker-" + strconv.Itoa(i), ClientID: "maker", Side: models.Buy,
+			Price: fp.FromInt64(100), Qty: fp.FromInt64(1), Leverage: 10}
+		id := standardV2OrderID(scope, r)
+		f.Orders[id] = standardV2OwnedOrder{ID: id, Place: r, Version: 1, HeldRaw: 10_000_000, CreatedNS: int64(i + 1), Status: models.StatusOpen}
+	}
+	lane := &standardV2OwnedBook{ctx: ctx, scope: scope, a: f, exec: f}
+	defer lane.Close()
+	if _, e := lane.Recover(ctx, scope.Symbol); e != nil {
+		t.Fatal("synthetic exact book restore", e)
+	}
+	r := futuresV2Request{Operation: futuresV2Place, Symbol: scope.Symbol, Account: "seller", ClientID: "taker", Side: models.Sell,
+		Price: fp.FromInt64(100), Qty: fp.FromInt64(65), Leverage: 10}
+	if _, e := lane.Dispatch(ctx, scope, r); !errors.Is(e, errV2Conflict) || len(f.Commands) != 0 || len(f.Applied) != 0 ||
+		len(lane.ref.AllOrders()) != 65 || f.PositionRaw != 0 || f.Released != 0 || lane.blocked {
+		t.Fatal("over-capacity fresh request wrote or changed state")
+	}
+	for _, order := range f.Orders {
+		if order.Filled != 0 || order.Version != 1 || order.HeldRaw != 10_000_000 {
+			t.Fatal("refusal modified canonical synthetic maker")
+		}
+	}
+	r.Qty = fp.FromInt64(64)
+	got, e := lane.Dispatch(ctx, scope, r)
+	if e != nil || got.Status != models.StatusFilled || got.Filled != r.Qty || len(got.TradeIDs) != 64 ||
+		len(f.Commands) != 65 || len(f.Applied) != 64 || f.Released != 0 {
+		t.Fatal("exact receipt-capacity placement failed", e)
+	}
+	remaining := lane.ref.AllOrders()
+	if len(remaining) != 1 || remaining[0].AccountID != "fixture-maker-64" || remaining[0].Filled != 0 {
+		t.Fatal("price-time maker priority changed")
+	}
+	replay, e := lane.Dispatch(ctx, scope, r)
+	if e != nil || len(replay.TradeIDs) != 64 || len(f.Commands) != 65 || len(f.Applied) != 64 {
+		t.Fatal("same exact placement did not replay before preview", e)
+	}
+	for i, id := range replay.TradeIDs {
+		if id != got.TradeIDs[i] {
+			t.Fatal("replay trade identity changed")
+		}
 	}
 }

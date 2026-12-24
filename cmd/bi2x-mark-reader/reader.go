@@ -74,7 +74,7 @@ func loadPolicy(path, sha string) (policy, *tls.Config, error) {
 	if e != nil || !exactJSON(b, &p) || p.Version != 1 || p.Role != standingmark.Reader || !id.MatchString(p.HostRef) ||
 		!id.MatchString(p.ReleaseRef) || p.Contract != contract || p.Key != key || p.Source != source || p.Quote != quote ||
 		!validDigest(p.ServerSPKISHA256) || (!dnsName.MatchString(p.ServerName) && p.ServerName != "::1") ||
-		!id.MatchString(p.ReaderUsername) || p.ReaderUsername == "default" || len(p.ReaderPassword) < 32 || len(p.ReaderPassword) > 256 ||
+		!id.MatchString(p.ReaderUsername) || p.ReaderUsername == "default" || p.ReaderUsername == "bitdx-v2-bi2x-writer" || len(p.ReaderPassword) < 32 || len(p.ReaderPassword) > 256 ||
 		p.InitialGeneration == 0 || len(p.LeaseIssuer) != ed25519.PublicKeySize || bytes.Equal(p.LeaseIssuer, make([]byte, ed25519.PublicKeySize)) {
 		return policy{}, nil, errReaderScope
 	}
