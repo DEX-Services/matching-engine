@@ -272,8 +272,11 @@ func ownerModeRecoveryIntegerV3(n json.Number) (*big.Int, bool) {
 	return v, ok
 }
 func ownerModeRecoveryPinValidV3(p OwnerModeRecoveryPinV3) bool {
+	return ownerModeRecoveryPinValidInScopeV3(p, ownerModeStockScopeV3)
+}
+func ownerModeRecoveryPinValidInScopeV3(p OwnerModeRecoveryPinV3, scope ownerModeScopeV3) bool {
 	return ownerModeIDsV3(p.ReleaseRef, p.WriterID, p.CurrentCheckpointRef, p.RecoverySignerRef, p.CheckpointSignerRef) &&
-		ownerModeStockV3(p.Symbol) && p.ReleaseEpoch > 0 && p.WriterGeneration > 0 && p.CurrentSourceSequence > 0 && p.CurrentBookSequence > 0 &&
+		ownerModeScopeSymbolV3(scope, p.Symbol) && p.ReleaseEpoch > 0 && p.WriterGeneration > 0 && p.CurrentSourceSequence > 0 && p.CurrentBookSequence > 0 &&
 		ownerModeDigestsV3(p.CurrentSourceSHA256, p.CurrentBookSHA256, p.LeaseSHA256, p.CheckpointSignerSHA256) &&
 		p.RecoverySignerRef != p.CheckpointSignerRef && len(p.RecoverySigner) == ed25519.PublicKeySize &&
 		!bytes.Equal(p.RecoverySigner, make([]byte, ed25519.PublicKeySize)) &&
@@ -379,17 +382,40 @@ type ownerModeRecoveryImagesV3 struct {
 // without changing field names. Parsing these complete original signed
 // bytes is shared; opening and exit decisions have separate semantic checks.
 func readOwnerModeRecoveryImagesV3(release, symbol, writer string, epoch, generation int64, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte) (*ownerModeRecoveryImagesV3, bool) {
+	return readOwnerModeRecoveryImagesInScopeV3(release, symbol, writer, epoch, generation, r, bookRaw, sourceRaw, ownerModeStockScopeV3)
+}
+func readOwnerModeRecoveryImagesInScopeV3(release, symbol, writer string, epoch, generation int64, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte, scope ownerModeScopeV3) (*ownerModeRecoveryImagesV3, bool) {
 	var sb ownerModeRecoveryBookImageV3
 	var ss ownerModeRecoverySourceImageV3
-	if !ownerModeReadObjectV3(bookRaw, &sb, "version", "releaseRef", "releaseEpoch", "symbol", "bookSequence", "orders") ||
-		sb.Version != 3 || sb.ReleaseRef != release || sb.ReleaseEpoch != epoch || sb.Symbol != symbol || sb.BookSequence != r.PostBookSequence || sb.Orders == nil || len(sb.Orders) > 512 ||
-		!ownerModeReadObjectV3(sourceRaw, &ss, "version", "releaseRef", "releaseEpoch", "symbol", "writerId", "writerGeneration", "sourceSequence", "bookSequence", "bookSha256", "custody", "positions", "effects", "outcomes", "outbox") ||
-		ss.Version != 3 || ss.ReleaseRef != release || ss.ReleaseEpoch != epoch || ss.Symbol != symbol || ss.WriterID != writer || ss.WriterGeneration != generation ||
-		ss.SourceSequence != r.PostSourceSequence || ss.BookSequence != r.PostBookSequence || ss.BookSHA256 != r.PostBookSHA256 ||
-		ss.Custody == nil || len(ss.Custody) > 4096 || ss.Positions == nil || len(ss.Positions) > 1024 || ss.Effects == nil || len(ss.Effects) > 2048 ||
-		ss.Outcomes == nil || len(ss.Outcomes) > 2048 || ss.Outbox == nil || len(ss.Outbox) > 2048 {
+	bk := []string{"version", "releaseRef", "releaseEpoch", "symbol", "bookSequence", "orders"}
+	sk := []string{"version", "releaseRef", "releaseEpoch", "symbol", "writerId", "writerGeneration", "sourceSequence", "bookSequence", "bookSha256", "custody", "positions", "effects", "outcomes", "outbox"}
+	switch scope {
+	case ownerModeStockScopeV3:
+		if !ownerModeReadObjectV3(bookRaw, &sb, bk...) || !ownerModeReadObjectV3(sourceRaw, &ss, sk...) {
+			return nil, false
+		}
+	case ownerModeBI2XScopeV1:
+		var b struct {
+			ownerModeRecoveryBookImageV3
+			CustodyLane string `json:"custodyLane"`
+		}
+		var x struct {
+			ownerModeRecoverySourceImageV3
+			CustodyLane string `json:"custodyLane"`
+		}
+		if !ownerModeReadObjectV3(bookRaw, &b, append(bk, "custodyLane")...) || !ownerModeReadObjectV3(sourceRaw, &x, append(sk, "custodyLane")...) || b.CustodyLane != BI2XAtomicCustodyLaneV1 || x.CustodyLane != BI2XAtomicCustodyLaneV1 {
+			return nil, false
+		}
+		sb, ss = b.ownerModeRecoveryBookImageV3, x.ownerModeRecoverySourceImageV3
+	default:
 		return nil, false
 	}
+	if !ownerModeScopeSymbolV3(scope, symbol) || sb.Version != ownerModeScopeVersionV3(scope) || sb.ReleaseRef != release || sb.ReleaseEpoch != epoch || sb.Symbol != symbol || sb.BookSequence != r.PostBookSequence || sb.Orders == nil || len(sb.Orders) > 512 ||
+		ss.Version != ownerModeScopeVersionV3(scope) || ss.ReleaseRef != release || ss.ReleaseEpoch != epoch || ss.Symbol != symbol || ss.WriterID != writer || ss.WriterGeneration != generation || ss.SourceSequence != r.PostSourceSequence || ss.BookSequence != r.PostBookSequence || ss.BookSHA256 != r.PostBookSHA256 ||
+		ss.Custody == nil || len(ss.Custody) > 4096 || ss.Positions == nil || len(ss.Positions) > 1024 || ss.Effects == nil || len(ss.Effects) > 2048 || ss.Outcomes == nil || len(ss.Outcomes) > 2048 || ss.Outbox == nil || len(ss.Outbox) > 2048 {
+		return nil, false
+	}
+
 	cust := map[string]ownerModeRecoveryCustodyV3{}
 	refs := map[string]bool{}
 	for _, raw := range ss.Custody {
@@ -410,7 +436,7 @@ func readOwnerModeRecoveryImagesV3(release, symbol, writer string, epoch, genera
 		if !ownerModeReadObjectV3(raw, &o, "id", "account", "clientId", "side", "priceRaw", "maxPriceRaw", "qtyRaw", "filledRaw", "remainingRaw", "leverage", "heldRaw", "heldRiskRaw", "heldFeeRaw", "createdNS", "version", "policyRef", "policySha256", "custodyRef", "custodyVersion", "custodySha256") ||
 			!ownerModeIDsV3(o.ID, o.Account, o.PolicyRef, o.CustodyRef) || !ownerModeClientV3.MatchString(o.ClientID) || o.ID != OwnerModeOrderIDV3(symbol, release, o.Account, o.ClientID) ||
 			orders[o.ID].ID != "" || !ownerModeSideV3(o.Side) || o.PriceRaw <= 0 || o.MaxPriceRaw < o.PriceRaw || (o.Side == "LONG" && o.MaxPriceRaw != o.PriceRaw) ||
-			o.QtyRaw < 1 || o.FilledRaw < 0 || o.FilledRaw >= o.QtyRaw || o.RemainingRaw != o.QtyRaw-o.FilledRaw || o.Leverage < 1 || o.Leverage > 100 ||
+			o.QtyRaw < 1 || o.FilledRaw < 0 || o.FilledRaw >= o.QtyRaw || o.RemainingRaw != o.QtyRaw-o.FilledRaw || o.Leverage < 1 || o.Leverage > 100 || (scope == ownerModeBI2XScopeV1 && o.Leverage > 50) ||
 			o.HeldRiskRaw <= 0 || o.HeldFeeRaw < 0 || o.CreatedNS <= 0 || o.CreatedNS < last || (o.CreatedNS == last && o.ID <= prior) || o.Version < 1 ||
 			!ownerModeDigestsV3(o.PolicySHA256, o.CustodySHA256) {
 			return nil, false
@@ -487,8 +513,11 @@ func readOwnerModeRecoveryImagesV3(release, symbol, writer string, epoch, genera
 }
 
 func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV3, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte) ([]OwnerModeRecoveryBookRowV3, bool) {
+	return ownerModeVerifyRecoveryImagesInScopeV3(plan, out, r, bookRaw, sourceRaw, ownerModeStockScopeV3)
+}
+func ownerModeVerifyRecoveryImagesInScopeV3(plan OwnerModePlanV3, out OwnerModeOutcomeV3, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte, scope ownerModeScopeV3) ([]OwnerModeRecoveryBookRowV3, bool) {
 	i := plan.Intent
-	v, ok := readOwnerModeRecoveryImagesV3(i.ReleaseRef, i.Symbol, plan.WriterID, i.ReleaseEpoch, plan.WriterGeneration, r, bookRaw, sourceRaw)
+	v, ok := readOwnerModeRecoveryImagesInScopeV3(i.ReleaseRef, i.Symbol, plan.WriterID, i.ReleaseEpoch, plan.WriterGeneration, r, bookRaw, sourceRaw, scope)
 	if !ok {
 		return nil, false
 	}
@@ -499,7 +528,7 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 		return nil, false
 	}
 	taker, exists := orders[i.OrderID]
-	if out.Outcome == "COMMITTED" && i.PostOnly {
+	if out.Outcome == "COMMITTED" && ownerModeRestingInScopeV3(scope, i) {
 		if !exists || taker.Account != i.OwnerID || taker.ClientID != i.ClientID || taker.Side != i.Side || taker.PriceRaw != i.LimitPriceRaw || taker.MaxPriceRaw != i.MaxPriceRaw ||
 			taker.QtyRaw != i.QtyRaw || taker.FilledRaw != 0 || taker.RemainingRaw != i.QtyRaw || taker.Leverage != i.Leverage || taker.Version != 1 ||
 			taker.PolicyRef != i.PolicyRef || taker.PolicySHA256 != i.PolicySHA256 || taker.CustodyRef != i.CustodyRef {
@@ -540,7 +569,7 @@ func ownerModeVerifyRecoveryImagesV3(plan OwnerModePlanV3, out OwnerModeOutcomeV
 		}
 		expectedCount++
 		e, ok := effects[rec.Effect.EffectID]
-		stored, err := DecodeOwnerModeStoredReceiptV3(rec.ReceiptBytes)
+		stored, err := decodeOwnerModeStoredReceiptInScopeV3(rec.ReceiptBytes, scope)
 		// This dedicated opening ledger records the actual taker order
 		// revision: 1 at reserve, then one per fill/terminal cancellation.
 		// Existence and original bytes are mandatory; no reconstruction.
