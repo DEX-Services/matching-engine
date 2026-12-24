@@ -70,6 +70,26 @@ wallet versions, head or lot/custody proof, and the observed plan can become
 stale after the lane lock is released. Codec validation and matching the
 mirror do not authenticate a policy or demonstrate any database commit.
 
+The dedicated opening ledger now defines a separate original-outcome
+reader. Its unsigned raw read links the immutable same-transaction original
+outcome, original post-source and post-Book bytes, pre/post sequences and
+hashes, and independently observed current heads. A separately admitted
+recovery signer must sign the exact domain-separated version-3 manifest
+and original read digest. The independently approved current checkpoint,
+heads, writer/lease commitment, signer and expiry pin must not come from
+that unsigned response. The protected recovery role must have custody
+separate from actual owner, maker, policy and pre-checkpoint authorities;
+a distinct key reference alone is not organizational independence. The matcher verifies the exact original opening
+receipt membership, actual typed Book/custody/lot rows and source decision
+and outbox membership; outbox identity is not broker delivery. The original
+idempotency replay can be read-only after later activity, but cannot restore
+an old image. Fresh private Book reconstruction requires the exact original
+immediate-post image to still match the current separately approved head,
+followed by the actual native price/FIFO/index readback and an unchanged
+second exact native read before adoption. Only this dedicated opening
+contract is supported here; cancellation and close need their own typed
+original outcome and recovery verification.
+
 No V3 mutation listener or executor is mounted. A real implementation
 must admit the protected owner intent in the same V2/V3 idempotency
 namespace, atomically revalidate all current independent heads, policy,
