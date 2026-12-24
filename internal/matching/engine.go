@@ -34,7 +34,7 @@ const (
 	reqRestore
 	reqProtection
 	reqSpotBudgetPreview
-	reqV2OwnedLimitFillCount
+	reqV2OwnedLimitPreview
 )
 
 // StateCollector receives, from the engine goroutine, every resting-order
@@ -83,6 +83,7 @@ type request struct {
 	account      string           // reqReplaceAccountOrders
 	orders       []*models.Order  // reqReplaceAccountOrders
 	snapshot     bool             // reqSubmit: also populate result.orderSnapshot
+	v2BestOnly   bool             // reqV2OwnedLimitPreview: only observe best opposing level
 	markPrice    fixedpoint.Fixed // reqCheckMarkPriceTriggers
 	confirmSpot  func([]*models.Order) error
 	amend        orderbook.PassiveAmend
@@ -91,8 +92,8 @@ type request struct {
 }
 
 type result struct {
-	spotBudgetPreview     orderbook.SpotBudgetPreview
-	v2OwnedLimitFillCount int
+	spotBudgetPreview   orderbook.SpotBudgetPreview
+	v2OwnedLimitPreview orderbook.V2OwnedLimitPreview
 
 	order         *models.Order
 	orderSnapshot *models.Order
@@ -346,11 +347,26 @@ func (e *Engine) PreviewSpotBudgetBuy(order *models.Order) (orderbook.SpotBudget
 // goroutine, without matching or changing state. Only the private owned-lane
 // caller may rely on the result while holding exclusive mutation ownership.
 func (e *Engine) V2OwnedLimitFillCount(order *models.Order) (int, error) {
+	p, err := e.V2OwnedLimitPreview(order)
+	return len(p.Fills), err
+}
+
+// V2OwnedLimitPreview returns only the value-only ordered maker observations;
+// canonical funding, versions and authority remain independent requirements.
+func (e *Engine) V2OwnedLimitPreview(order *models.Order) (orderbook.V2OwnedLimitPreview, error) {
+	return e.v2OwnedLimitPreview(order, false)
+}
+
+func (e *Engine) V2OwnedPostOnlyPreview(order *models.Order) (orderbook.V2OwnedLimitPreview, error) {
+	return e.v2OwnedLimitPreview(order, true)
+}
+
+func (e *Engine) v2OwnedLimitPreview(order *models.Order, bestOnly bool) (orderbook.V2OwnedLimitPreview, error) {
 	ch := acquireResultCh()
-	e.inputCh <- request{kind: reqV2OwnedLimitFillCount, order: order, resultCh: ch}
+	e.inputCh <- request{kind: reqV2OwnedLimitPreview, order: order, v2BestOnly: bestOnly, resultCh: ch}
 	r := <-ch
 	releaseResultCh(ch)
-	return r.v2OwnedLimitFillCount, r.err
+	return r.v2OwnedLimitPreview, r.err
 }
 
 // AllOrders returns every resting order in this engine's book. Blocks until
@@ -620,11 +636,13 @@ func (e *Engine) handle(req request) {
 			res.spotBudgetPreview, res.err = e.book.PreviewSpotBudgetBuy(req.order)
 		}
 
-	case reqV2OwnedLimitFillCount:
+	case reqV2OwnedLimitPreview:
 		if e.halted.Load() {
 			res.err = orderbook.ErrV2OwnedMirrorScope
+		} else if req.v2BestOnly {
+			res.v2OwnedLimitPreview, res.err = e.book.V2OwnedPostOnlyPreview(req.order)
 		} else {
-			res.v2OwnedLimitFillCount, res.err = e.book.V2OwnedLimitFillCount(req.order)
+			res.v2OwnedLimitPreview, res.err = e.book.V2OwnedLimitPreview(req.order)
 		}
 
 	case reqAllOrders:

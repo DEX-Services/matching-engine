@@ -11,6 +11,7 @@ import (
 	"github.com/dex/matching-engine/internal/futuresv2scope"
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 )
 
 // The cutover verifier consumes a checkpoint returned by the independently
@@ -162,6 +163,9 @@ type standardV2BookSettlement struct {
 	// matching.Engine serializes settlement. Persisted recovery must resolve
 	// a halted/ambiguous lane before it may be instantiated again.
 	failed bool
+	// The private owned lane sets this before its serialized Submit and
+	// reads it only after Submit returns. Generic settlement has no capture.
+	capture *standardV2PlacementEvidence
 }
 
 // recoveredBookDigest is computed from the canonical materialized order
@@ -197,6 +201,11 @@ func (g *standardV2BookSettlement) Settle(t *models.Trade) (err error) {
 			g.failed = true
 		}
 	}()
+	if g.capture != nil && len(g.capture.Fills) >= orderbook.V2OwnedLimitReceiptTradeCapacity {
+		// Earlier effects may already exist. No extra effect is authorized
+		// once the admitted bounded receipt capacity has been exhausted.
+		return wallet.ErrUnknown
+	}
 	ctx, cancel := context.WithTimeout(g.ctx, 6*time.Second)
 	defer cancel()
 	c, err := standardV2ExecutionCandidateFor(g.scope, t)
@@ -237,6 +246,11 @@ func (g *standardV2BookSettlement) Settle(t *models.Trade) (err error) {
 		receipt.IncidentID != "" || receipt.WindowID != "" || receipt.UnfundedRaw != 0 {
 		return wallet.ErrUnknown
 	}
+	var observed *standardV2ObservedFillReceipt
+	if g.capture != nil {
+		g.capture.Fills = append(g.capture.Fills, standardV2ObservedFillReceipt{TradeID: c.TradeID, Receipt: receipt})
+		observed = &g.capture.Fills[len(g.capture.Fills)-1]
+	}
 	applied, err := g.authority.ConfirmExecution(ctx, g.scope, cmd.EffectID)
 	if err != nil || applied.Fence != g.scope || applied.CandidateDigest != digest ||
 		applied.EvidenceID != proof.EvidenceID || applied.EffectID != cmd.EffectID || applied.TradeID != c.TradeID ||
@@ -244,6 +258,9 @@ func (g *standardV2BookSettlement) Settle(t *models.Trade) (err error) {
 		// Cash may already be committed: do not advance the local Book or
 		// submit any new effect. Reconcile this same immutable proof.
 		return wallet.ErrUnknown
+	}
+	if observed != nil {
+		observed.Confirmed, observed.Commit = true, applied
 	}
 	return nil
 }

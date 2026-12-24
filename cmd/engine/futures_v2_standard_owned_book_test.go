@@ -15,6 +15,7 @@ import (
 	fp "github.com/dex/matching-engine/internal/fixedpoint"
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/models"
+	"github.com/dex/matching-engine/internal/orderbook"
 )
 
 type ownedFixtureDisk struct {
@@ -30,9 +31,9 @@ type ownedFixture struct {
 	epoch futuresV2Scope
 	t     *testing.T
 	ownedFixtureDisk
-	proof                                   standardV2ExecutionCandidate
-	digest                                  string
-	releaseTooMuch, lostCancel, lostReserve bool
+	proof                                                         standardV2ExecutionCandidate
+	digest                                                        string
+	releaseTooMuch, lostCancel, lostReserve, lostFillConfirmation bool
 }
 
 func newOwnedFixture(t *testing.T, path string, scope futuresV2Scope) *ownedFixture {
@@ -126,6 +127,9 @@ func (m *ownedFixture) PrepareExecution(_ context.Context, c standardV2Execution
 }
 func (m *ownedFixture) ConfirmExecution(_ context.Context, s futuresV2Scope, id string) (standardV2CommittedExecution, error) {
 	f, ok := m.Applied[id]
+	if m.lostFillConfirmation {
+		return standardV2CommittedExecution{}, wallet.ErrUnknown
+	}
 	if !ok {
 		return f, errV2LaneAuthority
 	}
@@ -387,6 +391,134 @@ func TestStandardV2OwnedBookBoundsReceiptBeforeReserve(t *testing.T) {
 	for i, id := range replay.TradeIDs {
 		if id != got.TradeIDs[i] {
 			t.Fatal("replay trade identity changed")
+		}
+	}
+}
+
+func TestStandardV2OwnedBookExactFillCorrelation(t *testing.T) {
+	s := standardExecutionScope()
+	r := futuresV2Request{Operation: futuresV2Place, Symbol: s.Symbol, Account: "taker", ClientID: "intent", Side: models.Buy,
+		Price: fp.FromInt64(101), Qty: fp.FromInt64(2), Leverage: 10}
+	id := standardV2OrderID(s, r)
+	p := orderbook.V2OwnedLimitPreview{Fills: []orderbook.V2OwnedLimitFill{
+		{MakerOrderID: "maker-1", MakerAccountID: "owner-1", MakerSide: models.Sell, Price: fp.FromInt64(100), Qty: fp.FromInt64(1)},
+		{MakerOrderID: "maker-2", MakerAccountID: "owner-2", MakerSide: models.Sell, Price: fp.FromInt64(101), Qty: fp.FromInt64(1)},
+	}}
+	fresh := func() []*models.Trade {
+		rows := make([]*models.Trade, 0, len(p.Fills))
+		for _, f := range p.Fills {
+			rows = append(rows, &models.Trade{Symbol: s.Symbol, Market: models.Futures, MakerOrderID: f.MakerOrderID,
+				TakerOrderID: id, MakerSide: f.MakerSide, Price: f.Price, Quantity: f.Qty,
+				BuyOrder:  &models.Order{ID: id, AccountID: r.Account},
+				SellOrder: &models.Order{ID: f.MakerOrderID, AccountID: f.MakerAccountID}})
+		}
+		return rows
+	}
+	if !exactOwnedBookFills(p, s, r, id, fresh()) {
+		t.Fatal("exact observation refused")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func([]*models.Trade)
+	}{
+		{"reordered", func(f []*models.Trade) { f[0], f[1] = f[1], f[0] }},
+		{"maker", func(f []*models.Trade) { f[0].MakerOrderID = "wrong" }},
+		{"owner", func(f []*models.Trade) { f[0].SellOrder.AccountID = "wrong" }},
+		{"qty", func(f []*models.Trade) { f[0].Quantity++ }},
+		{"price", func(f []*models.Trade) { f[0].Price++ }},
+		{"scope", func(f []*models.Trade) { f[0].Symbol = "wrong" }},
+		{"taker", func(f []*models.Trade) { f[0].TakerOrderID = "wrong" }},
+		{"side", func(f []*models.Trade) { f[0].MakerSide = models.Buy }},
+		{"missing maker", func(f []*models.Trade) { f[0].SellOrder = nil }},
+		{"missing trade", func(f []*models.Trade) { f[0] = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := fresh()
+			tc.mutate(rows)
+			if exactOwnedBookFills(p, s, r, id, rows) {
+				t.Fatal("same-count incorrect trade observation accepted")
+			}
+		})
+	}
+	if exactOwnedBookFills(p, s, r, id, fresh()[:1]) {
+		t.Fatal("missing trade accepted")
+	}
+}
+
+func TestStandardV2OwnedBookRetainsUnresolvedReceipt(t *testing.T) {
+	ctx := context.Background()
+	s := standardExecutionScope()
+	f := newOwnedFixture(t, filepath.Join(t.TempDir(), "unresolved-fixture.json"), s)
+	lane := &standardV2OwnedBook{ctx: ctx, scope: s, a: f, exec: f}
+	defer lane.Close()
+	if _, e := lane.Recover(ctx, s.Symbol); e != nil {
+		t.Fatal("synthetic recovery", e)
+	}
+	maker := futuresV2Request{Operation: futuresV2Place, Symbol: s.Symbol, Account: "buyer", ClientID: "maker", Side: models.Buy,
+		Price: fp.FromInt64(100), Qty: fp.FromInt64(1), Leverage: 10}
+	if _, e := lane.Dispatch(ctx, s, maker); e != nil || lane.unresolvedPlacement != nil {
+		t.Fatal("exact resting placement didn't seal", e)
+	}
+	taker := maker
+	taker.Account, taker.ClientID, taker.Side = "seller", "taker", models.Sell
+	taker.Qty = fp.FromInt64(1) / 4
+	f.lostFillConfirmation = true
+	if _, e := lane.Dispatch(ctx, s, taker); !errors.Is(e, wallet.ErrUnknown) || !lane.blocked {
+		t.Fatal("unconfirmed actual committed fixture effect did not hold", e)
+	}
+	p := lane.unresolvedPlacement
+	id := standardV2OrderID(s, taker)
+	if p == nil || p.Scope != s || p.Request != taker || p.OrderID != id ||
+		p.Reserve.EffectID != "reserve-"+id || len(p.Fills) != 1 ||
+		p.Fills[0].Confirmed || p.Fills[0].Receipt.Kind != "execute" || p.Fills[0].Receipt.Status != "applied" ||
+		len(f.Commands) != 3 || len(f.Applied) != 1 || f.Released != 0 {
+		t.Fatal("lost actual observed receipt identity or misclaimed confirmation")
+	}
+	a, ok := f.Applied[p.Fills[0].Receipt.EffectID]
+	if !ok || a.TradeID != p.Fills[0].TradeID || a.EvidenceID != p.Fills[0].Receipt.EvidenceID {
+		t.Fatal("retained receipt not the original fixture effect")
+	}
+	f.lostFillConfirmation = false
+	if _, e := lane.Dispatch(ctx, s, taker); e == nil || lane.unresolvedPlacement != p ||
+		len(f.Commands) != 3 || len(f.Applied) != 1 || f.Released != 0 {
+		t.Fatal("held lane retried or discarded original evidence")
+	}
+}
+
+func TestStandardV2OwnedBookReceiptCaptureCorrelation(t *testing.T) {
+	s := standardExecutionScope()
+	fresh := func() (*standardV2PlacementEvidence, []*models.Trade) {
+		p := &standardV2PlacementEvidence{Scope: s}
+		var fills []*models.Trade
+		for _, id := range []string{"trade-1", "trade-2"} {
+			effect, evidence := "effect-"+id, "evidence-"+id
+			p.Fills = append(p.Fills, standardV2ObservedFillReceipt{
+				TradeID: id, Confirmed: true,
+				Receipt: wallet.Receipt{EffectID: effect, EvidenceID: evidence, Symbol: s.Symbol, Kind: "execute", Status: "applied", Version: 1},
+				Commit:  standardV2CommittedExecution{Fence: s, CandidateDigest: standardV2Hash(id), EffectID: effect, EvidenceID: evidence, TradeID: id},
+			})
+			fills = append(fills, &models.Trade{ID: id})
+		}
+		return p, fills
+	}
+	p, fills := fresh()
+	if !exactOwnedBookReceiptCapture(p, fills) {
+		t.Fatal("exact confirmed capture refused")
+	}
+	for _, mutate := range []func(*standardV2PlacementEvidence){
+		func(p *standardV2PlacementEvidence) { p.Fills = p.Fills[:1] },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].Confirmed = false },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].TradeID = "wrong" },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].Commit.TradeID = "wrong" },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].Commit.EffectID = "wrong" },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].Commit.EvidenceID = "wrong" },
+		func(p *standardV2PlacementEvidence) { p.Fills[0].Commit.Fence.Epoch++ },
+		func(p *standardV2PlacementEvidence) { p.Fills[0], p.Fills[1] = p.Fills[1], p.Fills[0] },
+	} {
+		p, fills = fresh()
+		mutate(p)
+		if exactOwnedBookReceiptCapture(p, fills) {
+			t.Fatal("incomplete or mismatched receipt capture accepted")
 		}
 	}
 }

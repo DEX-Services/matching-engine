@@ -29,16 +29,55 @@ migration, new trading, capital transfers or BI2X changes.
   fencing or a fenced durable publication outbox.
 
 For a fresh native owned isolated LIMIT GTC placement, the serialized
-private Book checks the actual matching-order FIFO maker count before the
-canonical reserve. The current backend held-opening response supports at
-most 64 trade IDs. Reject a new crossing exceeding that existing transport
-bound before any wallet write; a smaller order remains admissible even if
-there are more than 64 crossing makers. The preview creates no trades or
-economic plan, and exact persisted placement replay is checked first. A
-post-submit mismatch holds the lane for reconciliation. Other order modes
-remain unavailable through this standard contract: a planning fixture or
-the permissive reserve envelope does not implement their wallet settlement
-or release authority.
+private Book observes the actual ordered FIFO maker identities, owners,
+price, available quantity and expected fill quantity before the canonical
+reserve. The current backend held-opening response supports at most 64
+trade IDs. Reject a new crossing exceeding that existing transport bound
+before any wallet write; a smaller order remains admissible even if there
+are more than 64 crossing makers. The preview creates no trades or
+economic plan, and exact persisted placement replay is checked first.
+After submission, compare the actual committed Book trade sequence and
+taker filled quantity to the observed sequence, not just the count. A
+post-submit mismatch holds the lane with an unknown outcome for original
+identity reconciliation. Keep the bounded actual returned reservation and
+fill-receipt identities, and distinguish independently confirmed effects
+from receipts whose confirmation is unresolved. Clear this lane-local
+evidence only after exact canonical placement sealing and current-fence
+verification. It is not a second durable store; the existing canonical
+wallet/effect records remain the source across restart.
+
+### Versioned extended owner-mode wire and mirror observation
+
+The separately versioned V3 codec is shared with the backend. Version 2
+commands and the ordinary private GTC route are unchanged. V3 binds the
+same deterministic owner/client order namespace, exact scope, protected
+policy/custody references, source/Book heads, maker versions and effect
+identities, price-time ordered fills, and original V3 stored receipt bytes.
+It distinguishes immediate IOC fill plus terminal remainder disposition,
+FOK full execution or no-effect refusal, post-only rest or no-effect
+crossing refusal, bounded market IOC with explicit protected directional
+price bound and maximum price, and immediate reduce-only with an exact
+opposite-side lot/version and no growth or flip. Resting reduce-only,
+conditional triggers, Cross, BI2X and other products are not introduced
+by this contract.
+
+The protected private matcher can compare the candidate against the
+actual serialized owned mirror, including the exact best opposing price
+for post-only and the actual matchable quantity for an unfillable FOK.
+A favorable SHORT price outside the approved maximum is not silently
+skipped. This is an observation only: the mirror has no authoritative
+wallet versions, head or lot/custody proof, and the observed plan can become
+stale after the lane lock is released. Codec validation and matching the
+mirror do not authenticate a policy or demonstrate any database commit.
+
+No V3 mutation listener or executor is mounted. A real implementation
+must admit the protected owner intent in the same V2/V3 idempotency
+namespace, atomically revalidate all current independent heads, policy,
+custody and exact lot/maker versions, persist reserve/fill/remainder
+effects and original V3 outcome together, and return durable exact
+receipts under the current fence without repeating partially observed
+effects. No planning fixture, V2 receipt reconstruction or legacy
+fallback provides this authority.
 
 The focused tests use authenticated synthetic requests and a real native Book
 for opening, partial execution, order-status lookup and owned cancel. The test

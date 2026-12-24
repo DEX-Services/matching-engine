@@ -21,16 +21,35 @@ import (
 // This implementation keeps an in-memory Book mirror. Order/fill/lock state
 // and public events belong to the canonical authority, never the mirror.
 type standardV2OwnedBook struct {
-	mu             sync.Mutex
-	ctx            context.Context
-	scope          futuresV2Scope
-	a              standardV2OwnedBookAuthority
-	exec           standardV2WalletExecutor
-	lease          wallet.Lease
-	ref            *matching.Engine
-	blocked        bool
-	recoveryPin    *standardV2LaneRecoveryPin
-	ownedAdmission *standardV2PrivateOwnedAdmission
+	mu                  sync.Mutex
+	ctx                 context.Context
+	scope               futuresV2Scope
+	a                   standardV2OwnedBookAuthority
+	exec                standardV2WalletExecutor
+	lease               wallet.Lease
+	ref                 *matching.Engine
+	gate                *standardV2BookSettlement
+	unresolvedPlacement *standardV2PlacementEvidence
+	blocked             bool
+	recoveryPin         *standardV2LaneRecoveryPin
+	ownedAdmission      *standardV2PrivateOwnedAdmission
+}
+
+// Retained only until the exact canonical placement is sealed. This is
+// lane-local evidence of actual returned receipts, not a new durable store
+// or authority. Canonical wallet/effect records remain the recovery source.
+type standardV2PlacementEvidence struct {
+	Scope   futuresV2Scope
+	Request futuresV2Request
+	OrderID string
+	Reserve wallet.Receipt
+	Fills   []standardV2ObservedFillReceipt
+}
+type standardV2ObservedFillReceipt struct {
+	TradeID   string
+	Receipt   wallet.Receipt
+	Confirmed bool
+	Commit    standardV2CommittedExecution
 }
 
 type standardV2OwnedOrder struct {
@@ -178,6 +197,7 @@ func (b *standardV2OwnedBook) Recover(ctx context.Context, symbol string) (futur
 		return futuresV2Scope{}, errV2LaneAuthority
 	}
 	b.ref = book
+	b.gate = gate
 	return b.scope, nil
 }
 func (b *standardV2OwnedBook) Close() {
@@ -287,17 +307,21 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 	// response before the wallet is touched. Existing exact replay above
 	// never repeats a reservation or Book submission.
 	preview := standardV2OwnedOrder{ID: id, Place: r}.mirror()
-	expectedFills, e := b.ref.V2OwnedLimitFillCount(preview)
+	expectedFills, e := b.ref.V2OwnedLimitPreview(preview)
 	if errors.Is(e, orderbook.ErrV2OwnedLimitReceiptCapacity) {
 		return out, errV2Conflict
 	}
 	if e != nil {
 		return out, b.hold()
 	}
+	if b.gate == nil || b.unresolvedPlacement != nil || b.gate.capture != nil {
+		return out, b.hold()
+	}
 	rec, e := b.reservePlacement(ctx, s, r, id)
 	if e != nil {
 		return out, e
 	}
+	b.unresolvedPlacement = &standardV2PlacementEvidence{Scope: s, Request: r, OrderID: id, Reserve: rec}
 	row, found, e := b.readExactOwnedOrder(ctx, s, r, id)
 	if e != nil || !found || row.Place != r || row.ID != id || row.Status != models.StatusPending ||
 		row.Version != rec.Version || !row.valid(s) || b.a.AssertCurrent(ctx, s) != nil {
@@ -308,8 +332,16 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 	if rec.Replayed {
 		return out, b.hold()
 	}
+	b.gate.capture = b.unresolvedPlacement
 	fills, after, e := b.ref.SubmitSnapshot(row.mirror())
-	if e != nil || after == nil || b.ref.IsHalted() || len(fills) != expectedFills {
+	b.gate.capture = nil
+	var expectedQty fixedpoint.Fixed
+	for _, f := range expectedFills.Fills {
+		expectedQty += f.Qty // the preview consumes at most the original requested quantity
+	}
+	if e != nil || after == nil || b.ref.IsHalted() || after.ID != id || after.Filled != expectedQty ||
+		!exactOwnedBookFills(expectedFills, s, r, id, fills) ||
+		!exactOwnedBookReceiptCapture(b.unresolvedPlacement, fills) {
 		return out, b.hold()
 	}
 	out.OrderID, out.Status, out.Found, out.Quantity, out.Filled = after.ID, after.Status, true, after.Quantity, after.Filled
@@ -329,8 +361,56 @@ func (b *standardV2OwnedBook) place(ctx context.Context, out futuresV2Outcome) (
 	if e != nil || !equal || b.a.AssertCurrent(ctx, s) != nil {
 		return out, b.hold()
 	}
+	b.unresolvedPlacement = nil // exact canonical outcome observed
 	return out, nil
 }
+
+// The same serialized mirror was observed before reservation. Count alone
+// cannot detect a wrong maker, price or quantity. A disagreement after native
+// settlement is an unresolved lane, not permission to repeat or roll it back.
+func exactOwnedBookFills(p orderbook.V2OwnedLimitPreview, s futuresV2Scope, r futuresV2Request, id string, fills []*models.Trade) bool {
+	if len(p.Fills) != len(fills) {
+		return false
+	}
+	for i, expected := range p.Fills {
+		f := fills[i]
+		if f == nil || f.Symbol != s.Symbol || f.Market != models.Futures || f.TakerOrderID != id ||
+			f.MakerOrderID != expected.MakerOrderID || f.MakerSide != expected.MakerSide ||
+			f.Price != expected.Price || f.Quantity != expected.Qty {
+			return false
+		}
+		maker, taker := f.SellOrder, f.BuyOrder
+		if r.Side == models.Sell {
+			maker, taker = f.BuyOrder, f.SellOrder
+		}
+		if maker == nil || taker == nil || maker.ID != expected.MakerOrderID ||
+			maker.AccountID != expected.MakerAccountID || taker.ID != id || taker.AccountID != r.Account {
+			return false
+		}
+	}
+	return true
+}
+
+// Never seal a mirror outcome if the exact independently confirmed actual
+// receipt observations are incomplete or disagree with its Book trade order.
+func exactOwnedBookReceiptCapture(p *standardV2PlacementEvidence, fills []*models.Trade) bool {
+	if p == nil || len(p.Fills) != len(fills) {
+		return false
+	}
+	for j, f := range fills {
+		observed := p.Fills[j]
+		c, rec := observed.Commit, observed.Receipt
+		if f == nil || !observed.Confirmed || observed.TradeID != f.ID || c.TradeID != f.ID ||
+			c.Fence != p.Scope || c.EffectID != rec.EffectID || c.EvidenceID != rec.EvidenceID ||
+			!validStandardV2Digest(c.CandidateDigest) || !v2DispatchID.MatchString(rec.EffectID) ||
+			!v2DispatchID.MatchString(rec.EvidenceID) || rec.Symbol != p.Scope.Symbol ||
+			rec.Kind != "execute" || rec.Status != "applied" || rec.Version < 1 {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *standardV2OwnedBook) reservePlacement(ctx context.Context, s futuresV2Scope, r futuresV2Request, id string) (wallet.Receipt, error) {
 	if b.ownedAdmission != nil {
 		verified, ok := ctx.Value(standardV2OwnedAdmissionContextKey{}).(standardV2OwnedAdmissionContext)

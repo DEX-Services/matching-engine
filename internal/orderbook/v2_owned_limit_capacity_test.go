@@ -31,6 +31,21 @@ func TestV2OwnedLimitFillCountActualPriceFIFO(t *testing.T) {
 	if n, e := b.V2OwnedLimitFillCount(o); e != nil || n != 1 {
 		t.Fatal("FIFO partial preview", n, e)
 	}
+	o.Quantity = fp.FromInt64(7)
+	preview, err := b.V2OwnedLimitPreview(o)
+	if err != nil || preview.BestOpposingPrice != fp.FromInt64(100) || len(preview.Fills) != 3 ||
+		preview.Fills[0].MakerOrderID != "best-oldest" || preview.Fills[0].MakerAccountID != "best-oldest" ||
+		preview.Fills[0].MakerSide != models.Sell || preview.Fills[0].Qty != fp.FromInt64(5) ||
+		preview.Fills[1].MakerOrderID != "later-0" || preview.Fills[2].MakerOrderID != "later-1" ||
+		preview.Fills[1].Qty != fp.FromInt64(1) || preview.Fills[2].Qty != fp.FromInt64(1) {
+		t.Fatal("incorrect ordered maker observation", err)
+	}
+	// The value-only projection cannot mutate a resting order.
+	preview.Fills[0].Qty = fp.FromInt64(99)
+	preview, err = b.V2OwnedLimitPreview(o)
+	if err != nil || preview.Fills[0].Qty != fp.FromInt64(5) {
+		t.Fatal("preview changed actual Book", err)
+	}
 	o.Quantity = fp.FromInt64(68)
 	if n, e := b.V2OwnedLimitFillCount(o); e != nil || n != 64 {
 		t.Fatal("exact limit preview", n, e)
@@ -42,6 +57,10 @@ func TestV2OwnedLimitFillCountActualPriceFIFO(t *testing.T) {
 	o.Price = fp.FromInt64(99)
 	if n, e := b.V2OwnedLimitFillCount(o); e != nil || n != 0 {
 		t.Fatal("noncrossing price preview", n, e)
+	}
+	preview, err = b.V2OwnedLimitPreview(o)
+	if err != nil || len(preview.Fills) != 0 || preview.BestOpposingPrice != fp.FromInt64(100) {
+		t.Fatal("noncrossing preview lost best opposite price", err)
 	}
 	if len(b.AllOrders()) != 67 || !o.Filled.IsZero() {
 		t.Fatal("preview mutated Book")
