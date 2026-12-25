@@ -30,6 +30,7 @@ type unequalSequenceOriginalV1 struct {
 	receipt    StockUnequalReceiptV1
 	raw, event []byte
 	verify     func(unequalSequenceCheckpointV1) (StockUnequalVerifiedOriginalV1, error)
+	retained   func(unequalSequenceCheckpointV1) (StockUnequalOriginalReviewPinV1, []byte)
 }
 
 func unequalSequenceStateV1(t *testing.T, p StockUnequalPairedPlanV1, f *unequalSequenceFixtureV1, observed int64, cpRef string, key byte) unequalSequenceCheckpointV1 {
@@ -162,11 +163,14 @@ func unequalSequenceCommitFixtureV1(t *testing.T, f *unequalSequenceFixtureV1, p
 		return StockUnequalOriginalReviewPinV1{Scope: scope, OriginalReadSHA256: ownerModeDigestV3(raw), IndependentReadProofSHA256: rnTestHash("actual independently retained read"), OriginalApprovalRef: p.ApprovalRef, OriginalApprovalSHA256: p.ApprovalSHA256, IndependentOriginalAdmissionProofSHA256: rnTestHash("actual original native admission"), IndependentOriginalNoProtectionProofSHA256: rnTestHash("actual original no active protection mode"), IndependentOriginalSameXIDProofSHA256: rnTestHash("actual independent same XID"), Parties: partyPins}, raw
 	}
 
+	retained := func(cur unequalSequenceCheckpointV1) (StockUnequalOriginalReviewPinV1, []byte) {
+		return makeRead(source, book, cur.source, book, cur.state, cur.raw, cur.sig)
+	}
 	verify := func(cur unequalSequenceCheckpointV1) (StockUnequalVerifiedOriginalV1, error) {
-		pin, raw := makeRead(source, book, cur.source, book, cur.state, cur.raw, cur.sig)
+		pin, raw := retained(cur)
 		return VerifyStockUnequalOriginalV1(raw, pin, pre, cur.state, now)
 	}
-	return unequalSequenceOriginalV1{p, receipt, rec, ev, verify}, after
+	return unequalSequenceOriginalV1{p, receipt, rec, ev, verify, retained}, after
 }
 
 func TestStockUnequalTwoFiveOriginalReplayAndResidualV1(t *testing.T) {
