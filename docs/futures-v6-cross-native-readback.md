@@ -40,3 +40,29 @@ checkpoints and source are available. Synthetic tests cover complete stock
 scope, actual source projections, one-atom disagreement, reused/changed
 heads, stale proof and release-only separation; no native transaction or
 protected transport ran.
+
+## Dedicated current and original private read transports
+
+Separate fixed CURRENT and ORIGINAL private clients mirror the exact
+backend V6 read-only wire. Their configured canonical private IPv4 TLS
+origin, peer URI/SPKI, independent account/custody scope, symbol and writer
+are fixed; the opaque native lease stays in the one requested role. The
+ORIGINAL client also pins exactly one action and plan digest. Both use
+bounded canonical requests and typed base64 responses containing the exact
+original native bytes (never generated JSON for the underlying roster).
+There is no generic original lookup, mixed role or submission endpoint.
+
+The current response still needs an independently authenticated complete
+account witness and two exact native reads to be useful as current
+evidence. The original consumer separately checks the admitted current
+witness/read role, both independently pinned original before/after
+witnesses, exact plan and original receipt, and two identical bounded
+original reads. Only original verified receipt bytes can be returned.
+Historical before/after heads cannot substitute for the admitted current
+lease, current source or checkpoint, and the existing proof horizons are
+not extended for historical replay. No checkpoint ACK, matchable Book,
+reserve/cancel execution, native signer or independent pin is created.
+
+These source-only clients require actual external protected role and
+witness provisioning. The native V6 source hard stop remains. Synthetic
+transport tests use no socket or native database.
