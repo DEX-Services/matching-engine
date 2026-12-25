@@ -48,6 +48,12 @@ func (c *AtomicBI2XV4Client) Close() {
 	}
 }
 func NewAtomicBI2XV4Client(p AtomicBI2XV4ClientConfig) (*AtomicBI2XV4Client, error) {
+	return newAtomicBI2XV4ScopedClient(p, AtomicBI2XV4OpenPath)
+}
+func newAtomicBI2XV4ScopedClient(p AtomicBI2XV4ClientConfig, path string) (*AtomicBI2XV4Client, error) {
+	if path != AtomicBI2XV4OpenPath && path != AtomicBI2XV4ExitPath {
+		return nil, ErrAuthority
+	}
 	keys := []ed25519.PublicKey{p.CheckpointSigner, p.RecoverySigner, p.MarkSigner, p.ReaderIssuer}
 	refs := []string{p.CheckpointSignerRef, p.RecoverySignerRef, p.MarkSignerRef, p.ReaderIssuerRef}
 	for j := range keys {
@@ -69,11 +75,11 @@ func NewAtomicBI2XV4Client(p AtomicBI2XV4ClientConfig) (*AtomicBI2XV4Client, err
 	if !ok || e != nil || ap.String() != raw || !ap.Addr().Is4() || ap.Port() == 0 || (!ap.Addr().IsPrivate() && !ap.Addr().IsLoopback()) || p.TLS.ServerName != ap.Addr().String() || p.TLS.Symbol != bi2xAtomicSymbol || !writerID.MatchString(p.TLS.Writer) || !ownerModeIDsV3(p.ReleaseRef, p.MarkHostRef) || p.ReleaseEpoch < 1 || !ownerModeDigestsV3(p.ServerSPKISHA256, p.ReaderPolicySHA256) {
 		return nil, ErrAuthority
 	}
-	target, h, e := privateAuthorityTransportWithPin(p.TLS, AtomicBI2XV4OpenPath, p.ServerSPKISHA256)
+	target, h, e := privateAuthorityTransportWithPin(p.TLS, path, p.ServerSPKISHA256)
 	if e != nil {
 		return nil, e
 	}
-	base, ok := strings.CutSuffix(target, AtomicBI2XV4OpenPath)
+	base, ok := strings.CutSuffix(target, path)
 	if !ok {
 		h.CloseIdleConnections()
 		return nil, ErrAuthority
@@ -125,13 +131,24 @@ func (c *AtomicBI2XV4Client) validOriginalReaderLease(raw []byte, m BI2XAtomicNa
 	return claims.Version == 1 && claims.Role == "BI2X_MARK_READER" && claims.Status == "active" && claims.HostRef == m.HostRef && claims.ReleaseRef == m.ReleaseRef && claims.PolicySHA256 == m.ReaderPolicySHA256 && claims.Generation == m.ReaderLeaseGeneration && claims.NotBeforeUnixMS == m.ReaderLeaseStartMillis && claims.ExpiresUnixMS == m.ReaderLeaseEndMillis && claims.NotBeforeUnixMS <= m.ReadAtMillis && claims.ExpiresUnixMS > m.ReadAtMillis
 }
 func (c *AtomicBI2XV4Client) post(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, path string, body []byte, reqMax, replyMax int) ([]byte, error) {
+	return c.postScoped(ctx, l, path, body, reqMax, replyMax, false)
+}
+func (c *AtomicBI2XV4Client) postScoped(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, path string, body []byte, reqMax, replyMax int, exit bool) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || !c.bound(l) || len(body) == 0 || len(body) > reqMax {
 		return nil, ErrAuthority
 	}
-	switch path {
-	case AtomicBI2XV4OpenPath, AtomicBI2XV4OpenOriginalPath, AtomicBI2XV4OpenObservationPath:
-	default:
-		return nil, ErrAuthority
+	if exit {
+		switch path {
+		case AtomicBI2XV4ExitPath, AtomicBI2XV4ExitOriginalPath, AtomicBI2XV4ExitObservationPath:
+		default:
+			return nil, ErrAuthority
+		}
+	} else {
+		switch path {
+		case AtomicBI2XV4OpenPath, AtomicBI2XV4OpenOriginalPath, AtomicBI2XV4OpenObservationPath:
+		default:
+			return nil, ErrAuthority
+		}
 	}
 	bounded, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
