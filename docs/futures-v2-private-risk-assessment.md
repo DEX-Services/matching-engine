@@ -103,3 +103,49 @@ The independently verified supplemental original native read remains
 required; no nonexistent cash, authority or source is fabricated. The
 native producer remains hard installation stopped, no native role or live
 settlement is asserted.
+
+### Supplemental V7 exact original initial physical settlement
+
+The dedicated supplemental original reader now has a concrete matcher
+client for the exact backend `cc770e8` fixed 49-column native projection.
+The private endpoint is `/internal/v7/futures/risk/deferred/original` and
+accepts only the configured symbol, incident and effect. A separately
+pinned independent mTLS read principal uses a canonical private IPv4
+origin and exact server identity; it cannot be the native writer. The
+current recovery lease **digest** is configuration evidence, not a raw
+writer header. No writer token, authorization header, generic original
+lookup, live connection or role is manufactured by this source.
+
+The matcher correlates two exact protected original reads against the
+independently authenticated complete current incident ledger, original
+receipt/facts/same-transaction/source witness, original composition and
+checkpoint roster, exact original signer/key/signature and clearing
+funding proof pins. The raw native key digests and signatures alone are
+not a cryptographic authority: the actual independent original signing
+domains and issuer/provider remain prerequisites. This source does not
+invent them. The original read is historical evidence under its own
+current approved recovery scope, not current spendable cash or a new
+execution authorization.
+
+Actual original pre/post source and unchanged Book bytes, all-nine or
+singleton native head witness, exact debtor and willing lot/custody,
+physical cash posting originals, separate clearing timing posting and
+actual physical fact/claim roster must agree. Only the exact approved
+price/fee/entry atoms and actual original receipts are used. The
+existing beneficiary-first split helper compares actual paid/credited
+cash and the separate clearing receivable; it never reconstructs
+available money from profit. Initial payable-balance source digests are
+retained as native evidence, not reconstructed as current balances.
+The stronger review entrypoint requires the verified initial physical
+original for every deferred liquidation and exactly the same immutable
+claim originals before applying the existing actual later allocations.
+
+Synthetic L10 / D2 / C5 verifies actual initial beneficiary cash 2,
+original beneficiary payable 3 and clearing receivable 5, no initial
+clearing cash movement, then exact independently approved original
+coverage/clearing credit 2 leaving outstanding 6 without claim identity
+replacement. Wrong cash, omitted clearing claim, wrong signer and missing
+initial proof are refused. The synthetic read-only transport checks the
+fixed no-header request without a network socket. This does not certify
+native SQL execution, current available clearing funds, live settlement,
+handback or retirement. Native hard installation stops remain in place.
