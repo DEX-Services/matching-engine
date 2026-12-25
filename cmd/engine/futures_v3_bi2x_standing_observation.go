@@ -82,3 +82,20 @@ func (o *standardBI2XAtomicObservation) claimMarkedPlan(p wallet.BI2XAtomicPlanV
 	o.used = true
 	return bytes.Clone(o.readerLease), nil
 }
+
+// A price-sensitive BI2X native close can claim the SAME actual one-use
+// reader sample, never a second mark or a release-only CANCEL substitute.
+// Actual dedicated exit transport/authority is not constructed here.
+func (o *standardBI2XAtomicObservation) claimExitMarkedPlan(p wallet.BI2XAtomicExitPlanV1) ([]byte, error) {
+	if o == nil {
+		return nil, errV2LaneAuthority
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	pin := o.pin
+	if o.used || len(o.readerLease) == 0 || len(o.readerLease) > 8192 || p.Plan.ReleaseRef != pin.ReleaseRef || wallet.VerifyBI2XAtomicExitMarkV1(p, o.observation, pin.MarkSignerRef, pin.HostRef, pin.ReaderPolicySHA256, pin.MarkSigner, time.Now().UTC()) != nil {
+		return nil, errV2LaneAuthority
+	}
+	o.used = true
+	return bytes.Clone(o.readerLease), nil
+}
