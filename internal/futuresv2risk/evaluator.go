@@ -242,6 +242,17 @@ func Evaluate(raw []byte, p Pin, nowMS int64) (Assessment, error) {
 	owners := map[string]bool{}
 	refs := map[string]bool{}
 	funding := map[string]bool{}
+	// The pinned immutable start roster is the only ADL eligibility source.
+	// Its exact identities and receipt lineage are validated in incident.
+	startRoster := map[string]bool{}
+	if s.Incident != nil {
+		if len(s.Incident.Starts) > 4096 {
+			return zero, ErrUnverified
+		}
+		for _, start := range s.Incident.Starts {
+			startRoster[start.LotID] = true
+		}
+	}
 	for _, a := range s.Accounts {
 		t, ok := amount(a.TotalRaw)
 		h, hOK := amount(a.HeldRaw)
@@ -286,18 +297,25 @@ func Evaluate(raw []byte, p Pin, nowMS int64) (Assessment, error) {
 					// Cross position equity must be separately verified and attributed.
 					denominator := add(i(l.RiskRaw), net)
 					if l.Mode == "CROSS" {
-						actual, ok := amount(l.CrossAllocatedEquityRaw)
-						if !ok || !digest(l.CrossAllocationSHA256) || actual.Cmp(denominator) != 0 {
-							return zero, ErrUnverified
+						// An observed lot outside the start roster is ineligible,
+						// not a missing ranked candidate. Its ADL-only attribution
+						// is not required; if supplied, it must still be exact.
+						if startRoster[l.ID] || l.CrossAllocatedEquityRaw != "" || l.CrossAllocationSHA256 != "" {
+							actual, ok := amount(l.CrossAllocatedEquityRaw)
+							if !ok || !digest(l.CrossAllocationSHA256) || actual.Cmp(denominator) != 0 {
+								return zero, ErrUnverified
+							}
+							denominator = actual
 						}
-						denominator = actual
 					} else if l.CrossAllocatedEquityRaw != "" || l.CrossAllocationSHA256 != "" {
 						return zero, ErrUnverified
 					}
-					if denominator.Sign() <= 0 {
-						return zero, ErrUnverified
+					if startRoster[l.ID] {
+						if denominator.Sign() <= 0 {
+							return zero, ErrUnverified
+						}
+						li.ln, li.ld = n, denominator
 					}
-					li.ln, li.ld = n, denominator
 				} else if l.CrossAllocatedEquityRaw != "" || l.CrossAllocationSHA256 != "" {
 					return zero, ErrUnverified
 				}
@@ -405,9 +423,20 @@ func incident(sc Scope, x Incident, marks map[string]Mark, lots map[string]lotIn
 	// Actual liquidation + ADL quantities will exactly reconcile the
 	// independently bound incident remainder below; no planned fills.
 	for _, s := range x.Starts {
-		if current, ok := lots[s.LotID]; ok &&
-			(current.l.Owner != s.Owner || current.l.Symbol != x.Symbol || current.l.Side != s.Side ||
-				current.l.Version < s.Version || i(current.l.QtyRaw).Cmp(sub(i(s.QtyRaw), used[s.LotID])) > 0) {
+		current, ok := lots[s.LotID]
+		if !ok {
+			// Absence is not an ordinary close or release proof. The current
+			// receipt ABI only accounts actual ADL consumption; permit absence
+			// solely when unique receipts account for the entire original lot
+			// (and remained under its fixed cap above). The caller must
+			// independently verify complete current snapshot and terminal lineage.
+			if used[s.LotID].Cmp(i(s.QtyRaw)) != 0 {
+				return deny()
+			}
+			continue
+		}
+		if current.l.Owner != s.Owner || current.l.Symbol != x.Symbol || current.l.Side != s.Side ||
+			current.l.Version < s.Version || i(current.l.QtyRaw).Cmp(sub(i(s.QtyRaw), used[s.LotID])) > 0 {
 			return deny()
 		}
 	}
@@ -464,8 +493,14 @@ func incident(sc Scope, x Incident, marks map[string]Mark, lots map[string]lotIn
 			continue
 		}
 		s, ok := starts[l.l.ID]
-		if !ok || s.Owner != l.l.Owner || s.Side != l.l.Side || l.l.Version < s.Version ||
-			i(l.l.QtyRaw).Cmp(sub(i(s.QtyRaw), used[l.l.ID])) > 0 {
+		if !ok {
+			// Actual current lot outside the immutable start roster can be
+			// healthy/profitable, but cannot gain a new incident allowance.
+			continue
+		}
+		if s.Owner != l.l.Owner || s.Side != l.l.Side || l.l.Version < s.Version ||
+			i(l.l.QtyRaw).Cmp(sub(i(s.QtyRaw), used[l.l.ID])) > 0 || l.ln == nil || l.ld == nil ||
+			l.ln.Sign() <= 0 || l.ld.Sign() <= 0 {
 			return deny()
 		}
 		left := sub(floor(i(s.QtyRaw), i(x.CapNumerator), i(x.CapDenominator)), used[l.l.ID])

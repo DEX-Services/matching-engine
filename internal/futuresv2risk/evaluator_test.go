@@ -352,3 +352,100 @@ func TestADLIncidentFixedCumulativeCapEight(t *testing.T) {
 		t.Fatal("one atom over fixed incident cap accepted")
 	}
 }
+
+func TestADLAsymmetricDebtorRemainderAndImmutableRoster(t *testing.T) {
+	s := fixedCapEightFixture()
+	// Debtor started with 10 units, actual liquidation settled 7.
+	// Eligible start is independently 8, so synthetic 1/2 cap is 4.
+	s.Incident.ID = "asymmetric-incident"
+	s.Incident.StartSHA256 = dg("actual-asymmetric-start")
+	s.Incident.LedgerSHA256 = dg("actual-asymmetric-original-ledger")
+	s.Incident.Losses[0].QtyRaw = 700000000
+	s.Incident.RemainingQtyRaw = 300000000
+	got, e := evaluate(t, s)
+	if e != nil || len(got.ADL) != 1 || got.ReserveDeficitRaw != "40" || got.ReserveProposedRaw != "0" {
+		t.Fatal(got, e)
+	}
+	assertADLQuantity(t, got, "eight", 300000000)
+	// A proposal is not an actual receipt; re-evaluation does not consume it.
+	reEvaluateReconstructed(t, s, got)
+
+	// Two actual units settle. Debtor remainder is 1, eligible current
+	// lot is 6 and unused start budget is 2; proposal must be exactly 1.
+	s.Incident.Consumed = []SettledADL{{"asym-first", dg("asym-first-receipt"), "eight", "eligible", 200000000, "20"}}
+	setEightCurrent(&s, 600000000, 2, 600000, "5400000", "600000", "actual-asym-first")
+	s.Incident.RemainingQtyRaw = 100000000
+	got, e = evaluate(t, s)
+	if e != nil || len(got.ADL) != 1 || got.ReserveDeficitRaw != "20" || got.ReserveProposedRaw != "0" {
+		t.Fatal(got, e)
+	}
+	assertADLQuantity(t, got, "eight", 100000000)
+
+	// An observed profitable opposite lot outside the start roster is
+	// ineligible even though its rank would be higher. Cross attribution
+	// for this noncandidate is not required.
+	fresh := lot("later-cross", "later-cross-owner", "CROSS", "LONG", 100000000, 100000, 0, "100000")
+	fresh.NetProfitRaw = "900000"
+	s.Accounts = append(s.Accounts, acct(fresh.Owner, "100000", "100000", "0", fresh))
+	freshIsolated := lot("later-iso", "later-iso-owner", "ISOLATED", "LONG", 100000000, 100000, 0, "100000")
+	freshIsolated.NetProfitRaw = "900000"
+	s.Accounts = append(s.Accounts, acct(freshIsolated.Owner, "100000", "100000", "0", freshIsolated))
+	got, e = evaluate(t, s)
+	if e != nil || len(got.ADL) != 1 || got.ReserveDeficitRaw != "20" || got.ReserveProposedRaw != "0" {
+		t.Fatal(got, e)
+	}
+	assertADLQuantity(t, got, "eight", 100000000)
+	reEvaluateReconstructed(t, s, got)
+
+	// A distinct actual 1-unit receipt settles the debtor remainder.
+	// Original eligible lot still has 5 units and unused cap is 1; no
+	// further proposal is allowed. Actual coverage is 20+20, not 3+2+1.
+	s.Incident.Consumed = append(s.Incident.Consumed, SettledADL{"asym-second", dg("asym-second-receipt"), "eight", "eligible", 100000000, "20"})
+	setEightCurrent(&s, 500000000, 3, 500000, "4500000", "500000", "actual-asym-second")
+	s.Incident.RemainingQtyRaw = 0
+	got, e = evaluate(t, s)
+	if e != nil || len(got.ADL) != 0 || got.ReserveDeficitRaw != "0" || got.ReserveProposedRaw != "0" {
+		t.Fatal(got, e)
+	}
+	reEvaluateReconstructed(t, s, got)
+
+	// A contradictory claimed debtor remainder must not validate even
+	// with otherwise complete current custody and distinct receipt IDs.
+	s.Incident.RemainingQtyRaw = 1
+	if _, e = evaluate(t, s); e == nil {
+		t.Fatal("unreconciled debtor remainder accepted")
+	}
+}
+
+func TestADLMissingStartLotNeedsActualFullTerminalConsumption(t *testing.T) {
+	s := fixedCapEightFixture()
+	// Start account is present and internally reconciled, but the
+	// expected lot is absent without any verified terminal receipt.
+	s.Accounts[1].Lots = nil
+	s.Accounts[1].HeldRaw = "0"
+	if _, e := evaluate(t, s); e == nil {
+		t.Fatal("missing expected start lot accepted as exit")
+	}
+	// Even partial original ADL receipts do not prove the remainder
+	// vanished. No ordinary terminal receipt type exists in this ABI.
+	s.Incident.Consumed = []SettledADL{{"first", dg("first-receipt"), "eight", "eligible", 200000000, "20"}}
+	s.Incident.RemainingQtyRaw = 600000000
+	if _, e := evaluate(t, s); e == nil {
+		t.Fatal("missing expected partially consumed lot accepted")
+	}
+
+	// Only a genuine full-consumption receipt can justify absence here.
+	// A synthetic full cap is used solely for this terminal proof fixture.
+	s.Incident.CapNumerator, s.Incident.CapDenominator = 1, 1
+	s.Incident.Consumed = []SettledADL{{"terminal", dg("terminal-receipt"), "eight", "eligible", 800000000, "40"}}
+	s.Incident.RemainingQtyRaw = 0
+	got, e := evaluate(t, s)
+	if e != nil || len(got.ADL) != 0 || got.ReserveDeficitRaw != "0" || got.ReserveProposedRaw != "0" {
+		t.Fatal(got, e)
+	}
+	// Same absent lot with full receipt but original 1/2 cap must refuse.
+	s.Incident.CapNumerator, s.Incident.CapDenominator = 1, 2
+	if _, e = evaluate(t, s); e == nil {
+		t.Fatal("terminal receipt exceeds original cap")
+	}
+}
