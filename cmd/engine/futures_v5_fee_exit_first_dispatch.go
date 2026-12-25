@@ -42,7 +42,7 @@ func cloneFreshFeeExitPending(p *standardFreshFeeExitPending) *standardFreshFeeE
 	return &q
 }
 func newStandardFreshFeeExit(b standardNativePlanReadBinding, l wallet.OwnerFeeRecoveryLeaseV5, c *wallet.AtomicFeeV5ExitClient, p wallet.OwnerFeeExitPinsV1, recipient wallet.OwnerFeeSignerPinV1, closeEnabled bool) (*standardFreshFeeExit, error) {
-	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(b.pin.CheckpointSigner) != 32 || len(p.Owners) == 0 || len(p.Owners) > 4096 || len(p.Clearing) > 9 {
+	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !c.HasStockAttemptJournal() || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(b.pin.CheckpointSigner) != 32 || len(p.Owners) == 0 || len(p.Owners) > 4096 || len(p.Clearing) > 9 {
 		return nil, errV2LaneAuthority
 	}
 	b.pin.CheckpointSigner = bytes.Clone(b.pin.CheckpointSigner)
@@ -177,6 +177,7 @@ func (g *standardFreshFeeExit) submit(ctx context.Context, r wallet.AtomicFeeV5E
 	checked, finish := context.WithDeadline(bounded, time.Unix(expiry, 0))
 	defer finish()
 	var first []byte
+	var current [2]wallet.NativePlanVerifiedPrestateV1
 	for j := 0; j < 2; j++ {
 		readCtx, end := context.WithTimeout(checked, 5*time.Second)
 		raw, e := g.binding.read(readCtx)
@@ -194,6 +195,7 @@ func (g *standardFreshFeeExit) submit(ctx context.Context, r wallet.AtomicFeeV5E
 		if e != nil || exp != expiry {
 			return nil, errV2LaneAuthority
 		}
+		current[j] = v
 		rows, ok := v.CurrentBook(time.Now().Unix())
 		if !ok {
 			return nil, errV2LaneAuthority
@@ -215,6 +217,14 @@ func (g *standardFreshFeeExit) submit(ctx context.Context, r wallet.AtomicFeeV5E
 	if _, exp, ok := g.verifyFinal(q, time.Now().Unix()); !ok || exp != expiry || checked.Err() != nil || time.Now().Unix() >= expiry {
 		return nil, errV2LaneAuthority
 	}
+	pins := wallet.StockAttemptPinsV1{Owners: g.pins.Owners, Policy: g.pins.Policy, Clearing: g.pins.Clearing, Match: g.pins.Match}
+	if e = g.client.ClaimStockExit(g.lease, q, pins, current); e != nil {
+		g.used = true
+		g.pending = &standardFreshFeeExitPending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
+		g.client.DiscardStockAttemptPermit(g.pending.digest)
+		return cloneFreshFeeExitPending(g.pending), wallet.ErrUnknown
+	}
+	defer g.client.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	g.used = true
 	g.pending = &standardFreshFeeExitPending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
 	sent, _ := g.send(checked, g.lease, q)
@@ -231,6 +241,9 @@ func (g *standardFreshFeeExit) recoverCurrent(ctx context.Context, currentCheckp
 	if !g.used || g.pending == nil {
 		return nil, wallet.ErrUnknown
 	}
+	if !g.client.MatchesRetainedStockOriginal(g.pending.plan) {
+		return nil, wallet.ErrUnknown
+	}
 	observed, e := g.client.ObserveExitOriginal(ctx, g.lease, wallet.AtomicFeeV5ExitObservationRequest{Symbol: g.binding.scope.Symbol, Plan: bytes.Clone(g.pending.plan), CurrentCheckpointManifest: currentCheckpoint, CurrentCheckpointSignature: signature})
 	if e != nil || !observed.MatchesOriginalPlan(g.pending.digest) || g.pending.submitted.PlanSHA256() != "" && !observed.MatchesSubmitted(g.pending.submitted) {
 		return nil, wallet.ErrUnknown
@@ -244,6 +257,13 @@ func (g *standardFreshFeeExit) recoverCurrent(ctx context.Context, currentCheckp
 	a, e := newStandardFeeExitRecoveryAttempt(standardFeeExitRecoveryBinding{scope: scope, releaseEpoch: g.binding.epoch, lease: g.lease, reader: g.client}, p, g.pending.plan, ev.Manifest, ev.Signature)
 	if e != nil {
 		return nil, wallet.ErrUnknown
+	}
+	a.durable, e = g.client.StockResolution(g.lease, observed)
+	if e != nil {
+		return nil, wallet.ErrUnknown
+	}
+	if raw, ok := g.pending.submitted.UnverifiedOriginal(); ok {
+		a.provisionalSHA = standardV2PreflightDigest(raw)
 	}
 	m, e := a.restoreCurrent(ctx)
 	if e != nil {

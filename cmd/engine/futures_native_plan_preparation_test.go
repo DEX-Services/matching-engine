@@ -92,10 +92,12 @@ func TestNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T) {
 	ownerKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{11}, 32))
 	policyKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, 32))
 	keys := freshNativeFinalPins{Owners: map[string]freshNativeSignerPin{i.OwnerID: {Ref: "owner-final", Key: ownerKey.Public().(ed25519.PublicKey)}}, Policy: freshNativeSignerPin{Ref: "policy-final", Key: policyKey.Public().(ed25519.PublicKey)}}
+	journal, jpin := engineStockAttemptFixtureV1(t, wallet.NativeStockPlanLaneV1, s.Release, s.Symbol, 9)
+	defer journal.Close()
 	leaf, ca, _ := protectedTestTLSPair(t)
 	cert, key := leaf("spiffe://fixture.local/fresh-first/matcher", false)
 	rk, _ := stageTestKey(t)
-	client, e := wallet.NewAtomicV3Client(wallet.AtomicV3ClientConfig{TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fresh-first/wallet", WriterURI: "spiffe://fixture.local/fresh-first/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: pin.CheckpointSignerRef, RecoverySignerRef: "fixture-recovery", CheckpointSigner: pin.CheckpointSigner, RecoverySigner: rk})
+	client, e := wallet.NewAtomicV3Client(wallet.AtomicV3ClientConfig{Journal: journal, TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fresh-first/wallet", WriterURI: "spiffe://fixture.local/fresh-first/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: pin.CheckpointSignerRef, RecoverySignerRef: "fixture-recovery", CheckpointSigner: pin.CheckpointSigner, RecoverySigner: rk})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -156,5 +158,14 @@ func TestNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T) {
 	again, e := gate.submitStock(t.Context(), in, approved)
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, raw) || sends != 1 || reader.calls != 2 {
 		t.Fatal("ambiguous first dispatch retried or pending mutated", e)
+	}
+	journal.Close()
+	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
+	if e != nil {
+		t.Fatal("actual reopen", e)
+	}
+	defer reopened.Close()
+	if sha, _, ok := reopened.PendingOriginal(); !ok || sha != standardV2PreflightDigest(raw) {
+		t.Fatal("native unknown not retained across reopen")
 	}
 }

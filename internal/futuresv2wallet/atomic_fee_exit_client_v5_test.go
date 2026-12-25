@@ -46,10 +46,10 @@ func TestAtomicFeeV5ExitTransportUnknownAndOriginalOnly(t *testing.T) {
 	})}}
 	bad := req
 	bad.CurrentRecipientSignature = make([]byte, 64)
-	if _, e := c.SubmitExitOriginal(t.Context(), l, bad); e == nil || calls != 0 {
+	if _, e := c.submitExitOriginalWire(t.Context(), l, bad, stockAttemptSyntheticWirePermitV1); e == nil || calls != 0 {
 		t.Fatal("cancel recipient proof reached transport")
 	}
-	pending, e := c.SubmitExitOriginal(t.Context(), l, req)
+	pending, e := c.submitExitOriginalWire(t.Context(), l, req, stockAttemptSyntheticWirePermitV1)
 	if e != ErrUnknown || pending.PlanSHA256() != ownerModeDigestV3(plan) || calls != 1 {
 		t.Fatal("unknown original not preserved", e)
 	}

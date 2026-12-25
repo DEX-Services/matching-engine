@@ -102,7 +102,7 @@ func (b standardNativePlanReadBinding) prepareCumulativeFee(ctx context.Context,
 	}
 	return b.prepareMode(ctx, in, true, true, final)
 }
-func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in standardNativePlanPreparationInput, current, cumulative bool, final *standardFeeCumulativeFinalProof) ([]byte, error) {
+func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in standardNativePlanPreparationInput, current, cumulative bool, final *standardFeeCumulativeFinalProof, capture ...*[2]wallet.NativePlanVerifiedPrestateV1) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || b.read == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || len(b.pin.CheckpointSigner) != 32 || len(in.preparationPin.Signer) != 32 || len(in.checkpoint) == 0 || len(in.checkpoint) > 8192 || len(in.checkpointSignature) != 64 || len(in.grant) == 0 || len(in.grant) > 128<<10 || len(in.grantSignature) != 64 || len(in.feeTerms.Taker) > 8192 || len(in.feeTerms.Makers) > wallet.OwnerModeMaxFillsV3 {
 		return nil, errV2LaneAuthority
 	}
@@ -267,6 +267,9 @@ func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in stand
 	same, e := prepare(again, now)
 	if e != nil || !bytes.Equal(plan.Raw, same.Raw) || checked.Err() != nil || !compare() || checked.Err() != nil {
 		return nil, wallet.ErrUnknown
+	}
+	if len(capture) == 1 && capture[0] != nil {
+		*capture[0] = [2]wallet.NativePlanVerifiedPrestateV1{v, again}
 	}
 	return bytes.Clone(plan.Raw), nil
 }

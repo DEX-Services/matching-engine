@@ -19,11 +19,14 @@ type exitRecoveryFixtureV3 struct {
 }
 
 func newExitRecoveryFixtureV3(t *testing.T, kind string) exitRecoveryFixtureV3 {
+	return newExitRecoveryFixtureAtV3(t, kind, 100, 120)
+}
+func newExitRecoveryFixtureAtV3(t *testing.T, kind string, observed, expiry int64, prepin ...func(*AtomicV3ExitPlan)) exitRecoveryFixtureV3 {
 	t.Helper()
 	h := modeFixtureHashV3("a")
 	p := AtomicV3ExitPlan{Version: 3, ActionRef: "exit-fixture-action", EffectID: "exit-fixture-effect", Kind: kind,
 		ReleaseRef: "fixture-release", ReleaseEpoch: 3, Symbol: "BTC-BI2XUSD", WriterID: "fixture-writer", WriterGeneration: 4,
-		ApprovalRef: "fixture-approval", ApprovalSHA256: h, CheckpointRef: "fixture-pre-checkpoint", SourceSequence: 6, BookSequence: 5, SourceSHA256: h, BookSHA256: h, ObservedUnix: 100, ExpiresUnix: 120,
+		ApprovalRef: "fixture-approval", ApprovalSHA256: h, CheckpointRef: "fixture-pre-checkpoint", SourceSequence: 6, BookSequence: 5, SourceSHA256: h, BookSHA256: h, ObservedUnix: observed, ExpiresUnix: expiry,
 		First: AtomicV3ExitLeg{OwnerID: "long-owner", OrderID: OwnerModeOrderIDV3("BTC-BI2XUSD", "fixture-release", "long-owner", "long"), LotID: "opening-long:LONG", Side: "LONG", Version: 1,
 			QtyRaw: 300000000, RiskRaw: 30000001, FeeRaw: 6000001, EntryNotionalRaw: 300000001, CustodyRef: "long-custody", CustodyVersion: 2, CustodySHA256: h,
 			PolicyRef: "policy-long", PolicySHA256: h, InstructionRef: "close-long", LimitRaw: 10000000000},
@@ -60,6 +63,9 @@ func newExitRecoveryFixtureV3(t *testing.T, kind string) exitRecoveryFixtureV3 {
 		p.First.EntryNotionalRaw = 0
 		p.First.InstructionRef = ""
 		p.First.LimitRaw = 0
+	}
+	if len(prepin) == 1 {
+		prepin[0](&p)
 	}
 	// Genuine surviving resting projection. A cancelled remainder is not
 	// shown; a separate unchanged resting order stays visible.

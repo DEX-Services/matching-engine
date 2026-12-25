@@ -41,7 +41,7 @@ func cloneFreshFeePending(p *standardFreshFeePending) *standardFreshFeePending {
 	return &v
 }
 func newStandardFreshFeeCumulativeOpening(b standardNativePlanReadBinding, l wallet.OwnerFeeRecoveryLeaseV5, c *wallet.AtomicFeeV5CumulativeClient, p freshNativeFinalPins, prep freshNativeSignerPin, recipient wallet.OwnerFeeSignerPinV1) (*standardFreshFeeCumulativeOpening, error) {
-	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(recipient.Key) != 32 || len(b.pin.CheckpointSigner) != 32 {
+	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !c.HasStockAttemptJournal() || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(recipient.Key) != 32 || len(b.pin.CheckpointSigner) != 32 {
 		return nil, errV2LaneAuthority
 	}
 	b.pin.CheckpointSigner = bytes.Clone(b.pin.CheckpointSigner)
@@ -120,11 +120,20 @@ func (g *standardFreshFeeCumulativeOpening) submit(ctx context.Context, in stand
 	}
 	// These two fresh exact native-specific reads occur after all final proof
 	// signatures have been checked. Both plans and recipient heads must match.
-	prepared, e := g.binding.prepareCumulativeFee(ctx, in, &standardFeeCumulativeFinalProof{q.Plan, q.CurrentRecipientProof, q.CurrentRecipientSignature, g.recipient})
+	var current [2]wallet.NativePlanVerifiedPrestateV1
+	prepared, e := g.binding.prepareMode(ctx, in, true, true, &standardFeeCumulativeFinalProof{q.Plan, q.CurrentRecipientProof, q.CurrentRecipientSignature, g.recipient}, &current)
 	now = time.Now().UTC().Unix()
 	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || i.ExpiresUnix <= now || g.binding.pin.ExpiresUnix <= now || proof.ExpiryUnix() <= now || !proof.VerifyPlanProof(fees, policy, cp, owners, now) {
 		return nil, errV2LaneAuthority
 	}
+	pins := wallet.StockAttemptPinsV1{Owners: owners, Policy: policy, Preparation: wallet.OwnerFeeSignerPinV1{Ref: g.preparation.Ref, Key: g.preparation.Key}}
+	if e = g.client.ClaimStockOpen(g.lease, q, pins, wallet.StockAttemptPreparationV1{Grant: in.grant, Signature: in.grantSignature, Pin: in.preparationPin}, current); e != nil {
+		g.used = true
+		g.pending = &standardFreshFeePending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
+		g.client.DiscardStockAttemptPermit(g.pending.digest)
+		return cloneFreshFeePending(g.pending), wallet.ErrUnknown
+	}
+	defer g.client.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	g.used = true
 	g.pending = &standardFreshFeePending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
 	bound, stop := context.WithDeadline(ctx, time.Unix(min(i.ExpiresUnix, g.binding.pin.ExpiresUnix, proof.ExpiryUnix()), 0))
@@ -146,6 +155,9 @@ func (g *standardFreshFeeCumulativeOpening) recoverCurrent(ctx context.Context, 
 		return nil, wallet.ErrUnknown
 	}
 	q := wallet.AtomicFeeV5ObservationRequest{Symbol: g.binding.scope.Symbol, Plan: bytes.Clone(g.pending.plan), CurrentCheckpointManifest: currentCheckpoint, CurrentCheckpointSignature: signature}
+	if !g.client.MatchesRetainedStockOriginal(g.pending.plan) {
+		return nil, wallet.ErrUnknown
+	}
 	observed, e := g.client.ObserveOpenOriginal(ctx, g.lease, q)
 	if e != nil || !observed.MatchesOriginalPlan(g.pending.digest) {
 		return nil, wallet.ErrUnknown
@@ -164,6 +176,13 @@ func (g *standardFreshFeeCumulativeOpening) recoverCurrent(ctx context.Context, 
 	a, e := newStandardFeeCumulativeRecoveryAttempt(standardFeeV5RecoveryBinding{scope: scope, releaseEpoch: g.binding.epoch, lease: g.lease, reader: g.client}, p, g.pending.plan, ev.Manifest, ev.Signature)
 	if e != nil {
 		return nil, wallet.ErrUnknown
+	}
+	a.durable, e = g.client.StockResolution(g.lease, observed)
+	if e != nil {
+		return nil, wallet.ErrUnknown
+	}
+	if raw, ok := g.pending.submitted.UnverifiedOriginal(); ok {
+		a.provisionalSHA = standardV2PreflightDigest(raw)
 	}
 	v, e := a.restoreCurrent(ctx)
 	if e != nil {

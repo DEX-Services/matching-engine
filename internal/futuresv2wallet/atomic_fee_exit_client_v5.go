@@ -19,6 +19,7 @@ import (
 // Independently protected provisioning must supply actual TLS and signer
 // identities, original execution lease commitment, and current native role.
 type AtomicFeeV5ExitClientConfig struct {
+	Journal                                                            *StockAttemptJournalV1
 	TLS                                                                Config
 	ServerSPKISHA256, ReleaseRef                                       string
 	ReleaseEpoch                                                       int64
@@ -35,6 +36,7 @@ func (p AtomicFeeV5ExitClientConfig) GoString() string           { return p.Stri
 func (AtomicFeeV5ExitClientConfig) MarshalJSON() ([]byte, error) { return nil, ErrAuthority }
 
 type AtomicFeeV5ExitClient struct {
+	journal                                                    *StockAttemptJournalV1
 	base, symbol, writer, release                              string
 	releaseEpoch                                               int64
 	checkpointRef, recoveryRef, recipientRef, originalLeaseSHA string
@@ -44,6 +46,9 @@ type AtomicFeeV5ExitClient struct {
 }
 
 func NewAtomicFeeV5ExitClient(p AtomicFeeV5ExitClientConfig) (*AtomicFeeV5ExitClient, error) {
+	if p.Journal != nil && !p.Journal.Matches(OwnerFeeLaneV1, p.ReleaseRef, p.TLS.Symbol, p.ReleaseEpoch) {
+		return nil, ErrAuthority
+	}
 	keys := []ed25519.PublicKey{p.CheckpointSigner, p.RecoverySigner}
 	refs := []string{p.CheckpointSignerRef, p.RecoverySignerRef}
 	if p.CloseEnabled {
@@ -81,7 +86,7 @@ func NewAtomicFeeV5ExitClient(p AtomicFeeV5ExitClientConfig) (*AtomicFeeV5ExitCl
 		h.CloseIdleConnections()
 		return nil, ErrAuthority
 	}
-	c := &AtomicFeeV5ExitClient{base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: refs[0], recoveryRef: refs[1], checkpointKey: keys[0], recoveryKey: keys[1], closeEnabled: p.CloseEnabled, http: h}
+	c := &AtomicFeeV5ExitClient{journal: p.Journal, base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: refs[0], recoveryRef: refs[1], checkpointKey: keys[0], recoveryKey: keys[1], closeEnabled: p.CloseEnabled, http: h}
 	if p.CloseEnabled {
 		c.recipientRef, c.recipientKey, c.originalLeaseSHA = refs[2], keys[2], p.OriginalLeaseSHA256
 	}
@@ -214,6 +219,25 @@ func (v AtomicFeeV5ExitSubmittedOriginal) UnverifiedOriginal() ([]byte, bool) {
 	return bytes.Clone(v.raw), true
 }
 func (c *AtomicFeeV5ExitClient) SubmitExitOriginal(ctx context.Context, l OwnerFeeRecoveryLeaseV5, r AtomicFeeV5ExitRequest) (AtomicFeeV5ExitSubmittedOriginal, error) {
+	if c == nil || c.journal == nil {
+		return AtomicFeeV5ExitSubmittedOriginal{}, ErrAuthority
+	}
+	if len(r.Plan) == 0 || len(r.Plan) > 1<<20 {
+		return AtomicFeeV5ExitSubmittedOriginal{}, ErrAuthority
+	}
+	defer c.journal.DiscardPermit(ownerModeDigestV3(r.Plan))
+	rec := OwnerFeeSignerPinV1{}
+	if len(r.CurrentRecipientProof) > 0 {
+		rec = OwnerFeeSignerPinV1{Ref: c.recipientRef, Key: c.recipientKey}
+	}
+	return c.submitExitOriginalWire(ctx, l, r, func(plan, body []byte) bool {
+		return c.journal.consume("V5_EXIT", plan, body, ownerModeDigestV3([]byte(l.token)), OwnerFeeSignerPinV1{Ref: c.checkpointRef, Key: c.checkpointKey}, OwnerFeeSignerPinV1{Ref: c.recoveryRef, Key: c.recoveryKey}, rec)
+	})
+}
+
+// Private transport fixture seam: the exported path always supplies its
+// actual durable one-use permit. No alternate exported submission route.
+func (c *AtomicFeeV5ExitClient) submitExitOriginalWire(ctx context.Context, l OwnerFeeRecoveryLeaseV5, r AtomicFeeV5ExitRequest, consume func([]byte, []byte) bool) (AtomicFeeV5ExitSubmittedOriginal, error) {
 	var z AtomicFeeV5ExitSubmittedOriginal
 	if !c.bound(l) || ctx == nil || ctx.Err() != nil || r.Symbol != c.symbol {
 		return z, ErrAuthority
@@ -251,6 +275,9 @@ func (c *AtomicFeeV5ExitClient) SubmitExitOriginal(ctx context.Context, l OwnerF
 	body, e := json.Marshal(q)
 	if e != nil || len(body) > 512<<10 {
 		return z, ErrAuthority
+	}
+	if consume == nil || !consume(q.Plan, body) {
+		return z, ErrUnknown
 	}
 	v := AtomicFeeV5ExitSubmittedOriginal{planSHA: ownerModeDigestV3(q.Plan)}
 	bounded, stop := context.WithDeadline(ctx, time.Unix(expiry, 0))

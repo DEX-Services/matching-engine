@@ -72,7 +72,7 @@ func TestAtomicV3ClientOneDispatchOriginalOnly(t *testing.T) {
 	checkpoint, sig := atomicV3TestCheckpoint(t, c, l, ck, p.CheckpointRef, p.CheckpointSequence, p.BookSequence, p.SourceHeadSHA256, p.BookHeadSHA256)
 	r := AtomicV3OpenRequest{Symbol: c.symbol, Plan: raw, OwnerSignature: make([]byte, 64), PolicySignature: make([]byte, 64), CheckpointManifest: checkpoint, CheckpointSignature: sig, Makers: []AtomicV3MakerSignature{{EffectID: p.Fills[0].Effect.EffectID, Signature: make([]byte, 64)}}}
 	requestBytes = recoveryJSONV3(t, r)
-	v, e := c.SubmitOpenOriginal(t.Context(), l, r)
+	v, e := c.submitOpenOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1)
 	if e != nil || calls != 1 || v.PlanSHA256() != ownerModeDigestV3(raw) {
 		t.Fatal("one native original", e)
 	}
@@ -85,7 +85,7 @@ func TestAtomicV3ClientOneDispatchOriginalOnly(t *testing.T) {
 		t.Fatal("conflicting signed original accepted")
 	}
 	status = 503
-	u, e := c.SubmitOpenOriginal(t.Context(), l, r)
+	u, e := c.submitOpenOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1)
 	if !errors.Is(e, ErrUnknown) || calls != 2 || u.PlanSHA256() != v.PlanSHA256() {
 		t.Fatal("unknown outcome incorrectly retried or identity lost", e)
 	}
@@ -94,11 +94,11 @@ func TestAtomicV3ClientOneDispatchOriginalOnly(t *testing.T) {
 	}
 	status = 200
 	reply = []byte(`{"unexpected":true}`)
-	if q, e := c.SubmitOpenOriginal(t.Context(), l, r); !errors.Is(e, ErrUnknown) || calls != 3 || q.PlanSHA256() != v.PlanSHA256() {
+	if q, e := c.submitOpenOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1); !errors.Is(e, ErrUnknown) || calls != 3 || q.PlanSHA256() != v.PlanSHA256() {
 		t.Fatal("malformed reply incorrectly accepted", e)
 	}
 	r.CheckpointSignature = make([]byte, 64)
-	if q, e := c.SubmitOpenOriginal(t.Context(), l, r); !errors.Is(e, ErrAuthority) || calls != 3 || q.PlanSHA256() != "" {
+	if q, e := c.submitOpenOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1); !errors.Is(e, ErrAuthority) || calls != 3 || q.PlanSHA256() != "" {
 		t.Fatal("unsigned checkpoint dispatched", e)
 	}
 }
@@ -194,13 +194,13 @@ func TestAtomicV3ClientExitOriginalAndCanonicalCancel(t *testing.T) {
 	cp, sig := atomicV3TestCheckpoint(t, c, l, ck, p.CheckpointRef, p.SourceSequence, p.BookSequence, p.SourceSHA256, p.BookSHA256)
 	r := AtomicV3ExitRequest{Symbol: c.symbol, Plan: raw, FirstSignature: make([]byte, 64), PolicySignature: make([]byte, 64), CheckpointManifest: cp, CheckpointSignature: sig}
 	requestBytes = recoveryJSONV3(t, r)
-	got, e := c.SubmitExitOriginal(t.Context(), l, r)
+	got, e := c.submitExitOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1)
 	v, ok := got.UnverifiedOriginal()
 	if e != nil || !ok || !bytes.Equal(v, original) || calls != 1 {
 		t.Fatal("exact original exit receipt not preserved", e)
 	}
 	r.SecondSignature = []byte{}
-	if _, e := c.SubmitExitOriginal(t.Context(), l, r); !errors.Is(e, ErrAuthority) || calls != 1 {
+	if _, e := c.submitExitOriginalWire(t.Context(), l, r, stockAttemptSyntheticWirePermitV1); !errors.Is(e, ErrAuthority) || calls != 1 {
 		t.Fatal("non-nil cancel second proof admitted", e)
 	}
 }

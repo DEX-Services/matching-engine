@@ -19,6 +19,7 @@ import (
 // Independently protected provisioning must supply actual TLS and signer
 // identities, original execution lease commitment, and current native role.
 type AtomicFeeV5CumulativeClientConfig struct {
+	Journal                                                            *StockAttemptJournalV1
 	TLS                                                                Config
 	ServerSPKISHA256, ReleaseRef                                       string
 	ReleaseEpoch                                                       int64
@@ -34,6 +35,7 @@ func (p AtomicFeeV5CumulativeClientConfig) GoString() string           { return 
 func (AtomicFeeV5CumulativeClientConfig) MarshalJSON() ([]byte, error) { return nil, ErrAuthority }
 
 type AtomicFeeV5CumulativeClient struct {
+	journal                                                    *StockAttemptJournalV1
 	base, symbol, writer, release                              string
 	releaseEpoch                                               int64
 	checkpointRef, recoveryRef, recipientRef, originalLeaseSHA string
@@ -42,6 +44,9 @@ type AtomicFeeV5CumulativeClient struct {
 }
 
 func NewAtomicFeeV5CumulativeClient(p AtomicFeeV5CumulativeClientConfig) (*AtomicFeeV5CumulativeClient, error) {
+	if p.Journal != nil && !p.Journal.Matches(OwnerFeeLaneV1, p.ReleaseRef, p.TLS.Symbol, p.ReleaseEpoch) {
+		return nil, ErrAuthority
+	}
 	keys := []ed25519.PublicKey{p.CheckpointSigner, p.RecoverySigner, p.OriginalRecipientSigner}
 	refs := []string{p.CheckpointSignerRef, p.RecoverySignerRef, p.OriginalRecipientSignerRef}
 	seenRef, seenKey := map[string]bool{}, map[string]bool{}
@@ -70,7 +75,7 @@ func NewAtomicFeeV5CumulativeClient(p AtomicFeeV5CumulativeClientConfig) (*Atomi
 		h.CloseIdleConnections()
 		return nil, ErrAuthority
 	}
-	return &AtomicFeeV5CumulativeClient{base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: refs[0], recoveryRef: refs[1], recipientRef: refs[2], originalLeaseSHA: p.OriginalLeaseSHA256, checkpointKey: keys[0], recoveryKey: keys[1], recipientKey: keys[2], http: h}, nil
+	return &AtomicFeeV5CumulativeClient{journal: p.Journal, base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: refs[0], recoveryRef: refs[1], recipientRef: refs[2], originalLeaseSHA: p.OriginalLeaseSHA256, checkpointKey: keys[0], recoveryKey: keys[1], recipientKey: keys[2], http: h}, nil
 }
 func (c *AtomicFeeV5CumulativeClient) MatchesBinding(symbol, writer, release string, epoch int64) bool {
 	return c != nil && c.http != nil && c.symbol == symbol && c.writer == writer && c.release == release && c.releaseEpoch == epoch
@@ -188,6 +193,22 @@ func (v AtomicFeeV5SubmittedOriginal) matches(planSHA string, raw []byte) bool {
 	return v.planSHA == planSHA && len(raw) > 0 && (len(v.raw) == 0 || bytes.Equal(v.raw, raw))
 }
 func (c *AtomicFeeV5CumulativeClient) SubmitOpenOriginal(ctx context.Context, l OwnerFeeRecoveryLeaseV5, r AtomicFeeV5CurrentOpenRequest) (AtomicFeeV5SubmittedOriginal, error) {
+	if c == nil || c.journal == nil {
+		return AtomicFeeV5SubmittedOriginal{}, ErrAuthority
+	}
+	if len(r.Plan) == 0 || len(r.Plan) > 1<<20 {
+		return AtomicFeeV5SubmittedOriginal{}, ErrAuthority
+	}
+	defer c.journal.DiscardPermit(ownerModeDigestV3(r.Plan))
+
+	return c.submitOpenOriginalWire(ctx, l, r, func(plan, body []byte) bool {
+		return c.journal.consume("V5_OPEN", plan, body, ownerModeDigestV3([]byte(l.token)), OwnerFeeSignerPinV1{Ref: c.checkpointRef, Key: c.checkpointKey}, OwnerFeeSignerPinV1{Ref: c.recoveryRef, Key: c.recoveryKey}, OwnerFeeSignerPinV1{Ref: c.recipientRef, Key: c.recipientKey})
+	})
+}
+
+// Private transport fixture seam: the exported path always supplies its
+// actual durable one-use permit. No alternate exported submission route.
+func (c *AtomicFeeV5CumulativeClient) submitOpenOriginalWire(ctx context.Context, l OwnerFeeRecoveryLeaseV5, r AtomicFeeV5CurrentOpenRequest, consume func([]byte, []byte) bool) (AtomicFeeV5SubmittedOriginal, error) {
 	var z AtomicFeeV5SubmittedOriginal
 	if !c.bound(l) || ctx == nil || ctx.Err() != nil || r.Symbol != c.symbol || !l.MatchesCommitment(c.originalLeaseSHA) {
 		return z, ErrAuthority
@@ -217,6 +238,9 @@ func (c *AtomicFeeV5CumulativeClient) SubmitOpenOriginal(ctx context.Context, l 
 	body, e := json.Marshal(q)
 	if e != nil || len(body) > 2<<20 {
 		return z, ErrAuthority
+	}
+	if consume == nil || !consume(q.Plan, body) {
+		return z, ErrUnknown
 	}
 	v := AtomicFeeV5SubmittedOriginal{planSHA: ownerModeDigestV3(q.Plan)}
 	bounded, stop := context.WithDeadline(ctx, time.Unix(min(p.ExpiresUnix, verified.ExpiryUnix()), 0))

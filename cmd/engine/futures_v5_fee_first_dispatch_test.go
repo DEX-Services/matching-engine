@@ -94,9 +94,11 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 		t.Fatal(e)
 	}
 	approved := wallet.AtomicFeeV5CurrentOpenRequest{Symbol: s.Symbol, Plan: plan, InnerOwnerSignature: sign(ownerKey, "BITDX_FUTURES_V3_OWNER_PLAN_V1\n", p.InnerPlan), InnerPolicySignature: sign(policyKey, "BITDX_FUTURES_V3_POLICY_PLAN_V1\n", p.InnerPlan), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, InnerMakers: []wallet.AtomicV3MakerSignature{}, OuterOwnerSignature: sign(ownerKey, wallet.OwnerFeeOwnerDomainV1, plan), OuterPolicySignature: sign(policyKey, wallet.OwnerFeePlanDomainV1, plan), TakerTermsSignature: sign(policyKey, wallet.OwnerFeeTermsDomainV1, termRaw), FeeMakers: []wallet.OwnerFeeMakerProofV1{}, CurrentRecipientProof: pr, CurrentRecipientSignature: sign(recKey, wallet.OwnerFeeCurrentRecipientDomainV1, pr)}
+	journal, jpin := engineStockAttemptFixtureV1(t, wallet.OwnerFeeLaneV1, s.Release, s.Symbol, 9)
+	defer journal.Close()
 	leaf, ca, _ := protectedTestTLSPair(t)
 	cert, key := leaf("spiffe://fixture.local/fee-next/matcher", false)
-	client, e := wallet.NewAtomicFeeV5CumulativeClient(wallet.AtomicFeeV5CumulativeClientConfig{TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fee-next/wallet", WriterURI: "spiffe://fixture.local/fee-next/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: pin.CheckpointSignerRef, RecoverySignerRef: "recovery", OriginalRecipientSignerRef: signer.Ref, CheckpointSigner: pin.CheckpointSigner, RecoverySigner: pub(recoveryKey), OriginalRecipientSigner: signer.Key, OriginalLeaseSHA256: pin.LeaseSHA256})
+	client, e := wallet.NewAtomicFeeV5CumulativeClient(wallet.AtomicFeeV5CumulativeClientConfig{Journal: journal, TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fee-next/wallet", WriterURI: "spiffe://fixture.local/fee-next/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: pin.CheckpointSignerRef, RecoverySignerRef: "recovery", OriginalRecipientSignerRef: signer.Ref, CheckpointSigner: pin.CheckpointSigner, RecoverySigner: pub(recoveryKey), OriginalRecipientSigner: signer.Key, OriginalLeaseSHA256: pin.LeaseSHA256})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -151,5 +153,14 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 	again, e := gate.submit(t.Context(), in, approved)
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, plan) || sends != 1 || reader.calls != 2 {
 		t.Fatal("ambiguous send retried or original changed")
+	}
+	journal.Close()
+	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
+	if e != nil {
+		t.Fatal("actual reopen", e)
+	}
+	defer reopened.Close()
+	if sha, _, ok := reopened.PendingOriginal(); !ok || sha != standardV2PreflightDigest(plan) {
+		t.Fatal("native unknown not retained across reopen")
 	}
 }

@@ -91,6 +91,7 @@ func (b *standardV3ProtectedTransport) headMatches(h standardV3TransportHead) bo
 // digest for read-only reconciliation. Never automatically resubmit a plan,
 // release again, or mutate a Book from provisional bytes.
 type standardV3PendingNativeDecision struct {
+	origin    *wallet.AtomicV3Client
 	kind      string
 	plan      []byte
 	submitted wallet.AtomicV3SubmittedOriginal
@@ -115,7 +116,7 @@ func (b *standardV3ProtectedTransport) submitOpen(ctx context.Context, mirror an
 		if submitted.PlanSHA256() == "" {
 			return nil, e
 		}
-		return &standardV3PendingNativeDecision{"OPEN", bytes.Clone(r.Plan), submitted}, wallet.ErrUnknown
+		return &standardV3PendingNativeDecision{origin: b.client, kind: "OPEN", plan: bytes.Clone(r.Plan), submitted: submitted}, wallet.ErrUnknown
 	})
 }
 func (b *standardV3ProtectedTransport) submitExit(ctx context.Context, mirror any, r wallet.AtomicV3ExitRequest) (*standardV3PendingNativeDecision, error) {
@@ -157,7 +158,7 @@ func (b *standardV3ProtectedTransport) submitExit(ctx context.Context, mirror an
 		if submitted.PlanSHA256() == "" {
 			return nil, e
 		}
-		return &standardV3PendingNativeDecision{"EXIT", bytes.Clone(r.Plan), submitted}, wallet.ErrUnknown
+		return &standardV3PendingNativeDecision{origin: b.client, kind: "EXIT", plan: bytes.Clone(r.Plan), submitted: submitted}, wallet.ErrUnknown
 	})
 }
 
@@ -172,7 +173,10 @@ func (b *standardV3ProtectedTransport) openRecovery(ctx context.Context, req wal
 		return nil, errV2LaneAuthority
 	}
 	req.Plan = bytes.Clone(req.Plan)
-	if pending != nil && (pending.kind != "OPEN" || !bytes.Equal(pending.plan, req.Plan) || pending.submitted.PlanSHA256() != standardV2PreflightDigest(req.Plan)) {
+	if pending != nil && (!pending.origin.SharesStockAttemptJournal(b.client) || pending.kind != "OPEN" || !bytes.Equal(pending.plan, req.Plan) || pending.submitted.PlanSHA256() != standardV2PreflightDigest(req.Plan)) {
+		return nil, wallet.ErrUnknown
+	}
+	if b.client.StockAttemptJournalConfigured() && (!b.client.HasStockAttemptJournal() || !b.client.MatchesRetainedStockOriginal("OPEN", req.Plan)) {
 		return nil, wallet.ErrUnknown
 	}
 	observed, e := b.client.ObserveOpen(ctx, b.lease, req)
@@ -183,14 +187,32 @@ func (b *standardV3ProtectedTransport) openRecovery(ctx context.Context, req wal
 	if !ok || !validStandardV3RecoveryScope(b.scope, b.releaseEpoch, b.lease, pin) || pending != nil && !observed.MatchesSubmitted(pending.submitted) {
 		return nil, wallet.ErrUnknown
 	}
-	return newStandardV3RecoveryAttempt(standardV3RecoveryBinding{b.scope, b.releaseEpoch, b.lease, b.client}, pin, req.Plan, reply.Manifest, reply.Signature)
+	a, e := newStandardV3RecoveryAttempt(standardV3RecoveryBinding{b.scope, b.releaseEpoch, b.lease, b.client}, pin, req.Plan, reply.Manifest, reply.Signature)
+	if e != nil {
+		return nil, e
+	}
+	if b.client.StockAttemptJournalConfigured() {
+		a.durable, e = b.client.StockResolution(b.lease, observed)
+		if e != nil {
+			return nil, wallet.ErrUnknown
+		}
+		if pending != nil {
+			if raw, ok := pending.submitted.UnverifiedOriginal(); ok {
+				a.provisionalSHA = standardV2PreflightDigest(raw)
+			}
+		}
+	}
+	return a, nil
 }
 func (b *standardV3ProtectedTransport) exitRecovery(ctx context.Context, req wallet.AtomicV3ObservationRequest, pending *standardV3PendingNativeDecision) (*standardV3ExitRecoveryAttempt, error) {
 	if !b.valid() || ctx == nil || ctx.Err() != nil || len(req.Plan) == 0 || len(req.Plan) > 16384 {
 		return nil, errV2LaneAuthority
 	}
 	req.Plan = bytes.Clone(req.Plan)
-	if pending != nil && (pending.kind != "EXIT" || !bytes.Equal(pending.plan, req.Plan) || pending.submitted.PlanSHA256() != standardV2PreflightDigest(req.Plan)) {
+	if pending != nil && (!pending.origin.SharesStockAttemptJournal(b.client) || pending.kind != "EXIT" || !bytes.Equal(pending.plan, req.Plan) || pending.submitted.PlanSHA256() != standardV2PreflightDigest(req.Plan)) {
+		return nil, wallet.ErrUnknown
+	}
+	if b.client.StockAttemptJournalConfigured() && (!b.client.HasStockAttemptJournal() || !b.client.MatchesRetainedStockOriginal("EXIT", req.Plan)) {
 		return nil, wallet.ErrUnknown
 	}
 	observed, e := b.client.ObserveExit(ctx, b.lease, req)
@@ -201,5 +223,20 @@ func (b *standardV3ProtectedTransport) exitRecovery(ctx context.Context, req wal
 	if !ok || !validStandardV3RecoveryScope(b.scope, b.releaseEpoch, b.lease, pin) || pending != nil && !observed.MatchesSubmitted(pending.submitted) {
 		return nil, wallet.ErrUnknown
 	}
-	return newStandardV3ExitRecoveryAttempt(standardV3ExitRecoveryBinding{b.scope, b.releaseEpoch, b.lease, b.client}, pin, req.Plan, reply.Manifest, reply.Signature)
+	a, e := newStandardV3ExitRecoveryAttempt(standardV3ExitRecoveryBinding{b.scope, b.releaseEpoch, b.lease, b.client}, pin, req.Plan, reply.Manifest, reply.Signature)
+	if e != nil {
+		return nil, e
+	}
+	if b.client.StockAttemptJournalConfigured() {
+		a.durable, e = b.client.StockResolution(b.lease, observed)
+		if e != nil {
+			return nil, wallet.ErrUnknown
+		}
+		if pending != nil {
+			if raw, ok := pending.submitted.UnverifiedOriginal(); ok {
+				a.provisionalSHA = standardV2PreflightDigest(raw)
+			}
+		}
+	}
+	return a, nil
 }

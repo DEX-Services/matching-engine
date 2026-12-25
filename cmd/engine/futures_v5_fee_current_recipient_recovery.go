@@ -52,6 +52,8 @@ func (m *standardFeeCurrentRecipientRecoveredMirror) OriginalOutcome() ([]byte, 
 // historical result can remain readable but cannot be promoted to a current
 // Book. No plan is changed, signed or submitted by recovery.
 type standardFeeCurrentRecipientRecoveryAttempt struct {
+	durable                   *wallet.StockAttemptResolutionV1
+	provisionalSHA            string
 	binding                   standardFeeV5RecoveryBinding
 	pin                       wallet.OwnerFeeCurrentRecipientRecoveryPinV5
 	plan, manifest, signature []byte
@@ -110,7 +112,13 @@ func (a *standardFeeCurrentRecipientRecoveryAttempt) read(ctx context.Context) (
 	defer finish()
 	checked, stop := context.WithDeadline(bounded, time.Unix(min(a.pin.ExpiresUnix, hint.ExpiresUnix), 0))
 	defer stop()
-	raw, e := a.binding.reader.ReadOriginalOwnerFee(checked, a.binding.lease, a.planSHA256)
+	var raw []byte
+	var e error
+	if a.durable != nil {
+		raw, e = a.durable.ReadOriginal(checked)
+	} else {
+		raw, e = a.binding.reader.ReadOriginalOwnerFee(checked, a.binding.lease, a.planSHA256)
+	}
 	if e != nil || checked.Err() != nil || len(raw) == 0 || len(raw) > 10<<20 {
 		return zero, nil, wallet.ErrUnknown
 	}
@@ -153,6 +161,14 @@ func (a *standardFeeCurrentRecipientRecoveryAttempt) originalReplay(ctx context.
 	o, ok := v.OriginalOutcome()
 	q, good := again.OriginalOutcome()
 	if !ok || !good || !bytes.Equal(o, q) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+		return nil, wallet.ErrUnknown
+	}
+	if a.durable != nil {
+		if e = a.durable.Resolve(checked, a.provisionalSHA); e != nil {
+			return nil, wallet.ErrUnknown
+		}
+	}
+	if !a.stillFresh(checked, again) {
 		return nil, wallet.ErrUnknown
 	}
 	return o, nil
@@ -199,6 +215,16 @@ func (a *standardFeeCurrentRecipientRecoveryAttempt) restoreCurrent(ctx context.
 	q, good := again.OriginalOutcome()
 	if !currentOK || current != m || !ok || !good || !bytes.Equal(o, q) ||
 		!a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+		ref.Stop()
+		return nil, wallet.ErrUnknown
+	}
+	if a.durable != nil {
+		if e = a.durable.Resolve(checked, a.provisionalSHA); e != nil {
+			ref.Stop()
+			return nil, wallet.ErrUnknown
+		}
+	}
+	if !a.stillFresh(checked, again) {
 		ref.Stop()
 		return nil, wallet.ErrUnknown
 	}

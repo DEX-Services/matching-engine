@@ -23,6 +23,8 @@ type standardV3ExitRecoveryBinding struct {
 	reader       standardV3NativeExitRecoveryReader
 }
 type standardV3ExitRecoveryAttempt struct {
+	durable                   *wallet.StockAttemptResolutionV1
+	provisionalSHA            string
 	binding                   standardV3ExitRecoveryBinding
 	pin                       wallet.OwnerModeRecoveryPinV3
 	plan, manifest, signature []byte
@@ -94,7 +96,13 @@ func (a *standardV3ExitRecoveryAttempt) read(ctx context.Context) (wallet.Atomic
 	defer finish()
 	checked, stop := context.WithDeadline(bounded, time.Unix(min(a.pin.ExpiresUnix, hint.ExpiresUnix), 0))
 	defer stop()
-	raw, e := a.binding.reader.ReadOriginalOwnerExit(checked, a.binding.lease, a.planSHA256)
+	var raw []byte
+	var e error
+	if a.durable != nil {
+		raw, e = a.durable.ReadOriginal(checked)
+	} else {
+		raw, e = a.binding.reader.ReadOriginalOwnerExit(checked, a.binding.lease, a.planSHA256)
+	}
 	if e != nil || checked.Err() != nil || len(raw) == 0 || len(raw) > 3<<20 {
 		return zero, nil, wallet.ErrUnknown
 	}
@@ -125,6 +133,14 @@ func (a *standardV3ExitRecoveryAttempt) originalReplay(ctx context.Context) ([]b
 	o, ok := v.OriginalReceipt()
 	q, good := again.OriginalReceipt()
 	if !ok || !good || !bytes.Equal(o, q) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+		return nil, wallet.ErrUnknown
+	}
+	if a.durable != nil {
+		if e = a.durable.Resolve(checked, a.provisionalSHA); e != nil {
+			return nil, wallet.ErrUnknown
+		}
+	}
+	if !a.stillFresh(checked, again) {
 		return nil, wallet.ErrUnknown
 	}
 	return o, nil
@@ -161,6 +177,16 @@ func (a *standardV3ExitRecoveryAttempt) restoreCurrent(ctx context.Context) (*st
 	o, ok := v.OriginalReceipt()
 	q, good := again.OriginalReceipt()
 	if !currentOK || current != m || !ok || !good || !bytes.Equal(o, q) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+		ref.Stop()
+		return nil, wallet.ErrUnknown
+	}
+	if a.durable != nil {
+		if e = a.durable.Resolve(checked, a.provisionalSHA); e != nil {
+			ref.Stop()
+			return nil, wallet.ErrUnknown
+		}
+	}
+	if !a.stillFresh(checked, again) {
 		ref.Stop()
 		return nil, wallet.ErrUnknown
 	}

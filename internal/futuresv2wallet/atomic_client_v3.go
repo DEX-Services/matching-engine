@@ -19,6 +19,7 @@ import (
 // provisioning must establish the real role and key custody. No ambient
 // environment, root discovery or live registration is enabled here.
 type AtomicV3ClientConfig struct {
+	Journal                                *StockAttemptJournalV1
 	TLS                                    Config
 	ServerSPKISHA256, ReleaseRef           string
 	ReleaseEpoch                           int64
@@ -33,6 +34,7 @@ func (p AtomicV3ClientConfig) GoString() string           { return p.String() }
 func (AtomicV3ClientConfig) MarshalJSON() ([]byte, error) { return nil, ErrAuthority }
 
 type AtomicV3Client struct {
+	journal                       *StockAttemptJournalV1
 	base, symbol, writer, release string
 	releaseEpoch                  int64
 	checkpointRef, recoveryRef    string
@@ -49,6 +51,9 @@ func (c *AtomicV3Client) Close() {
 	}
 }
 func NewAtomicV3Client(p AtomicV3ClientConfig) (*AtomicV3Client, error) {
+	if p.Journal != nil && !p.Journal.Matches(NativeStockPlanLaneV1, p.ReleaseRef, p.TLS.Symbol, p.ReleaseEpoch) {
+		return nil, ErrAuthority
+	}
 	// Snapshot bounded signer bytes before testing their identity. Caller must
 	// not mutate during capture; the retained client owns the validated copy.
 	if len(p.CheckpointSigner) != ed25519.PublicKeySize || len(p.RecoverySigner) != ed25519.PublicKeySize {
@@ -77,7 +82,7 @@ func NewAtomicV3Client(p AtomicV3ClientConfig) (*AtomicV3Client, error) {
 		h.CloseIdleConnections()
 		return nil, ErrAuthority
 	}
-	return &AtomicV3Client{base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: p.CheckpointSignerRef, recoveryRef: p.RecoverySignerRef, checkpointKey: p.CheckpointSigner, recoveryKey: p.RecoverySigner, http: h}, nil
+	return &AtomicV3Client{journal: p.Journal, base: base, symbol: p.TLS.Symbol, writer: p.TLS.Writer, release: p.ReleaseRef, releaseEpoch: p.ReleaseEpoch, checkpointRef: p.CheckpointSignerRef, recoveryRef: p.RecoverySignerRef, checkpointKey: p.CheckpointSigner, recoveryKey: p.RecoverySigner, http: h}, nil
 }
 
 // Exact ordered backend checkpoint manifest, signed independently under
@@ -175,6 +180,22 @@ func (v AtomicV3SubmittedOriginal) MatchesObservedOriginal(planSHA, kind string,
 	return v.planSHA == planSHA && v.kind == kind && len(raw) > 0 && (len(v.raw) == 0 || bytes.Equal(v.raw, raw))
 }
 func (c *AtomicV3Client) SubmitOpenOriginal(ctx context.Context, l Lease, r AtomicV3OpenRequest) (AtomicV3SubmittedOriginal, error) {
+	if c == nil || c.journal == nil {
+		return AtomicV3SubmittedOriginal{}, ErrAuthority
+	}
+	if len(r.Plan) == 0 || len(r.Plan) > 1<<20 {
+		return AtomicV3SubmittedOriginal{}, ErrAuthority
+	}
+	defer c.journal.DiscardPermit(ownerModeDigestV3(r.Plan))
+
+	return c.submitOpenOriginalWire(ctx, l, r, func(plan, body []byte) bool {
+		return c.journal.consume("V3_OPEN", plan, body, ownerModeDigestV3([]byte(l.token)), OwnerFeeSignerPinV1{Ref: c.checkpointRef, Key: c.checkpointKey}, OwnerFeeSignerPinV1{Ref: c.recoveryRef, Key: c.recoveryKey}, OwnerFeeSignerPinV1{})
+	})
+}
+
+// Private transport fixture seam: the exported path always supplies its
+// actual durable one-use permit. No alternate exported submission route.
+func (c *AtomicV3Client) submitOpenOriginalWire(ctx context.Context, l Lease, r AtomicV3OpenRequest, consume func([]byte, []byte) bool) (AtomicV3SubmittedOriginal, error) {
 	var zero AtomicV3SubmittedOriginal
 	if !c.bound(l) || ctx == nil || ctx.Err() != nil || r.Symbol != c.symbol || len(r.Plan) == 0 || len(r.Plan) > ownerModeMaxPlanBytesV3 || len(r.OwnerSignature) != 64 || len(r.PolicySignature) != 64 || len(r.CheckpointManifest) == 0 || len(r.CheckpointManifest) > 8192 || len(r.CheckpointSignature) != 64 || r.Makers == nil || len(r.Makers) > 64 {
 		return zero, ErrAuthority
@@ -204,6 +225,9 @@ func (c *AtomicV3Client) SubmitOpenOriginal(ctx context.Context, l Lease, r Atom
 			return zero, ErrAuthority
 		}
 	}
+	if consume == nil || !consume(q.Plan, body) {
+		return zero, ErrUnknown
+	}
 	v := AtomicV3SubmittedOriginal{planSHA: ownerModeDigestV3(q.Plan), kind: "OPEN"}
 	bounded, stop := context.WithDeadline(ctx, time.Unix(p.ExpiresUnix, 0))
 	defer stop()
@@ -218,6 +242,22 @@ func (c *AtomicV3Client) SubmitOpenOriginal(ctx context.Context, l Lease, r Atom
 	return v, nil
 }
 func (c *AtomicV3Client) SubmitExitOriginal(ctx context.Context, l Lease, r AtomicV3ExitRequest) (AtomicV3SubmittedOriginal, error) {
+	if c == nil || c.journal == nil {
+		return AtomicV3SubmittedOriginal{}, ErrAuthority
+	}
+	if len(r.Plan) == 0 || len(r.Plan) > 1<<20 {
+		return AtomicV3SubmittedOriginal{}, ErrAuthority
+	}
+	defer c.journal.DiscardPermit(ownerModeDigestV3(r.Plan))
+
+	return c.submitExitOriginalWire(ctx, l, r, func(plan, body []byte) bool {
+		return c.journal.consume("V3_EXIT", plan, body, ownerModeDigestV3([]byte(l.token)), OwnerFeeSignerPinV1{Ref: c.checkpointRef, Key: c.checkpointKey}, OwnerFeeSignerPinV1{Ref: c.recoveryRef, Key: c.recoveryKey}, OwnerFeeSignerPinV1{})
+	})
+}
+
+// Private transport fixture seam: the exported path always supplies its
+// actual durable one-use permit. No alternate exported submission route.
+func (c *AtomicV3Client) submitExitOriginalWire(ctx context.Context, l Lease, r AtomicV3ExitRequest, consume func([]byte, []byte) bool) (AtomicV3SubmittedOriginal, error) {
 	var zero AtomicV3SubmittedOriginal
 	if !c.bound(l) || ctx == nil || ctx.Err() != nil || r.Symbol != c.symbol || len(r.Plan) == 0 || len(r.Plan) > 16384 || len(r.FirstSignature) != 64 || len(r.PolicySignature) != 64 || len(r.CheckpointManifest) == 0 || len(r.CheckpointManifest) > 8192 || len(r.CheckpointSignature) != 64 || len(r.SecondSignature) > 64 || len(r.ClearingSignature) > 64 || len(r.MatchSignature) > 64 {
 		return zero, ErrAuthority
@@ -242,6 +282,9 @@ func (c *AtomicV3Client) SubmitExitOriginal(ctx context.Context, l Lease, r Atom
 		}
 	} else if len(q.SecondSignature) != 64 || len(q.ClearingSignature) != 64 || len(q.MatchSignature) != 64 {
 		return zero, ErrAuthority
+	}
+	if consume == nil || !consume(q.Plan, body) {
+		return zero, ErrUnknown
 	}
 	v := AtomicV3SubmittedOriginal{planSHA: ownerModeDigestV3(q.Plan), kind: "EXIT"}
 	bounded, stop := context.WithDeadline(ctx, time.Unix(p.ExpiresUnix, 0))

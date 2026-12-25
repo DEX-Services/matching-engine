@@ -147,15 +147,16 @@ type standardFreshNativeOpening struct {
 	pending *standardFreshNativePending
 }
 type standardFreshNativePending struct {
-	plan    []byte
-	digest  string
-	stock   wallet.AtomicV3SubmittedOriginal
-	bi2x    wallet.AtomicBI2XV4SubmittedOriginal
-	version int
+	stockClient *wallet.AtomicV3Client
+	plan        []byte
+	digest      string
+	stock       wallet.AtomicV3SubmittedOriginal
+	bi2x        wallet.AtomicBI2XV4SubmittedOriginal
+	version     int
 }
 
 func newStandardFreshStockOpening(b standardNativePlanReadBinding, l wallet.Lease, c *wallet.AtomicV3Client, p freshNativeFinalPins, prep freshNativeSignerPin) (*standardFreshNativeOpening, error) {
-	if b.pin.Version != 3 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
+	if b.pin.Version != 3 || b.read == nil || c == nil || !c.HasStockAttemptJournal() || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
 		return nil, errV2LaneAuthority
 	}
 	p, ok := ownFreshFinalPins(p, b.pin)
@@ -230,6 +231,9 @@ func (g *standardFreshNativeOpening) beginAttemptLocked(plan []byte, version int
 	}
 	g.used = true
 	g.pending = &standardFreshNativePending{plan: bytes.Clone(plan), digest: standardV2PreflightDigest(plan), version: version}
+	if version == 3 {
+		g.pending.stockClient = g.stock
+	}
 	return true
 }
 func (g *standardFreshNativeOpening) submitStock(ctx context.Context, in standardNativePlanPreparationInput, r wallet.AtomicV3OpenRequest) (*standardFreshNativePending, error) {
@@ -273,12 +277,24 @@ func (g *standardFreshNativeOpening) submitStock(ctx context.Context, in standar
 	// Actual new plan preparation is repeated AFTER final independent
 	// signatures, with two exact current native reads and verified private
 	// Book price/FIFO. No original outcome or stale historical mirror.
-	prepared, e := g.binding.prepare(ctx, in)
+	var current [2]wallet.NativePlanVerifiedPrestateV1
+	prepared, e := g.binding.prepareMode(ctx, in, false, false, nil, &current)
 	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || p.ExpiresUnix <= time.Now().Unix() {
 		return nil, errV2LaneAuthority
 	}
 	// This call is the single admitted attempt. Even a returned transport
 	// error/no receipt is an unresolved plan, never evidence of no effect.
+	owners := map[string]wallet.OwnerFeeSignerPinV1{}
+	for id, k := range g.pins.Owners {
+		owners[id] = wallet.OwnerFeeSignerPinV1{Ref: k.Ref, Key: k.Key}
+	}
+	pins := wallet.StockAttemptPinsV1{Owners: owners, Policy: wallet.OwnerFeeSignerPinV1{Ref: g.pins.Policy.Ref, Key: g.pins.Policy.Key}, Preparation: wallet.OwnerFeeSignerPinV1{Ref: g.preparationSigner.Ref, Key: g.preparationSigner.Key}}
+	if e = g.stock.ClaimStockOpen(g.stockLease, q, pins, wallet.StockAttemptPreparationV1{Grant: in.grant, Signature: in.grantSignature, Pin: in.preparationPin}, current); e != nil {
+		g.beginAttemptLocked(q.Plan, 3)
+		g.stock.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
+		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	}
+	defer g.stock.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	if !g.beginAttemptLocked(q.Plan, 3) {
 		return cloneFreshPending(g.pending), wallet.ErrUnknown
 	}
@@ -355,13 +371,13 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 // provisional receipt can replace it. Existing recovery must then perform
 // its exact two reads and current private Book readback.
 func (p *standardFreshNativePending) recoverStock(ctx context.Context, b *standardV3ProtectedTransport, q wallet.AtomicV3ObservationRequest) (*standardV3RecoveryAttempt, error) {
-	if p == nil || p.version != 3 || b == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
+	if p == nil || p.version != 3 || b == nil || !p.stockClient.SharesStockAttemptJournal(b.client) || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
 		return nil, wallet.ErrUnknown
 	}
 	if p.stock.PlanSHA256() == "" {
 		return b.openRecovery(ctx, q, nil)
 	}
-	return b.openRecovery(ctx, q, &standardV3PendingNativeDecision{kind: "OPEN", plan: bytes.Clone(p.plan), submitted: p.stock})
+	return b.openRecovery(ctx, q, &standardV3PendingNativeDecision{kind: "OPEN", plan: bytes.Clone(p.plan), submitted: p.stock, origin: p.stockClient})
 }
 func (p *standardFreshNativePending) recoverBI2X(ctx context.Context, b *standardBI2XProtectedTransport, q wallet.AtomicBI2XV4ObservationRequest) (*standardBI2XRecoveryAttempt, error) {
 	if p == nil || p.version != 4 || b == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {

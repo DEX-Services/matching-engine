@@ -30,8 +30,11 @@ func feeExitHeadFactsV5(hs []OwnerFeeRecipientHeadV1) []map[string]any {
 	return out
 }
 func newFeeExitFixtureV5(t *testing.T, kind string) feeExitFixtureV5 {
+	return newFeeExitFixtureAtV5(t, kind, 100, 120)
+}
+func newFeeExitFixtureAtV5(t *testing.T, kind string, observed, expiry int64, prepin ...func(*AtomicV3ExitPlan)) feeExitFixtureV5 {
 	t.Helper()
-	f := newExitRecoveryFixtureV3(t, kind)
+	f := newExitRecoveryFixtureAtV3(t, kind, observed, expiry)
 	i, e := DecodeAtomicV3ExitPlan(f.plan)
 	if e != nil {
 		t.Fatal(e)
@@ -53,6 +56,9 @@ func newFeeExitFixtureV5(t *testing.T, kind string) feeExitFixtureV5 {
 	book := feeRecoveryTestRawV5(t, map[string]any{"version": 5, "lane": OwnerFeeLaneV1, "releaseRef": i.ReleaseRef, "releaseEpoch": i.ReleaseEpoch, "symbol": i.Symbol, "bookSequence": f.r.PostBookSequence, "orders": bookRows})
 	if i.Kind != "CANCEL" {
 		i.BookSHA256 = ownerModeDigestV3(book)
+	}
+	if len(prepin) == 1 {
+		prepin[0](&i)
 	}
 	inner, e := EncodeAtomicV3ExitPlan(i)
 	if e != nil {

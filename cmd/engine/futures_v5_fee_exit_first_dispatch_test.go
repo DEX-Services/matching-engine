@@ -59,9 +59,11 @@ func TestFeeExitFirstDispatchV5(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	journal, jpin := engineStockAttemptFixtureV1(t, wallet.OwnerFeeLaneV1, s.Release, s.Symbol, 9)
+	defer journal.Close()
 	leaf, ca, _ := protectedTestTLSPair(t)
 	cert, key := leaf("spiffe://fixture.local/fee-exit/matcher", false)
-	config := wallet.AtomicFeeV5ExitClientConfig{TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fee-exit/wallet", WriterURI: "spiffe://fixture.local/fee-exit/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: "checkpoint", CheckpointSigner: pub(ck), RecoverySignerRef: "recovery", RecoverySigner: pub(rk)}
+	config := wallet.AtomicFeeV5ExitClientConfig{Journal: journal, TLS: wallet.Config{Origin: "https://127.0.0.1:1", ServerName: "127.0.0.1", WalletURI: "spiffe://fixture.local/fee-exit/wallet", WriterURI: "spiffe://fixture.local/fee-exit/matcher", Symbol: s.Symbol, Writer: s.Writer, ServerCAPEM: ca, WriterCertPEM: cert, WriterKeyPEM: key}, ServerSPKISHA256: d, ReleaseRef: s.Release, ReleaseEpoch: 9, CheckpointSignerRef: "checkpoint", CheckpointSigner: pub(ck), RecoverySignerRef: "recovery", RecoverySigner: pub(rk)}
 	c, e := wallet.NewAtomicFeeV5ExitClient(config)
 	if e != nil {
 		t.Fatal(e)
@@ -106,5 +108,14 @@ func TestFeeExitFirstDispatchV5(t *testing.T) {
 	again, e := g.submit(t.Context(), q)
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, q.Plan) || reader.calls != 2 || sends != 1 {
 		t.Fatal("ambiguous retry")
+	}
+	journal.Close()
+	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
+	if e != nil {
+		t.Fatal("actual reopen", e)
+	}
+	defer reopened.Close()
+	if sha, _, ok := reopened.PendingOriginal(); !ok || sha != standardV2PreflightDigest(q.Plan) {
+		t.Fatal("native unknown not retained across reopen")
 	}
 }

@@ -85,7 +85,7 @@ func TestAtomicFeeV5CumulativeTransportOriginalOnly(t *testing.T) {
 		}
 		return atomicV3TestResponse(status, reply), nil
 	})}}
-	v, e := c.SubmitOpenOriginal(t.Context(), l, request)
+	v, e := c.submitOpenOriginalWire(t.Context(), l, request, stockAttemptSyntheticWirePermitV1)
 	if e != nil || calls != 1 || v.PlanSHA256() != outer {
 		t.Fatal("exact native-style provisional original", e)
 	}
@@ -94,7 +94,7 @@ func TestAtomicFeeV5CumulativeTransportOriginalOnly(t *testing.T) {
 		t.Fatal("provisional raw changed")
 	}
 	status = 503
-	v, e = c.SubmitOpenOriginal(t.Context(), l, request)
+	v, e = c.submitOpenOriginalWire(t.Context(), l, request, stockAttemptSyntheticWirePermitV1)
 	if e != ErrUnknown || calls != 2 || v.PlanSHA256() != outer {
 		t.Fatal("ambiguous transport retried or lost identity", e)
 	}
@@ -103,7 +103,7 @@ func TestAtomicFeeV5CumulativeTransportOriginalOnly(t *testing.T) {
 	}
 	other := c.originalLeaseSHA
 	c.originalLeaseSHA = modeFixtureHashV3("c")
-	if _, e = c.SubmitOpenOriginal(t.Context(), l, request); e == nil || calls != 2 {
+	if _, e = c.submitOpenOriginalWire(t.Context(), l, request, stockAttemptSyntheticWirePermitV1); e == nil || calls != 2 {
 		t.Fatal("wrong original lease reached send")
 	}
 	c.originalLeaseSHA = other
