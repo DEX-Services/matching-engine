@@ -64,3 +64,32 @@ necessary for private current Book adoption; an older original is read-only
 history. This is not a fee dispatch or independent signer implementation.
 No live role, configured authority, native transaction or deployment is
 established by the source or synthetic tests.
+
+## Dedicated fee exit original recovery
+
+The separately signed V5 fee exit observation uses
+BITDX_FUTURES_FEE_EXIT_RECOVERY_V1 and the exact original action, effect,
+outer/inner plan, receipt, conservation witness and pre/post/current
+scope heads. Its distinct reader is the native fee exit original role,
+not the opening role. A plain CANCEL has no recipient signing proof or
+postings and returns only the exact three original resting hold components.
+Paired close requires the independently pinned original recipient signer
+and original execution lease; the authentic receipt decision time checks
+its signed recipient preheads, preserving immutable economic terms.
+
+The same-transaction fact arrays contain actual locked and allocated
+native leg rows, custody before/after, cancelled order or current residual
+lot rows, and recipient posting before/after. The verifier matches each
+against the exact signed original receipt and post-image, including
+partial allocated atoms and final stored carry. It matches the separately
+funded clearing custody reference and advanced version in the signed source;
+it does not reconstruct native clearing or custody digests or claim a
+pre-image roster not present in the producer. An explicitly separate
+cumulative parser recognizes native exit-close effects and their exact
+postings, and exit-cancel without postings. Earlier opening recovery and
+planning parser entry points remain strict, fail closed on the cumulative
+exit source, and need a further explicit compatible path before accepting
+new plans after exits. The new exit-only private mirror restores a Book
+only after current immediate-post signed recovery and two matching bounded
+reads; historical original receipts stay read-only. No endpoint or actual
+receiver role, signing service, database execution or live path is mounted.

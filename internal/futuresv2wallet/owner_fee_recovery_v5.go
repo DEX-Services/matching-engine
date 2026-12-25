@@ -180,6 +180,11 @@ func readOwnerFeeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, 
 }
 
 func readOwnerFeeNativeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, srcRaw []byte, requireOriginal bool) (*ownerFeeImagesV5, bool) {
+	return readOwnerFeeNativeImagesModeV5(p, r, bookRaw, srcRaw, requireOriginal, false)
+}
+
+// Only explicit fee-exit current recovery accepts the cumulative exit source.
+func readOwnerFeeNativeImagesModeV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, srcRaw []byte, requireOriginal, allowExit bool) (*ownerFeeImagesV5, bool) {
 	var b ownerFeeRecoveryBookV5
 	var s ownerFeeRecoverySourceV5
 	i := p.Intent
@@ -254,16 +259,19 @@ func readOwnerFeeNativeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, boo
 		return nil, false
 	}
 	effectPlan := map[string]string{}
+	exitEffects := map[string]bool{}
 	originals := map[string]bool{}
 	for _, raw := range s.Effects {
 		var x ownerFeeImageEffectV5
-		if !ownerModeReadObjectV3(raw, &x, "effectId", "kind", "role", "outerPlanSha256", "receiptSha256") || !ownerModeIDsV3(x.EffectID) || !ownerModeDigestsV3(x.OuterPlanSHA256, x.ReceiptSHA256) || outcomes[x.OuterPlanSHA256] == "" || v.effects[x.key()].EffectID != "" || originals[x.ReceiptSHA256] || ((x.Kind == "reserve" || x.Kind == "cancel") && x.Role != "") || (x.Kind == "execute" && x.Role != "MAKER" && x.Role != "TAKER") || (x.Kind != "execute" && x.Kind != "reserve" && x.Kind != "cancel") {
+		if !ownerModeReadObjectV3(raw, &x, "effectId", "kind", "role", "outerPlanSha256", "receiptSha256") || (!ownerModeIDsV3(x.EffectID) && !(allowExit && (x.Kind == "exit-cancel" || x.Kind == "exit-close") && atomicV3ExitID(x.EffectID))) || !ownerModeDigestsV3(x.OuterPlanSHA256, x.ReceiptSHA256) || outcomes[x.OuterPlanSHA256] == "" || v.effects[x.key()].EffectID != "" || originals[x.ReceiptSHA256] || ((x.Kind == "reserve" || x.Kind == "cancel") && x.Role != "") || (x.Kind == "execute" && x.Role != "MAKER" && x.Role != "TAKER") || (x.Kind != "execute" && x.Kind != "reserve" && x.Kind != "cancel" && !(allowExit && (x.Kind == "exit-cancel" || x.Kind == "exit-close") && x.Role == "")) {
 			return nil, false
 		}
-		if old := effectPlan[x.EffectID]; old != "" && old != x.OuterPlanSHA256 {
+		isExit := x.Kind == "exit-cancel" || x.Kind == "exit-close"
+		if old := effectPlan[x.EffectID]; old != "" && (old != x.OuterPlanSHA256 || isExit || exitEffects[x.EffectID]) {
 			return nil, false
 		}
 		effectPlan[x.EffectID] = x.OuterPlanSHA256
+		exitEffects[x.EffectID] = isExit
 		originals[x.ReceiptSHA256] = true
 		v.effects[x.key()] = x
 		if x.OuterPlanSHA256 == r.OuterPlanSHA256 {
@@ -272,7 +280,7 @@ func readOwnerFeeNativeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, boo
 	}
 	for _, raw := range s.FeePostings {
 		var x ownerFeeImagePostingV5
-		if !ownerModeReadObjectV3(raw, &x, "effectId", "role", "kind", "recipientId", "custodyRef", "creditRaw", "versionAfter", "outerPlanSha256", "postingSha256") || !ownerModeIDsV3(x.EffectID, x.RecipientID, x.CustodyRef) || !ownerModeDigestsV3(x.OuterPlanSHA256, x.PostingSHA256) || outcomes[x.OuterPlanSHA256] == "" || (x.Role != "MAKER" && x.Role != "TAKER") || (x.Kind != "REFERRAL" && x.Kind != "TREASURY") || x.CreditRaw < 0 || x.VersionAfter < 1 || v.postings[x.key()].EffectID != "" || originals[x.PostingSHA256] || v.effects[(ownerFeeImageEffectV5{EffectID: x.EffectID, Kind: "execute", Role: x.Role}).key()].OuterPlanSHA256 != x.OuterPlanSHA256 {
+		if !ownerModeReadObjectV3(raw, &x, "effectId", "role", "kind", "recipientId", "custodyRef", "creditRaw", "versionAfter", "outerPlanSha256", "postingSha256") || (!ownerModeIDsV3(x.EffectID) && !(allowExit && atomicV3ExitID(x.EffectID) && exitEffects[x.EffectID])) || !ownerModeIDsV3(x.RecipientID, x.CustodyRef) || !ownerModeDigestsV3(x.OuterPlanSHA256, x.PostingSHA256) || outcomes[x.OuterPlanSHA256] == "" || (x.Role != "MAKER" && x.Role != "TAKER") || (x.Kind != "REFERRAL" && x.Kind != "TREASURY") || x.CreditRaw < 0 || x.VersionAfter < 1 || v.postings[x.key()].EffectID != "" || originals[x.PostingSHA256] || (v.effects[(ownerFeeImageEffectV5{EffectID: x.EffectID, Kind: "execute", Role: x.Role}).key()].OuterPlanSHA256 != x.OuterPlanSHA256 && !(allowExit && v.effects[(ownerFeeImageEffectV5{EffectID: x.EffectID, Kind: "exit-close"}).key()].OuterPlanSHA256 == x.OuterPlanSHA256)) {
 			return nil, false
 		}
 		recipient, ok := v.recipients[i.Symbol+"\x00"+x.RecipientID]
