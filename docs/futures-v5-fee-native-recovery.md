@@ -124,3 +124,36 @@ fixtures exercise the path and exact wire without a socket or native role.
 No actual signer, deployed binding, SQL execution, funds or orders are
 established. This does not supply fee-exit transport or historical-release
 transport; these retain separately protected role-specific contracts.
+
+## Dedicated fee V5 exit transport and first dispatch
+
+The fee-exit client uses only the three fixed dedicated exit paths from
+the backend exit transport contract. Current cancellation has no recipient
+or mark proof. Paired whole, partial and final close requires a separately
+configured original recipient signer and execution lease commitment, plus
+the original immutable terms and actual signed current posting-recipient
+proof. The current recovery lease is never substituted for the original.
+The cancel-only client cannot read or observe a close. No path falls back
+to an opening, zero-fee, BI2X or legacy executor.
+
+A first-dispatch lane owns independently configured owner, policy, and
+(close only) match/clearing signer pins. It verifies the exact inner and
+outer approval signatures and separately signed current checkpoint before
+reading. Both bounded current reads must bind the same cumulative V5
+source and Book bytes, exact original order version and three held buckets
+for cancellation, or the actual current residual lot quantity, stored
+entry basis, risk/position fee, custody and clearing head for a close.
+The close recipient heads must exactly match the signed current proof.
+The private Book projection is restored/read back only for verification.
+No current balance or clearing funding is inferred from a custody digest;
+native independent custody/clearing authorization and same-transaction
+checks remain mandatory.
+
+One attempted dispatch consumes the lane, even if no valid response arrives.
+The immutable original plan and any provisional exact receipt remain pending.
+Only independently signed original/current observation followed by two exact
+native original rereads can return a new private current Book. A historical
+receipt cannot be adopted as current and cannot authorize another send.
+
+These are source-only protected consumers, not live registration or proof of
+a deployed role. Synthetic tests use no socket, actual funds, or native DB.
