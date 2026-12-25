@@ -149,3 +149,46 @@ initial proof are refused. The synthetic read-only transport checks the
 fixed no-header request without a network socket. This does not certify
 native SQL execution, current available clearing funds, live settlement,
 handback or retirement. Native hard installation stops remain in place.
+
+### Fixed complete V7 incident observation
+
+The exact backend `621117d` native incident projection now has a concrete
+matcher client and independently pinned original review. The independent
+read-only TLS principal is distinct from the native writer and the
+server key; the route `/internal/v7/futures/risk/incident/original` has
+one fixed incident and current admitted scope, not a caller-selected
+effect. No writer/lease-token headers are sent. Two identical bounded
+responses must agree with the independently authenticated original read
+proof, exact scope, complete ordered all-nine (or BI2X singleton) current
+checkpoint manifest/signature proof roster, original head and complete
+native receipt chain. The native response includes raw current target
+source/Book and all-scope current signed heads, not raw other-symbol
+Books. No other-symbol Book contents or executable V7 signature domains
+are fabricated.
+
+The stronger consumer binds each actual original settlement approval,
+paired/operation or reserve coverage plan, composition and checkpoint
+roster, same-XID witness, original target source/Book and outbox. It
+correlates all-scope source/Book/dispatch progression, exact actual native
+receipt ledger and current independently verified head. Ordinary funded
+and balanced paired originals reuse the existing atom/conservation
+validators and actual cash/lot source fact digests. An independently
+verified deferred original must match the identical supplemental native
+receipt, full original plan/proof/source/funded component and timing
+posting digest, rather than accepting a thin original or calculated
+credit. The actual immutable terminal matching original is checked
+against the prior independently verified funded/deferred receipts,
+then the actual reserve/coverage and any actual disbursements are
+checked against the exact original coverage and recipient source rows,
+including any separately verified same-XID own-claim credit tail.
+
+The focused synthetic complete incident contains the actual-shaped
+original L10/D2/C5 deferred pair, separate actual committed zero-effect
+terminal matching marker, then actual reserve coverage of 2 and exact
+clearing collection 2. The same original beneficiary3+clearing5 claims
+remain identified; outstanding changes from 8 to 6. The current proof
+cannot turn a historical receipt, unresolved liability or local Book
+into a new execution authorization, spendable balance, retirement or
+handback proof. These source and synthetic tests establish neither the
+actual independent V7 signer/issuer provisioning nor native execution,
+production activation, full QA or publication delivery.

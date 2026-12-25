@@ -12,13 +12,6 @@ import (
 // Exact fixed native reader projections from the independently committed
 // deferred V7 source. They return actual stored originals and native key
 // DIGESTS, not an authority issuer or a generic wallet lookup.
-type RiskNativePayableOriginalReadV7 struct {
-	PayableRef                                                                                                                   string
-	OriginalBytes, PayablePlanBytes, PayableKey, PayableSignature, BeneficiaryConsentBytes, BeneficiaryKey, BeneficiarySignature []byte
-	CurrentTotalRaw, CurrentPaidRaw, CurrentOutstandingRaw                                                                       string
-	CurrentRevision                                                                                                              int64
-	OriginalReceiptDigest, SourceWitnessDigest                                                                                   []byte
-}
 type RiskNativePayableOriginalPinV7 struct {
 	OriginalSHA256, PayablePlanSHA256, PayableKeySHA256, PayableSignatureSHA256, BeneficiaryConsentSHA256, BeneficiaryKeySHA256, BeneficiarySignatureSHA256 string
 	OriginalReceiptSHA256, SourceWitnessSHA256, IndependentReadProofSHA256                                                                                  string
@@ -139,9 +132,6 @@ func riskNativePayableOriginalV7(x RiskNativePayableOriginalReadV7, p RiskNative
 // Exact nine-column native disbursement reader. The allocation, coverage,
 // sink debit and original recipient posting bytes are retained once per
 // actual effect; the native reader repeats the first three on each row.
-type RiskNativePayableDisbursementReadV7 struct {
-	AllocationOriginal, AllocationKey, AllocationSignature, CoverageOriginal, SinkDebitOriginal, BeneficiaryPostingOriginal, ClearingCollectionOriginal, ReceiptDigest, SourceWitnessDigest []byte
-}
 type RiskNativePayableDisbursementPinV7 struct {
 	AllocationSHA256, AllocationKeySHA256, AllocationSignatureSHA256, CoverageSHA256, SinkDebitSHA256, PostingSHA256, ClearingCollectionSHA256, ReceiptSHA256, SourceWitnessSHA256, IndependentReadProofSHA256, SameXIDProofSHA256 string
 }

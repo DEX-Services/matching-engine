@@ -11,11 +11,6 @@ import (
 // ABI, not a new endpoint. The reader is hard-stopped in native source.
 // Every pin must come from independent actual source/signature verification;
 // a calculated digest is not evidence of a committed physical effect.
-type RiskNativeFundedReadV7 struct {
-	OriginalBytes, FundedPlanBytes                                                                                                                                      []byte
-	FundedPlanSigner                                                                                                                                                    string
-	FundedPlanKey, FundedPlanSignature, WillingConsentBytes, WillingConsentKey, WillingConsentSignature, TimingPostingBytes, OriginalReceiptDigest, SourceWitnessDigest []byte
-}
 type RiskNativeFundedReadPinV7 struct {
 	OriginalSHA256, FundedPlanSHA256, FundedPlanSigner, FundedPlanKeySHA256, FundedPlanSignatureSHA256, WillingConsentSHA256, WillingConsentKeySHA256, WillingConsentSignatureSHA256, TimingPostingSHA256, OriginalReceiptSHA256, SourceWitnessSHA256, IndependentReadProofSHA256, ClearingFundingSHA256, ClearingFundingRef, ClearingFundedRaw, OppositeFeePolicySHA256 string
 }
@@ -113,6 +108,18 @@ func VerifyRiskNativeFundedOriginalV7(start []byte, entries []RiskNativeEffectIn
 	}
 	if _, e := VerifyRiskNativeIncidentLedgerV1(start, entries, ledger); e != nil {
 		return z, e
+	}
+	return verifyRiskNativeFundedOwnedV7(start, entries, index, raw, pin)
+}
+
+// Caller has already owned and independently verified the full original
+// ledger once. The composite reader avoids repeating that entire replay
+// for every funded original; all original per-leg/source checks remain.
+func verifyRiskNativeFundedOwnedV7(start []byte, entries []RiskNativeEffectInputV1, index int, raw RiskNativeFundedReadV7, pin RiskNativeFundedReadPinV7) (RiskNativeVerifiedFundedOriginalV7, error) {
+	var z RiskNativeVerifiedFundedOriginalV7
+	fail := ErrRiskFundedSettlementV1
+	if index < 0 || index >= len(entries) || !riskFundedOriginalBoundsV7(raw) || !ownerModeDigestsV3(pin.OriginalSHA256, pin.FundedPlanSHA256, pin.FundedPlanKeySHA256, pin.FundedPlanSignatureSHA256, pin.TimingPostingSHA256, pin.OriginalReceiptSHA256, pin.SourceWitnessSHA256, pin.IndependentReadProofSHA256, pin.ClearingFundingSHA256) || !ownerModeIDsV3(pin.FundedPlanSigner, pin.ClearingFundingRef) {
+		return z, fail
 	}
 	x := entries[index]
 	raw.OriginalBytes, raw.FundedPlanBytes, raw.FundedPlanKey, raw.FundedPlanSignature = bytes.Clone(raw.OriginalBytes), bytes.Clone(raw.FundedPlanBytes), bytes.Clone(raw.FundedPlanKey), bytes.Clone(raw.FundedPlanSignature)
@@ -256,11 +263,6 @@ func ReviewRiskNativeMatcherTerminalV7(raw, priorRoster, start []byte, entries [
 // supplied here. Independent configured marker/terminal keys and actual
 // signature/source proofs must already have been verified by the reader's
 // protected trust boundary (the SQL stores key hashes, not new keys).
-type RiskNativeTerminalOriginalReadV7 struct {
-	MarkerOriginal, MarkerPlan, MarkerKey, MarkerSignature, TerminalProof                                            []byte
-	TerminalSignerRef                                                                                                string
-	TerminalKey, TerminalSignature, MatchingOriginal, AttemptRoster, PriorRoster, ReceiptDigest, SourceWitnessDigest []byte
-}
 type RiskNativeTerminalOriginalPinV7 struct {
 	MarkerOriginalSHA256, MarkerKeySHA256, MarkerSignatureSHA256, TerminalSignerRef, TerminalKeySHA256, TerminalSignatureSHA256, ReceiptSHA256, SourceWitnessSHA256, CurrentDebtorSHA256, IndependentReadProofSHA256 string
 }

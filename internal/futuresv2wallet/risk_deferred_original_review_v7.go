@@ -20,13 +20,15 @@ type RiskDeferredOriginalReviewPinV7 struct {
 	OriginalReadSHA256, IndependentOriginalReadProofSHA256, IndependentCurrentRecoveryProofSHA256, CurrentLedgerProofSHA256, IndependentClearingFundingProofSHA256 string
 	Funded, Willing, Paired, Payable, Beneficiary, Settlement, Composition                                                                                         RiskDeferredOriginalApprovalPinV7
 	PairedPrice                                                                                                                                                    RiskPairedPinV2
-	CompositionCheckpointRosterSHA256, CompositionCheckpointRosterProofSHA256                                                                                      string
+	CompositionCheckpointRosterSHA256, CompositionCheckpointRosterProofSHA256, NamespaceSHA256                                                                     string
+	NamespaceRef                                                                                                                                                   string
 	ClearingFundingRef, ClearingFundingSHA256, ClearingCustodySourceSHA256, ClearingFundingApprovalRef, ClearingFundedRaw                                          string
 }
 type RiskNativeVerifiedDeferredOriginalV7 struct {
 	scope                                 RiskNativeScopeV1
 	effect, receipt, facts, witness, read string
 	beneficiaryClaim, clearingClaim       string
+	fundedSHA, timingSHA, sharedSHA       string
 	atoms                                 RiskDeferredShortfallAtomsV1
 	valid                                 bool
 }
@@ -79,6 +81,37 @@ type riskDeferredCompositionApprovalV7 struct {
 	EffectID, PairedPlanSHA256, CheckpointRosterSHA256, CheckpointRosterProofSHA256, PublicationRef, PublicationSHA256, NamespaceRef, NamespaceSHA256 string
 	ExpiresMS                                                                                                                                         int64
 }
+type riskIncidentFundedCompositionApprovalV8 struct {
+	Version                                                                                                                                                                int
+	EffectID, OperationPlanSHA256, FundedPlanSHA256, CheckpointRosterSHA256, CheckpointRosterProofSHA256, PublicationRef, PublicationSHA256, NamespaceRef, NamespaceSHA256 string
+	ExpiresMS                                                                                                                                                              int64
+}
+type riskIncidentMarkerCompositionApprovalV9 struct {
+	Version                                                                                                                                                                        int
+	EffectID, MarkerPlanSHA256, TerminalMatchingProofSHA256, CheckpointRosterSHA256, CheckpointRosterProofSHA256, PublicationRef, PublicationSHA256, NamespaceRef, NamespaceSHA256 string
+	ExpiresMS                                                                                                                                                                      int64
+}
+
+// Native per-operation closed composition schemas. Never interpret a funded
+// V8 or terminal V9 original as a balanced paired V7 admission.
+func riskIncidentCompositionClosedV7(raw []byte, version int, effect, operation, extra, roster, rosterProof, publication, namespace, namespaceSHA string, decisionMS int64) bool {
+	match := func(v int, id, op, add, rs, rp, pub, pubSHA, ns, nsSHA string, expires int64) bool {
+		return v == version && id == effect && op == operation && add == extra && rs == roster && rp == rosterProof && pub == publication && ns == namespace && nsSHA == namespaceSHA && ownerModeIDsV3(pub, ns) && ownerModeDigestsV3(pubSHA, nsSHA) && expires > decisionMS
+	}
+	switch version {
+	case 7:
+		var q riskDeferredCompositionApprovalV7
+		return riskNativeExactReadV7(raw, &q, 32768, "Version", "EffectID", "PairedPlanSHA256", "CheckpointRosterSHA256", "CheckpointRosterProofSHA256", "PublicationRef", "PublicationSHA256", "NamespaceRef", "NamespaceSHA256", "ExpiresMS") && match(q.Version, q.EffectID, q.PairedPlanSHA256, "", q.CheckpointRosterSHA256, q.CheckpointRosterProofSHA256, q.PublicationRef, q.PublicationSHA256, q.NamespaceRef, q.NamespaceSHA256, q.ExpiresMS)
+	case 8:
+		var q riskIncidentFundedCompositionApprovalV8
+		return riskNativeExactReadV7(raw, &q, 32768, "Version", "EffectID", "OperationPlanSHA256", "FundedPlanSHA256", "CheckpointRosterSHA256", "CheckpointRosterProofSHA256", "PublicationRef", "PublicationSHA256", "NamespaceRef", "NamespaceSHA256", "ExpiresMS") && match(q.Version, q.EffectID, q.OperationPlanSHA256, q.FundedPlanSHA256, q.CheckpointRosterSHA256, q.CheckpointRosterProofSHA256, q.PublicationRef, q.PublicationSHA256, q.NamespaceRef, q.NamespaceSHA256, q.ExpiresMS)
+	case 9:
+		var q riskIncidentMarkerCompositionApprovalV9
+		return riskNativeExactReadV7(raw, &q, 32768, "Version", "EffectID", "MarkerPlanSHA256", "TerminalMatchingProofSHA256", "CheckpointRosterSHA256", "CheckpointRosterProofSHA256", "PublicationRef", "PublicationSHA256", "NamespaceRef", "NamespaceSHA256", "ExpiresMS") && match(q.Version, q.EffectID, q.MarkerPlanSHA256, q.TerminalMatchingProofSHA256, q.CheckpointRosterSHA256, q.CheckpointRosterProofSHA256, q.PublicationRef, q.PublicationSHA256, q.NamespaceRef, q.NamespaceSHA256, q.ExpiresMS)
+	}
+	return false
+}
+
 type riskDeferredCheckpointRosterV7 struct{ Symbol, CheckpointRef, ManifestSHA256 string }
 type riskDeferredWitnessHeadV7 struct {
 	Symbol             string `json:"symbol"`
@@ -239,7 +272,7 @@ func riskDeferredClaimV7(raw []byte, kind string, plan riskPayablePlanReadV7, pl
 func VerifyRiskDeferredOriginalV7(start []byte, entries []RiskNativeEffectInputV1, ledger RiskNativeLedgerPinV1, index int, raw []byte, p RiskDeferredOriginalReviewPinV7) (RiskNativeVerifiedDeferredOriginalV7, error) {
 	var z RiskNativeVerifiedDeferredOriginalV7
 	fail := ErrRiskDeferredPayableV1
-	if index < 0 || index >= len(entries) || len(raw) == 0 || len(raw) > RiskDeferredOriginalReadbackMaxV7 || !p.Scope.Valid() || time.Now().UTC().Unix() >= p.Scope.ExpiresUnix || !ownerModeDigestsV3(p.OriginalReadSHA256, p.IndependentOriginalReadProofSHA256, p.IndependentCurrentRecoveryProofSHA256, p.CurrentLedgerProofSHA256, p.IndependentClearingFundingProofSHA256, p.CompositionCheckpointRosterSHA256, p.CompositionCheckpointRosterProofSHA256, p.ClearingFundingSHA256, p.ClearingCustodySourceSHA256) || !ownerModeIDsV3(p.ClearingFundingRef, p.ClearingFundingApprovalRef) || p.CurrentLedgerProofSHA256 != ledger.CurrentIndependentLedgerProofSHA256 {
+	if index < 0 || index >= len(entries) || len(raw) == 0 || len(raw) > RiskDeferredOriginalReadbackMaxV7 || !p.Scope.Valid() || time.Now().UTC().Unix() >= p.Scope.ExpiresUnix || !ownerModeDigestsV3(p.OriginalReadSHA256, p.IndependentOriginalReadProofSHA256, p.IndependentCurrentRecoveryProofSHA256, p.CurrentLedgerProofSHA256, p.IndependentClearingFundingProofSHA256, p.CompositionCheckpointRosterSHA256, p.CompositionCheckpointRosterProofSHA256, p.NamespaceSHA256, p.ClearingFundingSHA256, p.ClearingCustodySourceSHA256) || !ownerModeIDsV3(p.NamespaceRef, p.ClearingFundingRef, p.ClearingFundingApprovalRef) || p.CurrentLedgerProofSHA256 != ledger.CurrentIndependentLedgerProofSHA256 {
 		return z, fail
 	}
 	raw = bytes.Clone(raw)
@@ -271,9 +304,8 @@ func VerifyRiskDeferredOriginalV7(start []byte, entries []RiskNativeEffectInputV
 	var ev riskDeferredOriginalEventV7
 	var xid riskDeferredXIDV7
 	var witness riskDeferredWitnessV7
-	var composition riskDeferredCompositionApprovalV7
 	var checkpointRoster []riskDeferredCheckpointRosterV7
-	if !rnDecodeV1(x.OriginalReceipt, &r, 32768) || !rnDecodeV1(x.NativeFacts, &f, 65536) || !rnDecodeV1(start, &initial, riskNativeDocV1) || !rnDecodeV1(read.PairedPlanOriginal, &pair, 32768) || !rnDecodeV1(read.FundedPlanOriginal, &funded, 32768) || !rnDecodeV1(read.WillingConsentOriginal, &consent, 16384) || !rnDecodeV1(read.PayablePlanOriginal, &pay, 16384) || !rnDecodeV1(read.BeneficiaryConsentOriginal, &beneficiary, 16384) || !riskNativeExactReadV7(read.FundedOriginal, &comp, 65536, "Debtor", "Eligible", "Willing", "Coverage", "Payables", "ActualTradingLossRaw", "DebtorTradingPaidRaw", "TradingDeficitAddedRaw", "TradingCoveredRaw", "UnpaidFeeAddedRaw", "QuantityRaw", "ExecutionPriceRaw", "ActualPlanDigest", "Timing") || !riskNativeExactReadV7(read.TimingPostingOriginal, &t, 16384, "Version", "EffectID", "Lane", "ReleaseRef", "ReleaseEpoch", "Symbol", "ClearingOwner", "CustodyRef", "FundingRef", "FundingSHA256", "ApprovalSHA256", "BeforeVersion", "AfterVersion", "BeforeSHA256", "AfterSHA256", "ActualLossRaw", "ActualPaidRaw", "GrossOppositeProfitRaw", "ActualOppositeCreditRaw", "DeferredPayableRaw", "BeneficiaryPayableRaw", "ClearingReceivableRaw", "ClearingActualCreditRaw", "OrdinaryTimingGapRaw", "ActualClearingNetRaw", "PrincipalBeforeRaw", "PrincipalAfterRaw", "SurplusBeforeRaw", "SurplusAfterRaw", "NativeTxID") || !rnDecodeV1(read.OutboxOriginal, &ev, 16384) || !rnDecodeV1(read.SameXidWitnessOriginal, &xid, 8192) || !riskNativeExactReadV7(read.SourceWitnessOriginal, &witness, 65536, "version", "effectId", "incidentId", "lane", "releaseRef", "releaseEpoch", "nativeTxID", "heads") || !riskNativeExactReadV7(read.CompositionApprovalOriginal, &composition, 32768, "Version", "EffectID", "PairedPlanSHA256", "CheckpointRosterSHA256", "CheckpointRosterProofSHA256", "PublicationRef", "PublicationSHA256", "NamespaceRef", "NamespaceSHA256", "ExpiresMS") || !rnDecodeV1(read.CompositionCheckpointRosterOriginal, &checkpointRoster, 65536) {
+	if !rnDecodeV1(x.OriginalReceipt, &r, 32768) || !rnDecodeV1(x.NativeFacts, &f, 65536) || !rnDecodeV1(start, &initial, riskNativeDocV1) || !rnDecodeV1(read.PairedPlanOriginal, &pair, 32768) || !rnDecodeV1(read.FundedPlanOriginal, &funded, 32768) || !rnDecodeV1(read.WillingConsentOriginal, &consent, 16384) || !rnDecodeV1(read.PayablePlanOriginal, &pay, 16384) || !rnDecodeV1(read.BeneficiaryConsentOriginal, &beneficiary, 16384) || !riskNativeExactReadV7(read.FundedOriginal, &comp, 65536, "Debtor", "Eligible", "Willing", "Coverage", "Payables", "ActualTradingLossRaw", "DebtorTradingPaidRaw", "TradingDeficitAddedRaw", "TradingCoveredRaw", "UnpaidFeeAddedRaw", "QuantityRaw", "ExecutionPriceRaw", "ActualPlanDigest", "Timing") || !riskNativeExactReadV7(read.TimingPostingOriginal, &t, 16384, "Version", "EffectID", "Lane", "ReleaseRef", "ReleaseEpoch", "Symbol", "ClearingOwner", "CustodyRef", "FundingRef", "FundingSHA256", "ApprovalSHA256", "BeforeVersion", "AfterVersion", "BeforeSHA256", "AfterSHA256", "ActualLossRaw", "ActualPaidRaw", "GrossOppositeProfitRaw", "ActualOppositeCreditRaw", "DeferredPayableRaw", "BeneficiaryPayableRaw", "ClearingReceivableRaw", "ClearingActualCreditRaw", "OrdinaryTimingGapRaw", "ActualClearingNetRaw", "PrincipalBeforeRaw", "PrincipalAfterRaw", "SurplusBeforeRaw", "SurplusAfterRaw", "NativeTxID") || !rnDecodeV1(read.OutboxOriginal, &ev, 16384) || !rnDecodeV1(read.SameXidWitnessOriginal, &xid, 8192) || !riskNativeExactReadV7(read.SourceWitnessOriginal, &witness, 65536, "version", "effectId", "incidentId", "lane", "releaseRef", "releaseEpoch", "nativeTxID", "heads") || !rnDecodeV1(read.CompositionCheckpointRosterOriginal, &checkpointRoster, 65536) {
 		return z, fail
 	}
 	s := r.Scope
@@ -355,7 +387,7 @@ func VerifyRiskDeferredOriginalV7(start []byte, entries []RiskNativeEffectInputV
 	if s.Lane == "STOCK_NINE" {
 		expected = 9
 	}
-	if len(witness.Heads) != expected || len(checkpointRoster) != expected || composition.Version != 7 || composition.EffectID != r.EffectID || composition.PairedPlanSHA256 != p.Paired.OriginalSHA256 || composition.CheckpointRosterSHA256 != p.CompositionCheckpointRosterSHA256 || composition.CheckpointRosterProofSHA256 != p.CompositionCheckpointRosterProofSHA256 || composition.PublicationRef != ev.GrantRef || !ownerModeIDsV3(composition.PublicationRef, composition.NamespaceRef) || !ownerModeDigestsV3(composition.PublicationSHA256, composition.NamespaceSHA256) || composition.ExpiresMS <= r.DecisionMS {
+	if len(witness.Heads) != expected || len(checkpointRoster) != expected || !riskIncidentCompositionClosedV7(read.CompositionApprovalOriginal, 8, r.EffectID, p.Paired.OriginalSHA256, p.Funded.OriginalSHA256, p.CompositionCheckpointRosterSHA256, p.CompositionCheckpointRosterProofSHA256, ev.GrantRef, p.NamespaceRef, p.NamespaceSHA256, r.DecisionMS) {
 		return z, fail
 	}
 	var head riskDeferredWitnessHeadV7
@@ -415,6 +447,7 @@ func VerifyRiskDeferredOriginalV7(start []byte, entries []RiskNativeEffectInputV
 	if time.Now().UTC().Unix() >= p.Scope.ExpiresUnix {
 		return RiskNativeVerifiedDeferredOriginalV7{}, fail
 	}
+	z.fundedSHA, z.timingSHA, z.sharedSHA = ownerModeDigestV3(read.FundedOriginal), ownerModeDigestV3(read.TimingPostingOriginal), riskIncidentSharedDeferredSHA7(read)
 	z.scope, z.effect, z.receipt, z.facts, z.witness, z.read, z.atoms, z.valid = s, r.EffectID, x.Pin.OriginalReceiptSHA256, x.Pin.NativeFactsSHA256, x.Pin.SameXIDWitnessSHA256, p.OriginalReadSHA256, split, true
 	return z, nil
 }
