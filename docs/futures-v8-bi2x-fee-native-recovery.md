@@ -45,3 +45,42 @@ may construct a private resting Book; later independently authenticated
 original replay remains read-only. No order execution, new mark, signer,
 native role provisioning, mounted endpoint, fee or funding authority,
 rollback claim, migration or live deployment is created by this source.
+
+## Fresh first-dispatch seam
+
+A distinct current prestate reader supplies the current complete source
+and Book under the dedicated native V8 read-only role. It does not obtain
+a previous outcome or reuse the historical post-image as a new prestate.
+The actual raw V8 prestate must match the separately approved current V8
+checkpoint and the final, independently signed original plan and proof.
+The matcher checks exact current owner and maker custodial versions,
+immutable maker fee terms, effect and order identity absence in this V8
+source, current exit lot/three-hold cancellation state and the independent
+current recipient heads. Physical funding admission, full global identity
+fences, independently active current native policy rows and the actual
+approved native atomic execution remain native prerequisites, not claims
+made by a consistent matcher snapshot.
+
+Price-sensitive plans claim the same actual one-use standing BI2X reader
+sample and its original exact reader lease before dispatch. Safety cancel
+is mark-free. Two bounded, identical current prestate reads are each
+projected into a private no-settlement Book and checked through the actual
+price/FIFO preview (opening), exact cancellation target (cancel) or
+verified residual lots (close). The original full proof is reverified
+immediately before the attempt at the actual millisecond clock. The
+local attempt is consumed before calling the separately injected native
+executor, regardless of missing or invalid acknowledgement. No new Book
+mutation occurs and no unsigned original is success. A valid provisional
+original contributes only its digest; independently signed original/current
+recovery still requires two exact original reads before private current
+adoption. Historical replay cannot restore a current Book.
+
+The injected native roles are typed source capabilities, not mounted
+routes or grants. The in-process attempt latch is not a durable
+cross-restart dispatch journal. Actual protected orchestration must retain
+the immutable admitted original plan, full proof, independently
+authenticated original verification time and unresolved attempt identity;
+it must recover the original instead of automatically starting another
+attempt after a restart. Native exact source/head/global identities and
+original atomic receipt retention remain the real effect fence. No
+fallback to V4, stock, V1, generic reader or inferred consent is allowed.
