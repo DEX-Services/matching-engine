@@ -54,6 +54,7 @@ func TestHistoricalReleaseRecoveryExactOriginalAndCurrentV1(t *testing.T) {
 			}
 			custody := []ownerModeRecoveryCustodyV3{{p.OwnerID, p.CustodyRef, p.CustodyVersion + 1, receipt.CustodySHA256After}, {survivor.Account, survivor.CustodyRef, survivor.CustodyVersion, survivor.CustodySHA256}}
 			lot := map[string]any{"id": "prior-trade:LONG", "account": p.OwnerID, "side": "LONG", "qtyRaw": 1, "entryPriceRaw": 100, "entryNotionalRaw": 1, "riskRaw": 1, "feeRaw": 0, "version": 1, "originOrderId": p.OrderID}
+			cumulative := false
 			build := func(historical bool, missingEvent bool) (HistoricalReleaseRecoveryPinV1, []byte, []byte, []byte) {
 				b := feeRecoveryTestRawV5(t, book)
 				bh := d(string(b))
@@ -83,6 +84,15 @@ func TestHistoricalReleaseRecoveryExactOriginalAndCurrentV1(t *testing.T) {
 						events = append(events, ownerModeRecoveryEventV3{ph, d("cancel event")})
 					}
 					src["outbox"] = events
+				}
+				if cumulative {
+					q, r := d("prior fee exit plan"), d("prior fee exit receipt")
+					head := ownerFeeImageRecipientV5{Symbol: p.Symbol, RecipientID: "prior-fee", CustodyRef: "fee-recipient-custody", ApprovalRef: "fee-recipient-approval", ApprovalSHA256: d("prior fee approval"), CreditedRaw: "100", Version: 2, CustodySHA256: d("actual recipient head")}
+					src["feeRecipients"] = []ownerFeeImageRecipientV5{head}
+					src["feePostings"] = []ownerFeeImagePostingV5{{EffectID: "exit-prior", Role: "MAKER", Kind: "TREASURY", RecipientID: head.RecipientID, CustodyRef: head.CustodyRef, CreditRaw: 1, VersionAfter: 2, OuterPlanSHA256: q, PostingSHA256: d("prior fee posting")}}
+					src["effects"] = append(src["effects"].([]ownerFeeImageEffectV5), ownerFeeImageEffectV5{EffectID: "exit-prior", Kind: "exit-close", OuterPlanSHA256: q, ReceiptSHA256: r})
+					src["outcomes"] = append(src["outcomes"].([]ownerFeeImageOutcomeV5), ownerFeeImageOutcomeV5{q, r})
+					src["outbox"] = append(src["outbox"].([]ownerFeeImageEventV5), ownerFeeImageEventV5{q, d("prior exit event")})
 				}
 				source := feeRecoveryTestRawV5(t, src)
 				sh := d(string(source))
@@ -143,6 +153,32 @@ func TestHistoricalReleaseRecoveryExactOriginalAndCurrentV1(t *testing.T) {
 			corrupted.OwnerSignature[0] ^= 1
 			if _, e := VerifyHistoricalReleaseRecoveryV1(pin, originalPin, corrupted, plan, r, m, sig, 120); e == nil {
 				t.Fatal("bad historical original consent")
+			}
+			if lane == OwnerFeeLaneV1 {
+				cumulative = true
+				pin, r, m, sig = build(false, false)
+				if _, e := VerifyHistoricalReleaseRecoveryV1(pin, originalPin, proof, plan, r, m, sig, 120); e == nil {
+					t.Fatal("old historical fee source widened")
+				}
+				v, e := VerifyHistoricalReleaseFeeCumulativeRecoveryV1(pin, originalPin, proof, plan, r, m, sig, 120)
+				if e != nil {
+					t.Fatal("explicit cumulative fee cleanup", e)
+				}
+				if _, rows, ok := v.CurrentReleaseBook(); !ok || len(rows) != 1 || rows[0].ID != survivor.ID {
+					t.Fatal("current fee cleanup")
+				}
+				pin, r, m, sig = build(true, false)
+				v, e = VerifyHistoricalReleaseFeeCumulativeRecoveryV1(pin, originalPin, proof, plan, r, m, sig, 120)
+				if e != nil {
+					t.Fatal("historical cumulative original", e)
+				}
+				if _, _, ok := v.CurrentReleaseBook(); ok {
+					t.Fatal("old fee cleanup adopted")
+				}
+			} else {
+				if _, e := VerifyHistoricalReleaseFeeCumulativeRecoveryV1(pin, originalPin, proof, plan, r, m, sig, 120); e == nil {
+					t.Fatal("cumulative scope not fee-only")
+				}
 			}
 		})
 	}

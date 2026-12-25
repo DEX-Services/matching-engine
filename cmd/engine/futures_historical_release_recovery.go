@@ -34,6 +34,7 @@ type standardHistoricalReleaseRecoveryAttempt struct {
 	originalProof             wallet.HistoricalReleaseProofV1
 	plan, manifest, signature []byte
 	digest                    string
+	cumulative                bool
 }
 
 func newStandardHistoricalReleaseRecoveryAttempt(b standardHistoricalReleaseBinding, p wallet.HistoricalReleaseRecoveryPinV1, originalPin wallet.HistoricalReleasePinV1, originalProof wallet.HistoricalReleaseProofV1, plan, manifest, signature []byte) (*standardHistoricalReleaseRecoveryAttempt, error) {
@@ -51,7 +52,18 @@ func newStandardHistoricalReleaseRecoveryAttempt(b standardHistoricalReleaseBind
 	if _, e = wallet.VerifyHistoricalReleasePlanV1(plan, originalProof, originalPin, decoded.ObservedUnix); e != nil {
 		return nil, errV2LaneAuthority
 	}
-	return &standardHistoricalReleaseRecoveryAttempt{b, p, originalPin, originalProof, plan, manifest, signature, standardV2PreflightDigest(plan)}, nil
+	return &standardHistoricalReleaseRecoveryAttempt{binding: b, pin: p, originalPin: originalPin, originalProof: originalProof, plan: plan, manifest: manifest, signature: signature, digest: standardV2PreflightDigest(plan)}, nil
+}
+func newStandardHistoricalReleaseFeeCumulativeAttempt(b standardHistoricalReleaseBinding, p wallet.HistoricalReleaseRecoveryPinV1, originalPin wallet.HistoricalReleasePinV1, originalProof wallet.HistoricalReleaseProofV1, plan, manifest, signature []byte) (*standardHistoricalReleaseRecoveryAttempt, error) {
+	if p.Lane != wallet.OwnerFeeLaneV1 || originalPin.Lane != wallet.OwnerFeeLaneV1 {
+		return nil, errV2LaneAuthority
+	}
+	a, e := newStandardHistoricalReleaseRecoveryAttempt(b, p, originalPin, originalProof, plan, manifest, signature)
+	if e != nil {
+		return nil, e
+	}
+	a.cumulative = true
+	return a, nil
 }
 func (a *standardHistoricalReleaseRecoveryAttempt) stillFresh(ctx context.Context, v wallet.HistoricalReleaseVerifiedRecoveryV1) bool {
 	expires, ok := v.ObservationExpiresUnix()
@@ -76,7 +88,12 @@ func (a *standardHistoricalReleaseRecoveryAttempt) read(ctx context.Context) (wa
 		return zero, nil, wallet.ErrUnknown
 	}
 	raw = bytes.Clone(raw)
-	v, e := wallet.VerifyHistoricalReleaseRecoveryV1(a.pin, a.originalPin, a.originalProof, a.plan, raw, a.manifest, a.signature, time.Now().Unix())
+	var v wallet.HistoricalReleaseVerifiedRecoveryV1
+	if a.cumulative {
+		v, e = wallet.VerifyHistoricalReleaseFeeCumulativeRecoveryV1(a.pin, a.originalPin, a.originalProof, a.plan, raw, a.manifest, a.signature, time.Now().Unix())
+	} else {
+		v, e = wallet.VerifyHistoricalReleaseRecoveryV1(a.pin, a.originalPin, a.originalProof, a.plan, raw, a.manifest, a.signature, time.Now().Unix())
+	}
 	if e != nil || !a.stillFresh(checked, v) {
 		return zero, nil, wallet.ErrUnknown
 	}

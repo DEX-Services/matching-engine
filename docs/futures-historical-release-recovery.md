@@ -54,3 +54,37 @@ current lease and expired/invalid signer, historical no-adoption and
 actual private cleanup Book readback on two exact role reads. This
 is unmounted source; no actual recipient, database migration, role,
 signer, real order, money movement or deployment is verified.
+
+## Dedicated protected client and one-use release action
+
+The exact private cancellation, original and signed observation wire is
+shared with the dedicated backend historical release-only role. The client
+requires a fixed private IPv4 origin, TLS peer identity and SPKI pin, and
+independently configured original owner/order/action, original release-only
+approval and current release-only role. Original and current role keys may
+repeat only the same exact release or checkpoint role identity; recovery
+and owner cannot substitute those roles. Recovery-only configuration cannot
+execute, even when an expired original approval is valid for history.
+
+The exact original plan and its owner, release and checkpoint signatures
+are sealed before a possible attempt. A fresh cancellation can send only
+under its still-current independently admitted original lease and expiry;
+any attempted send or already verified original decision consumes this
+local one-use gate. A provisional result remains unresolved. The current
+signed recovery request separately includes independently co-signed current
+release-only source and Book checkpoint under the configured current lease.
+The original native read route receives the exact bound canonical original
+plan; it is not a generic lookup by arbitrary digest. Independent signed
+original verification and two exact current native rereads are necessary for
+the private current release-cleanup Book. History remains original receipt
+only. No release cleanup view may enter the trading or opening lane.
+
+The separate explicit fee cumulative variant accepts the actual V5 source
+including earlier ordinary fee exit effects and postings. It still requires
+no fee, revenue or posting for the historical release-only cancellation,
+exact original three hold buckets and original immutable fee terms, and
+actual current proof. The prior stock/BI2X/fee historical entry point is
+unchanged and strict; the backend must explicitly choose the same cumulative
+fee verifier. No current signer, actual native role, endpoint or production
+configuration is provided by this source. Focused synthetic tests use
+in-memory transport and no native execution.

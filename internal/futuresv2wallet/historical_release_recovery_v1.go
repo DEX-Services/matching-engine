@@ -127,6 +127,19 @@ func validHistoricalRecoveryPinV1(p HistoricalReleaseRecoveryPinV1) bool {
 	return scopeOK && ownerModeIDsV3(p.ReleaseRef, p.OwnerID, p.OrderID, p.ActionRef, p.AuthorityRef, p.CancelWriterID, p.CurrentCheckpointRef, p.RecoverySignerRef, p.CurrentCheckpointSignerRef, p.CurrentReleaseSignerRef) && p.ReleaseEpoch > 0 && p.CancelWriterGeneration > 0 && p.CurrentSourceSequence > 0 && p.CurrentBookSequence > 0 && p.ExpiresUnix > 0 && ownerModeDigestsV3(p.CancelLeaseSHA256, p.CurrentSourceSHA256, p.CurrentBookSHA256, p.CurrentCheckpointSignerSHA256, p.CurrentReleaseSignerSHA256) && len(p.RecoverySigner) == 32 && !bytes.Equal(p.RecoverySigner, make([]byte, 32)) && p.RecoverySignerRef != p.CurrentCheckpointSignerRef && p.RecoverySignerRef != p.CurrentReleaseSignerRef && p.CurrentCheckpointSignerRef != p.CurrentReleaseSignerRef && p.CurrentCheckpointSignerSHA256 != p.CurrentReleaseSignerSHA256 && ownerModeDigestV3(p.RecoverySigner) != p.CurrentCheckpointSignerSHA256 && ownerModeDigestV3(p.RecoverySigner) != p.CurrentReleaseSignerSHA256
 }
 func VerifyHistoricalReleaseRecoveryV1(pin HistoricalReleaseRecoveryPinV1, originalPin HistoricalReleasePinV1, originalProof HistoricalReleaseProofV1, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (HistoricalReleaseVerifiedRecoveryV1, error) {
+	return verifyHistoricalReleaseRecoveryModeV1(pin, originalPin, originalProof, planRaw, readerRaw, manifestRaw, signature, nowUnix, false)
+}
+
+// Separately selected fee-only cumulative source after an ordinary fee exit.
+// All original release-only authority/receipt/current-head proof remains
+// identical; the old historical parser never implicitly widens.
+func VerifyHistoricalReleaseFeeCumulativeRecoveryV1(pin HistoricalReleaseRecoveryPinV1, originalPin HistoricalReleasePinV1, originalProof HistoricalReleaseProofV1, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (HistoricalReleaseVerifiedRecoveryV1, error) {
+	if pin.Lane != OwnerFeeLaneV1 || originalPin.Lane != OwnerFeeLaneV1 {
+		return HistoricalReleaseVerifiedRecoveryV1{}, ErrHistoricalReleaseV1
+	}
+	return verifyHistoricalReleaseRecoveryModeV1(pin, originalPin, originalProof, planRaw, readerRaw, manifestRaw, signature, nowUnix, true)
+}
+func verifyHistoricalReleaseRecoveryModeV1(pin HistoricalReleaseRecoveryPinV1, originalPin HistoricalReleasePinV1, originalProof HistoricalReleaseProofV1, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64, cumulative bool) (HistoricalReleaseVerifiedRecoveryV1, error) {
 	var zero HistoricalReleaseVerifiedRecoveryV1
 	deny := ErrHistoricalReleaseV1
 	if len(pin.RecoverySigner) != 32 || len(originalPin.Owner) != 32 || len(originalPin.Release) != 32 || len(originalPin.Checkpoint) != 32 || len(originalProof.OwnerSignature) != 64 || len(originalProof.ReleaseSignature) != 64 || len(originalProof.CheckpointSignature) != 64 || len(planRaw) == 0 || len(planRaw) > 16384 || len(readerRaw) == 0 || len(readerRaw) > 4<<20 || len(manifestRaw) == 0 || len(manifestRaw) > 8192 || len(signature) != 64 || nowUnix < 1 || nowUnix >= pin.ExpiresUnix {
@@ -191,7 +204,7 @@ func VerifyHistoricalReleaseRecoveryV1(pin HistoricalReleaseRecoveryPinV1, origi
 	var rows []OwnerModeRecoveryBookRowV3
 	if p.Lane == OwnerFeeLaneV1 {
 		contextOnly := OwnerModePlanV3{Intent: OwnerModeIntentV3{ReleaseRef: p.ReleaseRef, ReleaseEpoch: p.ReleaseEpoch, Symbol: p.Symbol}, WriterID: p.OriginalWriterID, WriterGeneration: p.OriginalWriterGeneration}
-		v, ok := readOwnerFeeImagesV5(contextOnly, ownerFeeRecoveryReadV5{OuterPlanSHA256: r.PlanSHA256, OutcomeSHA256: r.ReceiptSHA256, PostSourceSequence: r.PostSourceSequence, PostBookSequence: r.PostBookSequence, PostBookSHA256: r.PostBookSHA256}, book, src)
+		v, ok := readOwnerFeeNativeImagesModeV5(contextOnly, ownerFeeRecoveryReadV5{OuterPlanSHA256: r.PlanSHA256, OutcomeSHA256: r.ReceiptSHA256, PostSourceSequence: r.PostSourceSequence, PostBookSequence: r.PostBookSequence, PostBookSHA256: r.PostBookSHA256}, book, src, true, cumulative)
 		if !ok || v.orders[p.OrderID].ID != "" || !v.matchEffect(p.EffectID, "cancel", "", r.PlanSHA256, r.ReceiptSHA256) || v.effectCount != 1 || v.postingCount != 0 || !v.events[r.PlanSHA256] || v.custody[p.OwnerID] != (ownerModeRecoveryCustodyV3{p.OwnerID, p.CustodyRef, receipt.CustodyVersionAfter, receipt.CustodySHA256After}) {
 			return zero, deny
 		}
