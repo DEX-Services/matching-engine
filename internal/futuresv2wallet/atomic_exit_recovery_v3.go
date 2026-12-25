@@ -44,10 +44,11 @@ type AtomicV3ExitRecoveryManifest struct {
 }
 
 type AtomicV3VerifiedExitRecovery struct {
-	manifest  AtomicV3ExitRecoveryManifest
-	receipt   []byte
-	book      []OwnerModeRecoveryBookRowV3
-	immediate bool
+	manifest   AtomicV3ExitRecoveryManifest
+	provenance ownerModeRecoveryProvenanceV3
+	receipt    []byte
+	book       []OwnerModeRecoveryBookRowV3
+	immediate  bool
 }
 
 func (v AtomicV3VerifiedExitRecovery) OriginalReceipt() ([]byte, bool) {
@@ -149,7 +150,7 @@ func VerifyAtomicV3ExitRecovery(pin OwnerModeRecoveryPinV3, planRaw, readerRaw, 
 	if !immediate {
 		book = nil
 	}
-	return AtomicV3VerifiedExitRecovery{manifest: m, receipt: raw, book: book, immediate: immediate}, nil
+	return AtomicV3VerifiedExitRecovery{manifest: m, provenance: ownerModeRecoveryProvenanceFromPinV3(pin), receipt: raw, book: book, immediate: immediate}, nil
 }
 
 func matchAtomicV3ExitImage(p AtomicV3ExitPlan, receipt AtomicV3ExitReceipt, r ownerModeRecoveryReadV3, v *ownerModeRecoveryImagesV3) bool {

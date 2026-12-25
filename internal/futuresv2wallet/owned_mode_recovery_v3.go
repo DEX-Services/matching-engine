@@ -175,11 +175,22 @@ type ownerModeRecoveryEventV3 struct {
 
 // Opaque verifier-produced evidence, not a provider or mutation token.
 // Only an immediate current image is available for Book reconstruction.
+// Internal verification provenance for protected consumers that independently
+// pin the role/key and exact current checkpoint/lease. No wire change.
+type ownerModeRecoveryProvenanceV3 struct {
+	recoveryRef, recoverySHA256, checkpointRef, checkpointSHA256, leaseSHA256 string
+}
+
+func ownerModeRecoveryProvenanceFromPinV3(pin OwnerModeRecoveryPinV3) ownerModeRecoveryProvenanceV3 {
+	return ownerModeRecoveryProvenanceV3{pin.RecoverySignerRef, ownerModeDigestV3(pin.RecoverySigner), pin.CheckpointSignerRef, pin.CheckpointSignerSHA256, pin.LeaseSHA256}
+}
+
 type OwnerModeVerifiedRecoveryV3 struct {
-	manifest  OwnerModeRecoveryManifestV3
-	outcome   []byte
-	book      []OwnerModeRecoveryBookRowV3
-	immediate bool
+	manifest   OwnerModeRecoveryManifestV3
+	provenance ownerModeRecoveryProvenanceV3
+	outcome    []byte
+	book       []OwnerModeRecoveryBookRowV3
+	immediate  bool
 }
 
 func (v OwnerModeVerifiedRecoveryV3) OriginalOutcome() ([]byte, bool) {
@@ -364,7 +375,7 @@ func VerifyOwnerModeRecoveryV3(pin OwnerModeRecoveryPinV3, planRaw, readerRaw, m
 	if !immediate {
 		book = nil
 	}
-	return OwnerModeVerifiedRecoveryV3{manifest: m, outcome: outRaw, book: book, immediate: immediate}, nil
+	return OwnerModeVerifiedRecoveryV3{manifest: m, provenance: ownerModeRecoveryProvenanceFromPinV3(pin), outcome: outRaw, book: book, immediate: immediate}, nil
 }
 
 type ownerModeRecoveryImagesV3 struct {
