@@ -1,0 +1,374 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"sync"
+	"time"
+
+	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
+)
+
+// Actual independently pinned final owner/maker/policy roles, supplied
+// only by protected registration. Public keys do not themselves establish
+// independent organizational custody or native admission.
+type freshNativeSignerPin struct {
+	Ref string
+	Key ed25519.PublicKey
+}
+type freshNativeFinalPins struct {
+	Owners map[string]freshNativeSignerPin
+	Policy freshNativeSignerPin
+}
+
+func ownFreshFinalPins(p freshNativeFinalPins, checkpoint wallet.NativePlanPrestatePinV1) (freshNativeFinalPins, bool) {
+	var zero freshNativeFinalPins
+	if len(p.Owners) == 0 || len(p.Owners) > 4096 || len(checkpoint.CheckpointSigner) != 32 {
+		return zero, false
+	}
+	refs := map[string]bool{checkpoint.CheckpointSignerRef: true}
+	keys := map[string]bool{string(checkpoint.CheckpointSigner): true}
+	own := func(pin freshNativeSignerPin) (freshNativeSignerPin, bool) {
+		if len(pin.Key) != 32 || !v2DispatchID.MatchString(pin.Ref) {
+			return freshNativeSignerPin{}, false
+		}
+		pin.Key = bytes.Clone(pin.Key)
+		if bytes.Equal(pin.Key, make([]byte, 32)) || refs[pin.Ref] || keys[string(pin.Key)] {
+			return freshNativeSignerPin{}, false
+		}
+		refs[pin.Ref] = true
+		keys[string(pin.Key)] = true
+		return pin, true
+	}
+	o, ok := own(p.Policy)
+	if !ok {
+		return zero, false
+	}
+	out := freshNativeFinalPins{Owners: make(map[string]freshNativeSignerPin, len(p.Owners)), Policy: o}
+	for id, k := range p.Owners {
+		if !v2DispatchID.MatchString(id) {
+			return zero, false
+		}
+		q, ok := own(k)
+		if !ok {
+			return zero, false
+		}
+		out.Owners[id] = q
+	}
+	return out, true
+}
+func (final freshNativeFinalPins) distinctPreparation(p wallet.NativePlanPreparationPinV1, mark *wallet.NativePlanPreparationMarkV1, obs *standardBI2XAtomicObservation) bool {
+	if len(p.Signer) != 32 || p.SignerRef == final.Policy.Ref || bytes.Equal(p.Signer, final.Policy.Key) {
+		return false
+	}
+	for _, k := range final.Owners {
+		if p.SignerRef == k.Ref || bytes.Equal(p.Signer, k.Key) {
+			return false
+		}
+	}
+	if mark != nil && obs != nil {
+		if obs.pin.MarkSignerRef == final.Policy.Ref || bytes.Equal(obs.pin.MarkSigner, final.Policy.Key) {
+			return false
+		}
+		for _, k := range final.Owners {
+			if obs.pin.MarkSignerRef == k.Ref || bytes.Equal(obs.pin.MarkSigner, k.Key) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Independent protected preparation signer is fixed by the first-dispatch
+// registration, not chosen by the input carrying the preparation grant.
+func ownFreshPreparationSigner(p freshNativeSignerPin, final freshNativeFinalPins, checkpoint wallet.NativePlanPrestatePinV1) (freshNativeSignerPin, bool) {
+	if len(p.Key) != 32 || !v2DispatchID.MatchString(p.Ref) {
+		return freshNativeSignerPin{}, false
+	}
+	p.Key = bytes.Clone(p.Key)
+	if bytes.Equal(p.Key, make([]byte, 32)) || p.Ref == checkpoint.CheckpointSignerRef || bytes.Equal(p.Key, checkpoint.CheckpointSigner) || !final.distinctPreparation(wallet.NativePlanPreparationPinV1{SignerRef: p.Ref, Signer: p.Key}, nil, nil) {
+		return freshNativeSignerPin{}, false
+	}
+	return p, true
+}
+
+type freshNativeMakerProof struct {
+	effect    string
+	signature []byte
+}
+
+func verifyFreshFinalOpening(p wallet.OwnerModePlanV3, raw, owner, policy []byte, m []freshNativeMakerProof, pins freshNativeFinalPins, bi2x bool) bool {
+	if p.Intent.ReduceOnly || len(raw) == 0 || len(raw) > 128<<10 || len(owner) != 64 || len(policy) != 64 || len(m) != len(p.Fills) || len(m) > 64 {
+		return false
+	}
+	od, pd, md := "BITDX_FUTURES_V3_OWNER_PLAN_V1\n", "BITDX_FUTURES_V3_POLICY_PLAN_V1\n", "BITDX_FUTURES_V3_MAKER_PLAN_V1\n"
+	if bi2x {
+		od, pd, md = wallet.BI2XAtomicOwnerDomainV1, wallet.BI2XAtomicPolicyDomainV1, wallet.BI2XAtomicMakerDomainV1
+	}
+	k, ok := pins.Owners[p.Intent.OwnerID]
+	if !ok || !ed25519.Verify(k.Key, append([]byte(od), raw...), owner) || !ed25519.Verify(pins.Policy.Key, append([]byte(pd), raw...), policy) {
+		return false
+	}
+	for j, f := range p.Fills {
+		k, ok := pins.Owners[f.MakerOwnerID]
+		q := m[j]
+		if !ok || q.effect != f.Effect.EffectID || len(q.signature) != 64 || !ed25519.Verify(k.Key, append([]byte(md+f.Effect.EffectID+"\n"+f.MakerOwnerID+"\n"), raw...), q.signature) {
+			return false
+		}
+	}
+	return true
+}
+
+// A first-dispatch gate belongs to one exact protected current scope.
+// Once an authorized native send is attempted, this gate never sends
+// again. Independent original read/current recovery is the only way to
+// resume with a new verified private lane. This local guard is not a
+// substitute for durable native cross-mode identity or restart proof.
+type standardFreshNativeOpening struct {
+	mu                sync.Mutex
+	used              bool
+	binding           standardNativePlanReadBinding
+	pins              freshNativeFinalPins
+	preparationSigner freshNativeSignerPin
+	stockLease        wallet.Lease
+	bi2xLease         wallet.BI2XAtomicRecoveryLeaseV1
+	stock             *wallet.AtomicV3Client
+	bi2x              *wallet.AtomicBI2XV4Client
+	// Bound only by concrete protected client constructors in production.
+	// The private method-value seam enables no-network synthetic dispatch
+	// acknowledgement tests without a listener or fabricated authority.
+	stockSend func(context.Context, wallet.Lease, wallet.AtomicV3OpenRequest) (wallet.AtomicV3SubmittedOriginal, error)
+	bi2xSend  func(context.Context, wallet.BI2XAtomicRecoveryLeaseV1, wallet.AtomicBI2XV4OpenRequest, wallet.BI2XStandingObservationV1) (wallet.AtomicBI2XV4SubmittedOriginal, error)
+
+	pending *standardFreshNativePending
+}
+type standardFreshNativePending struct {
+	plan    []byte
+	digest  string
+	stock   wallet.AtomicV3SubmittedOriginal
+	bi2x    wallet.AtomicBI2XV4SubmittedOriginal
+	version int
+}
+
+func newStandardFreshStockOpening(b standardNativePlanReadBinding, l wallet.Lease, c *wallet.AtomicV3Client, p freshNativeFinalPins, prep freshNativeSignerPin) (*standardFreshNativeOpening, error) {
+	if b.pin.Version != 3 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
+		return nil, errV2LaneAuthority
+	}
+	p, ok := ownFreshFinalPins(p, b.pin)
+	if !ok {
+		return nil, errV2LaneAuthority
+	}
+	prep, ok = ownFreshPreparationSigner(prep, p, b.pin)
+	if !ok {
+		return nil, errV2LaneAuthority
+	}
+	return &standardFreshNativeOpening{binding: b, pins: p, preparationSigner: prep, stockLease: l, stock: c, stockSend: c.SubmitOpenOriginal}, nil
+}
+func newStandardFreshBI2XOpening(b standardNativePlanReadBinding, l wallet.BI2XAtomicRecoveryLeaseV1, c *wallet.AtomicBI2XV4Client, p freshNativeFinalPins, prep freshNativeSignerPin) (*standardFreshNativeOpening, error) {
+	if b.pin.Version != 4 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
+		return nil, errV2LaneAuthority
+	}
+	p, ok := ownFreshFinalPins(p, b.pin)
+	if !ok {
+		return nil, errV2LaneAuthority
+	}
+	prep, ok = ownFreshPreparationSigner(prep, p, b.pin)
+	if !ok {
+		return nil, errV2LaneAuthority
+	}
+	return &standardFreshNativeOpening{binding: b, pins: p, preparationSigner: prep, bi2xLease: l, bi2x: c, bi2xSend: c.SubmitOpenOriginal}, nil
+}
+func freshOpeningWireBounds(plan, owner, policy, cp, cps []byte, makers int) bool {
+	return len(plan) > 0 && len(plan) <= 128<<10 && len(owner) == 64 && len(policy) == 64 && len(cp) > 0 && len(cp) <= 8192 && len(cps) == 64 && makers >= 0 && makers <= 64
+}
+
+// Capture bounded caller bytes before approval comparison or native reads.
+// The actual private reader observation pointer is deliberately not copied.
+func ownFreshPreparationInput(in standardNativePlanPreparationInput) (standardNativePlanPreparationInput, bool) {
+	var zero standardNativePlanPreparationInput
+	if len(in.checkpoint) == 0 || len(in.checkpoint) > 8192 || len(in.checkpointSignature) != 64 || len(in.grant) == 0 || len(in.grant) > 128<<10 || len(in.grantSignature) != 64 || len(in.preparationPin.Signer) != 32 || len(in.feeTerms.Taker) > 8192 || len(in.feeTerms.Makers) > 64 {
+		return zero, false
+	}
+	for _, mr := range in.feeTerms.Makers {
+		if len(mr) > 8192 {
+			return zero, false
+		}
+	}
+	in.checkpoint, in.checkpointSignature, in.grant, in.grantSignature = bytes.Clone(in.checkpoint), bytes.Clone(in.checkpointSignature), bytes.Clone(in.grant), bytes.Clone(in.grantSignature)
+	in.preparationPin.Signer = bytes.Clone(in.preparationPin.Signer)
+	in.feeTerms.Taker = bytes.Clone(in.feeTerms.Taker)
+	m := make([][]byte, len(in.feeTerms.Makers))
+	for j, x := range in.feeTerms.Makers {
+		m[j] = bytes.Clone(x)
+	}
+	in.feeTerms.Makers = m
+	if in.mark != nil {
+		if len(in.mark.Signature) != 64 {
+			return zero, false
+		}
+		x := *in.mark
+		x.Signature = bytes.Clone(x.Signature)
+		in.mark = &x
+	}
+	return in, true
+}
+func cloneFreshPending(p *standardFreshNativePending) *standardFreshNativePending {
+	if p == nil {
+		return nil
+	}
+	q := *p
+	q.plan = bytes.Clone(p.plan)
+	return &q
+}
+func (g *standardFreshNativeOpening) beginAttemptLocked(plan []byte, version int) bool {
+	if g.used || len(plan) == 0 {
+		return false
+	}
+	g.used = true
+	g.pending = &standardFreshNativePending{plan: bytes.Clone(plan), digest: standardV2PreflightDigest(plan), version: version}
+	return true
+}
+func (g *standardFreshNativeOpening) submitStock(ctx context.Context, in standardNativePlanPreparationInput, r wallet.AtomicV3OpenRequest) (*standardFreshNativePending, error) {
+	var own bool
+	in, own = ownFreshPreparationInput(in)
+	if !own {
+		return nil, errV2LaneAuthority
+	}
+	if g == nil || g.stock == nil || g.stockSend == nil || ctx == nil || ctx.Err() != nil || r.Symbol != g.binding.scope.Symbol || r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
+		return nil, errV2LaneAuthority
+	}
+	for _, x := range r.Makers {
+		if len(x.Signature) != 64 || !v2DispatchID.MatchString(x.EffectID) {
+			return nil, errV2LaneAuthority
+		}
+	}
+	raw, e := json.Marshal(r)
+	if e != nil || len(raw) > 256<<10 {
+		return nil, errV2LaneAuthority
+	}
+	var q wallet.AtomicV3OpenRequest
+	if json.Unmarshal(raw, &q) != nil {
+		return nil, errV2LaneAuthority
+	}
+	p, e := wallet.DecodeOwnerModePlanV3(q.Plan)
+	if e != nil {
+		return nil, errV2LaneAuthority
+	}
+	maker := make([]freshNativeMakerProof, 0, len(q.Makers))
+	for _, x := range q.Makers {
+		maker = append(maker, freshNativeMakerProof{x.EffectID, x.Signature})
+	}
+	if g.preparationSigner.Ref != in.preparationPin.SignerRef || !bytes.Equal(g.preparationSigner.Key, in.preparationPin.Signer) || !g.pins.distinctPreparation(in.preparationPin, nil, nil) || !bytes.Equal(q.CheckpointManifest, in.checkpoint) || !bytes.Equal(q.CheckpointSignature, in.checkpointSignature) || !verifyFreshFinalOpening(p, q.Plan, q.OwnerSignature, q.PolicySignature, maker, g.pins, false) {
+		return nil, errV2LaneAuthority
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.used {
+		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	}
+	// Actual new plan preparation is repeated AFTER final independent
+	// signatures, with two exact current native reads and verified private
+	// Book price/FIFO. No original outcome or stale historical mirror.
+	prepared, e := g.binding.prepare(ctx, in)
+	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || p.ExpiresUnix <= time.Now().Unix() {
+		return nil, errV2LaneAuthority
+	}
+	// This call is the single admitted attempt. Even a returned transport
+	// error/no receipt is an unresolved plan, never evidence of no effect.
+	if !g.beginAttemptLocked(q.Plan, 3) {
+		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	}
+	bound, stop := context.WithDeadline(ctx, time.Unix(min(p.ExpiresUnix, g.binding.pin.ExpiresUnix), 0))
+	defer stop()
+	sent, _ := g.stockSend(bound, g.stockLease, q)
+	g.pending.stock = sent
+	return cloneFreshPending(g.pending), wallet.ErrUnknown
+}
+func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standardNativePlanPreparationInput, r wallet.AtomicBI2XV4OpenRequest) (*standardFreshNativePending, error) {
+	var own bool
+	in, own = ownFreshPreparationInput(in)
+	if !own {
+		return nil, errV2LaneAuthority
+	}
+	if g == nil || g.bi2x == nil || g.bi2xSend == nil || ctx == nil || ctx.Err() != nil || r.Symbol != "BI2X-BI2XUSD" || r.ReaderLeaseBytes != nil || in.observation == nil || in.mark == nil || r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
+		return nil, errV2LaneAuthority
+	}
+	for _, x := range r.Makers {
+		if len(x.Signature) != 64 || !v2DispatchID.MatchString(x.EffectID) {
+			return nil, errV2LaneAuthority
+		}
+	}
+	raw, e := json.Marshal(r)
+	if e != nil || len(raw) > 256<<10 {
+		return nil, errV2LaneAuthority
+	}
+	var q wallet.AtomicBI2XV4OpenRequest
+	if json.Unmarshal(raw, &q) != nil {
+		return nil, errV2LaneAuthority
+	}
+	marked, e := wallet.DecodeBI2XAtomicPlanV1(q.Plan)
+	if e != nil {
+		return nil, errV2LaneAuthority
+	}
+	p := marked.Plan
+	maker := make([]freshNativeMakerProof, 0, len(q.Makers))
+	for _, x := range q.Makers {
+		maker = append(maker, freshNativeMakerProof{x.EffectID, x.Signature})
+	}
+	if g.preparationSigner.Ref != in.preparationPin.SignerRef || !bytes.Equal(g.preparationSigner.Key, in.preparationPin.Signer) || g.preparationSigner.Ref == in.observation.pin.MarkSignerRef || bytes.Equal(g.preparationSigner.Key, in.observation.pin.MarkSigner) || !g.pins.distinctPreparation(in.preparationPin, in.mark, in.observation) || !bytes.Equal(q.CheckpointManifest, in.checkpoint) || !bytes.Equal(q.CheckpointSignature, in.checkpointSignature) || !verifyFreshFinalOpening(p, q.Plan, q.OwnerSignature, q.PolicySignature, maker, g.pins, true) {
+		return nil, errV2LaneAuthority
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.used {
+		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	}
+	prepared, e := g.binding.prepare(ctx, in)
+	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || p.ExpiresUnix <= time.Now().Unix() {
+		return nil, errV2LaneAuthority
+	}
+	lease, e := in.observation.claimMarkedPlan(marked)
+	if e != nil {
+		return nil, e
+	}
+	q.ReaderLeaseBytes = lease
+	if !g.beginAttemptLocked(q.Plan, 4) {
+		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	}
+	expiry := time.Unix(min(p.ExpiresUnix, g.binding.pin.ExpiresUnix), 0)
+	if m := time.UnixMilli(marked.Mark.ExpiresMillis); m.Before(expiry) {
+		expiry = m
+	}
+	bound, stop := context.WithDeadline(ctx, expiry)
+	defer stop()
+	sent, _ := g.bi2xSend(bound, g.bi2xLease, q, in.observation.observation)
+	g.pending.bi2x = sent
+	return cloneFreshPending(g.pending), wallet.ErrUnknown
+}
+
+// Independently supplied current POST checkpoint/binding can resolve this
+// exact pending original. No old scope, new client ID, fresh mark, or raw
+// provisional receipt can replace it. Existing recovery must then perform
+// its exact two reads and current private Book readback.
+func (p *standardFreshNativePending) recoverStock(ctx context.Context, b *standardV3ProtectedTransport, q wallet.AtomicV3ObservationRequest) (*standardV3RecoveryAttempt, error) {
+	if p == nil || p.version != 3 || b == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
+		return nil, wallet.ErrUnknown
+	}
+	if p.stock.PlanSHA256() == "" {
+		return b.openRecovery(ctx, q, nil)
+	}
+	return b.openRecovery(ctx, q, &standardV3PendingNativeDecision{kind: "OPEN", plan: bytes.Clone(p.plan), submitted: p.stock})
+}
+func (p *standardFreshNativePending) recoverBI2X(ctx context.Context, b *standardBI2XProtectedTransport, q wallet.AtomicBI2XV4ObservationRequest) (*standardBI2XRecoveryAttempt, error) {
+	if p == nil || p.version != 4 || b == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
+		return nil, wallet.ErrUnknown
+	}
+	if p.bi2x.PlanSHA256() == "" {
+		return b.openRecovery(ctx, q, nil)
+	}
+	return b.openRecovery(ctx, q, &standardBI2XPendingNativeOpening{plan: bytes.Clone(p.plan), submitted: p.bi2x})
+}
