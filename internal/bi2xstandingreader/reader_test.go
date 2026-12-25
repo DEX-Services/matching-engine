@@ -3,6 +3,7 @@
 package bi2xstandingreader
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -455,5 +456,75 @@ func TestStandingReaderTypedObservationAfterFinalDurableCheck(t *testing.T) {
 	before := calls
 	if x, e := copyHandle.Observe(t.Context()); x != nil || e == nil || calls != before {
 		t.Fatal("closed reader emitted or fetched", e)
+	}
+}
+
+func TestStandingReaderNativeLeaseEnvelopeExactSingleObservation(t *testing.T) {
+	dir, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	path, leasePath, st := paths(dir)
+	if e = os.Mkdir(st, 0700); e != nil {
+		t.Fatal(e)
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	p, sha, k := policyFixture(t, dir, now)
+	seedFixtureFloor(t, st, sha)
+	signedReader(t, dir, p, k, sha, 1, now.Add(-time.Second), now.Add(time.Minute), standingmark.Reader, "active")
+	exact, e := os.ReadFile(leasePath)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e := openReader(path, leasePath, st, sha)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := &Reader{core: r}
+	defer h.Close()
+	clock := now
+	calls := 0
+	r.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
+	frame := rawMark(now.UnixMilli(), quote, "7.5")
+	r.fetch = func(context.Context) ([]byte, error) { calls++; return frame, nil }
+	obs, e := h.ObserveWithLease(t.Context())
+	m, raw, ok := obs.Exact()
+	if e != nil || !ok || !bytes.Equal(raw, exact) || m.RawFrameSHA256 != digest(frame) || m.ReadAtMillis != r.lastWallMS || r.floor.state.MarkDigest != m.RawFrameSHA256 || calls != 1 {
+		t.Fatal("native proof not exact same final durable observation", e)
+	}
+	raw[0] ^= 1
+	_, raw, _ = obs.Exact()
+	if !bytes.Equal(raw, exact) {
+		t.Fatal("mutable returned lease")
+	}
+	if _, e = json.Marshal(obs); e == nil {
+		t.Fatal("native proof serializable")
+	}
+	if again, e := h.ObserveWithLease(t.Context()); again != nil || e != nil || calls != 2 {
+		t.Fatal("duplicate returned native proof", e)
+	}
+	// Claims remain identical, but native proof must be the same actual raw
+	// envelope at first/post-read/final checks. The old CLI stays unchanged.
+	frame = rawMark(clock.UnixMilli(), quote, "7.6")
+	r.fetch = func(context.Context) ([]byte, error) {
+		calls++
+		writeFixture(t, leasePath, append(bytes.Clone(exact), '\n'))
+		return frame, nil
+	}
+	if x, e := h.ObserveWithLease(t.Context()); x != nil || !errors.Is(e, errReadWithheld) || r.floor.state.MarkDigest == digest(frame) {
+		t.Fatal("changed envelope authorized native mark", e)
+	}
+	frame = rawMark(clock.UnixMilli(), quote, "7.7")
+	r.fetch = func(context.Context) ([]byte, error) { calls++; writeFixture(t, leasePath, exact); return frame, nil }
+	if x, e := h.Observe(t.Context()); x == nil || e != nil {
+		t.Fatal("existing claims-only reader changed", e)
+	}
+	writeFixture(t, leasePath, append(bytes.Clone(exact), bytes.Repeat([]byte(" "), 9000)...))
+	before := calls
+	if x, e := h.ObserveWithLease(t.Context()); x != nil || e == nil || calls != before {
+		t.Fatal("oversized proof allowed a read", e)
 	}
 }

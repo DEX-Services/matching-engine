@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"sync"
 	"time"
 
 	"github.com/dex/matching-engine/internal/bi2xstandingreader"
@@ -21,6 +22,9 @@ type standardBI2XAtomicObservationPin struct {
 	MarkSigner                                             ed25519.PublicKey
 }
 type standardBI2XAtomicObservation struct {
+	mu          sync.Mutex
+	used        bool
+	readerLease []byte
 	pin         standardBI2XAtomicObservationPin
 	observation wallet.BI2XStandingObservationV1
 }
@@ -29,19 +33,22 @@ type standardBI2XAtomicObservation struct {
 // session. The caller cannot substitute copied logs, a caller-supplied price
 // or a second floor owner. A duplicate or withheld sample is not an input.
 func captureStandardBI2XAtomicObservation(ctx context.Context, reader *bi2xstandingreader.Reader, pin standardBI2XAtomicObservationPin) (*standardBI2XAtomicObservation, error) {
-	if ctx == nil || ctx.Err() != nil || reader == nil || !v2DispatchID.MatchString(pin.HostRef) ||
-		!v2DispatchID.MatchString(pin.ReleaseRef) || !v2DispatchID.MatchString(pin.MarkSignerRef) ||
-		!validStandardV2Digest(pin.ReaderPolicySHA256) || len(pin.MarkSigner) != ed25519.PublicKeySize ||
-		bytes.Equal(pin.MarkSigner, make([]byte, ed25519.PublicKeySize)) {
+	if len(pin.MarkSigner) != ed25519.PublicKeySize {
 		return nil, errV2LaneAuthority
 	}
 	pin.MarkSigner = bytes.Clone(pin.MarkSigner)
-	o, e := reader.Observe(ctx)
-	if e != nil || o == nil || ctx.Err() != nil || o.HostRef != pin.HostRef || o.ReleaseRef != pin.ReleaseRef ||
-		o.ReaderPolicySHA256 != pin.ReaderPolicySHA256 {
+	if ctx == nil || ctx.Err() != nil || reader == nil || !v2DispatchID.MatchString(pin.HostRef) ||
+		!v2DispatchID.MatchString(pin.ReleaseRef) || !v2DispatchID.MatchString(pin.MarkSignerRef) ||
+		!validStandardV2Digest(pin.ReaderPolicySHA256) ||
+		bytes.Equal(pin.MarkSigner, make([]byte, ed25519.PublicKeySize)) {
 		return nil, errV2LaneAuthority
 	}
-	return &standardBI2XAtomicObservation{pin: pin, observation: *o}, nil
+	o, e := reader.ObserveWithLease(ctx)
+	m, lease, ok := o.Exact()
+	if e != nil || !ok || ctx.Err() != nil || m.HostRef != pin.HostRef || m.ReleaseRef != pin.ReleaseRef || m.ReaderPolicySHA256 != pin.ReaderPolicySHA256 {
+		return nil, errV2LaneAuthority
+	}
+	return &standardBI2XAtomicObservation{pin: pin, observation: m, readerLease: lease}, nil
 }
 
 // Correlate the independently signed exact singleton native plan with that
@@ -59,4 +66,19 @@ func (o *standardBI2XAtomicObservation) verifyMarkedPlan(p wallet.BI2XAtomicPlan
 		return errV2LaneAuthority
 	}
 	return nil
+}
+
+// Only one native dispatch may claim this exact protected observation.
+// No retry or replacement sample after an ambiguous native submission.
+func (o *standardBI2XAtomicObservation) claimMarkedPlan(p wallet.BI2XAtomicPlanV1) ([]byte, error) {
+	if o == nil {
+		return nil, errV2LaneAuthority
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.used || len(o.readerLease) == 0 || len(o.readerLease) > 8192 || o.verifyMarkedPlan(p) != nil {
+		return nil, errV2LaneAuthority
+	}
+	o.used = true
+	return bytes.Clone(o.readerLease), nil
 }

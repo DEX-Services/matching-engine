@@ -138,6 +138,37 @@ func (r *Reader) Observe(ctx context.Context) (*wallet.BI2XStandingObservationV1
 	}
 	return r.core.Observe(ctx)
 }
+
+// NativeObservation is an opaque exact mark and original signed lease
+// envelope from the same protected floor owner. It cannot be fabricated
+// from caller-supplied fields and is never exposed by the redacted CLI.
+type NativeObservation struct {
+	mark  wallet.BI2XStandingObservationV1
+	lease []byte
+}
+
+func (NativeObservation) String() string               { return "private verified BI2X standing observation" }
+func (o NativeObservation) GoString() string           { return o.String() }
+func (NativeObservation) MarshalJSON() ([]byte, error) { return nil, errReaderScope }
+func (o *NativeObservation) Exact() (wallet.BI2XStandingObservationV1, []byte, bool) {
+	if o == nil || len(o.lease) == 0 || len(o.lease) > 8192 {
+		return wallet.BI2XStandingObservationV1{}, nil, false
+	}
+	return o.mark, bytes.Clone(o.lease), true
+}
+func (r *Reader) ObserveWithLease(ctx context.Context) (*NativeObservation, error) {
+	if r == nil || r.core == nil {
+		return nil, errReaderScope
+	}
+	m, raw, e := r.core.observeLocked(ctx, true)
+	if e != nil || m == nil {
+		return nil, e
+	}
+	if len(raw) == 0 || len(raw) > 8192 {
+		return nil, errReaderScope
+	}
+	return &NativeObservation{*m, bytes.Clone(raw)}, nil
+}
 func (r *Reader) Close() {
 	if r != nil && r.core != nil {
 		r.core.close()
@@ -187,35 +218,42 @@ func (r *reader) close() {
 	r.floor.close()
 	r.lease.Close()
 }
-func (r *reader) check() (standingmark.Claims, error) {
+func (r *reader) check(wantEnvelope bool) (standingmark.Claims, []byte, error) {
 	n := r.now().UTC()
 	ms := n.UnixMilli()
 	if n.IsZero() || ms < r.lastWallMS || r.floor.check() != nil {
-		return standingmark.Claims{}, errReaderScope
+		return standingmark.Claims{}, nil, errReaderScope
 	}
 	r.lastWallMS = ms
 	raw := r.floor.state
 	if raw.Revoked {
-		return standingmark.Claims{}, standingmark.ErrRevoked
+		return standingmark.Claims{}, nil, standingmark.ErrRevoked
 	}
-	c, e := r.lease.Check(n)
+	var c standingmark.Claims
+	var exact []byte
+	var e error
+	if wantEnvelope {
+		c, exact, e = r.lease.CheckReaderEnvelope(n)
+	} else {
+		c, e = r.lease.Check(n)
+	}
 	if errors.Is(e, standingmark.ErrRevoked) {
 		raw.Revoked, raw.WallUnixMS = true, ms
 		if r.floor.save(raw) != nil {
-			return standingmark.Claims{}, errReaderScope
+			return standingmark.Claims{}, nil, errReaderScope
 		}
-		return standingmark.Claims{}, standingmark.ErrRevoked
+		return standingmark.Claims{}, nil, standingmark.ErrRevoked
 	}
 	if e != nil || c.Generation < raw.LeaseGeneration || (c.Generation == raw.LeaseGeneration && c.ExpiresUnixMS != raw.LeaseExpiresUnixMS) {
-		return standingmark.Claims{}, errReaderScope
+		return standingmark.Claims{}, nil, errReaderScope
 	}
 	if c.Generation > raw.LeaseGeneration {
 		raw.LeaseGeneration, raw.LeaseExpiresUnixMS, raw.WallUnixMS = c.Generation, c.ExpiresUnixMS, ms
 		if r.floor.save(raw) != nil {
-			return standingmark.Claims{}, errReaderScope
+			return standingmark.Claims{}, nil, errReaderScope
 		}
 	}
-	return c, nil
+	return c, exact, nil
 }
 
 // Observe returns the exact typed internal result only after the same
@@ -223,24 +261,27 @@ func (r *reader) check() (standingmark.Claims, error) {
 // source-age check. A duplicate source or refusal cannot yield a sample.
 // No raw mark/frame is logged or exposed by the CLI.
 func (r *reader) Observe(ctx context.Context) (*wallet.BI2XStandingObservationV1, error) {
+	m, _, e := r.observeLocked(ctx, false)
+	return m, e
+}
+func (r *reader) observeLocked(ctx context.Context, wantEnvelope bool) (*wallet.BI2XStandingObservationV1, []byte, error) {
 	if r == nil {
-		return nil, errReaderScope
+		return nil, nil, errReaderScope
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.floor == nil || r.lease == nil || r.now == nil || r.fetch == nil {
-		return nil, errReaderScope
+		return nil, nil, errReaderScope
 	}
-	return r.observe(ctx)
+	return r.observe(ctx, wantEnvelope)
 }
-
-func (r *reader) observe(ctx context.Context) (*wallet.BI2XStandingObservationV1, error) {
+func (r *reader) observe(ctx context.Context, wantEnvelope bool) (*wallet.BI2XStandingObservationV1, []byte, error) {
 	if ctx == nil || ctx.Err() != nil {
-		return nil, errReaderScope
+		return nil, nil, errReaderScope
 	}
-	a, e := r.check()
+	a, first, e := r.check(wantEnvelope)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	work, stop := context.WithDeadline(ctx, a.Deadline())
 	raw, readErr := r.fetch(work)
@@ -248,45 +289,45 @@ func (r *reader) observe(ctx context.Context) (*wallet.BI2XStandingObservationV1
 	stop()
 	// Authenticate exact same lease again after the network read. A newer
 	// standing lease starts the next poll, not authority for this sample.
-	b, e := r.check()
+	b, second, e := r.check(wantEnvelope)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
-	if a != b || readErr != nil || readCanceled || ctx.Err() != nil {
-		return nil, errReadWithheld
+	if a != b || (wantEnvelope && !bytes.Equal(first, second)) || readErr != nil || readCanceled || ctx.Err() != nil {
+		return nil, nil, errReadWithheld
 	}
 	checkedAt := r.now().UTC()
 	if checkedAt.UnixMilli() < r.lastWallMS || !checkedAt.Before(b.Deadline()) {
-		return nil, errReadWithheld
+		return nil, nil, errReadWithheld
 	}
 	r.lastWallMS = checkedAt.UnixMilli()
 	m, e := parseMark(raw, checkedAt)
 	if e != nil {
-		return nil, errReadWithheld
+		return nil, nil, errReadWithheld
 	}
 	st := r.floor.state
 	if m.SourceUnixMS < st.MarkUnixMS || (m.SourceUnixMS == st.MarkUnixMS && m.RawDigest != st.MarkDigest) {
-		return nil, errReadWithheld
+		return nil, nil, errReadWithheld
 	}
 	if m.SourceUnixMS == st.MarkUnixMS {
-		return nil, nil
+		return nil, nil, nil
 	}
 	st.MarkUnixMS, st.MarkDigest, st.WallUnixMS = m.SourceUnixMS, m.RawDigest, r.lastWallMS
 	if r.floor.save(st) != nil {
-		return nil, errReaderScope
+		return nil, nil, errReaderScope
 	}
-	confirmed, gateErr := r.check()
+	confirmed, final, gateErr := r.check(wantEnvelope)
 	if gateErr != nil {
-		return nil, gateErr
+		return nil, nil, gateErr
 	}
-	if confirmed != b || ctx.Err() != nil || r.lastWallMS >= m.SourceUnixMS+maxMarkAge.Milliseconds() {
-		return nil, errReadWithheld
+	if confirmed != b || (wantEnvelope && (len(final) == 0 || len(final) > 8192 || !bytes.Equal(second, final))) || ctx.Err() != nil || r.lastWallMS >= m.SourceUnixMS+maxMarkAge.Milliseconds() {
+		return nil, nil, errReadWithheld
 	}
 	return &wallet.BI2XStandingObservationV1{
 		HostRef: confirmed.HostRef, ReleaseRef: confirmed.ReleaseRef, ReaderPolicySHA256: confirmed.PolicySHA256,
 		ReaderLeaseGeneration: confirmed.Generation, ReaderLeaseStartMillis: confirmed.NotBeforeUnixMS, ReaderLeaseEndMillis: confirmed.ExpiresUnixMS,
 		PriceRaw: int64(m.Price), SourceTimestampMillis: m.SourceUnixMS, ReadAtMillis: r.lastWallMS, RawFrameSHA256: m.RawDigest,
-	}, nil
+	}, final, nil
 }
 
 func paths(root string) (string, string, string) {

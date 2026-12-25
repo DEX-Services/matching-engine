@@ -255,49 +255,63 @@ func (s *Store) save(r record) error {
 	s.state = r
 	return nil
 }
-func (s *Store) Check(now time.Time) (Claims, error) {
+func (s *Store) Check(now time.Time) (Claims, error) { c, _, e := s.check(now, false); return c, e }
+
+// CheckReaderEnvelope returns the exact already-verified signed reader
+// lease bytes from this same check. No second path or writer access; no
+// result on refusal. The native proof limit is applied before cloning.
+func (s *Store) CheckReaderEnvelope(now time.Time) (Claims, []byte, error) {
+	if s == nil || s.pins.Role != Reader {
+		return Claims{}, nil, ErrUnavailable
+	}
+	return s.check(now, true)
+}
+func (s *Store) check(now time.Time, wantEnvelope bool) (Claims, []byte, error) {
 	var c Claims
 	if s == nil || s.fd == nil || now.IsZero() {
-		return c, ErrUnavailable
+		return c, nil, ErrUnavailable
 	}
 	if s.state.Revoked {
-		return c, ErrRevoked
+		return c, nil, ErrRevoked
 	}
 	raw, e := readProtected(s.pins.LeasePath, 16<<10, false)
 	var l envelope
-	if e != nil || !canonical(raw, &l) || len(l.Signature) != ed25519.SignatureSize ||
+	if e != nil || (wantEnvelope && (len(raw) == 0 || len(raw) > 8192)) || !canonical(raw, &l) || len(l.Signature) != ed25519.SignatureSize ||
 		!canonical(l.Claims, &c) || !bytes.Equal(l.Claims, bytes.TrimSpace(l.Claims)) || !ed25519.Verify(s.pins.Issuer, append([]byte(Domain), l.Claims...), l.Signature) {
-		return Claims{}, ErrUnavailable
+		return Claims{}, nil, ErrUnavailable
 	}
 	if c.Version != 1 || c.Role != s.pins.Role || c.HostRef != s.pins.HostRef || c.ReleaseRef != s.pins.ReleaseRef ||
 		c.PolicySHA256 != s.pins.PolicySHA256 || c.Generation == 0 || c.NotBeforeUnixMS <= 0 ||
 		c.NotBeforeUnixMS > now.UnixMilli() || c.ExpiresUnixMS <= c.NotBeforeUnixMS ||
 		c.ExpiresUnixMS-c.NotBeforeUnixMS > MaxLease.Milliseconds() ||
 		(c.Status != "active" && c.Status != "revoked") {
-		return Claims{}, ErrUnavailable
+		return Claims{}, nil, ErrUnavailable
 	}
 	d := hash(l.Claims)
 	g := s.state.Generation
 	if (g == 0 && c.Generation != s.pins.InitialGeneration) || c.Generation < g ||
 		(c.Generation == g && d != s.state.Digest) {
-		return Claims{}, ErrUnavailable
+		return Claims{}, nil, ErrUnavailable
 	}
 	expired := c.Status == "active" && c.ExpiresUnixMS <= now.UnixMilli()
 	if c.Generation == g && s.state.Expired {
-		return Claims{}, ErrUnavailable
+		return Claims{}, nil, ErrUnavailable
 	}
 	if c.Generation > g || expired {
 		if e := s.save(record{Version: 1, Generation: c.Generation, Digest: d, Revoked: c.Status == "revoked", Expired: expired}); e != nil {
-			return Claims{}, ErrUnavailable
+			return Claims{}, nil, ErrUnavailable
 		}
 	}
 	if c.Status == "revoked" {
-		return Claims{}, ErrRevoked
+		return Claims{}, nil, ErrRevoked
 	}
 	if expired {
-		return Claims{}, ErrUnavailable
+		return Claims{}, nil, ErrUnavailable
 	}
-	return c, nil
+	if wantEnvelope {
+		return c, bytes.Clone(raw), nil
+	}
+	return c, nil, nil
 }
 func (c Claims) Deadline() time.Time { return time.UnixMilli(c.ExpiresUnixMS).UTC() }
 func (s *Store) String() string      { return fmt.Sprintf("%s lease store", s.pins.Role) }
