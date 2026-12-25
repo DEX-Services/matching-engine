@@ -34,12 +34,17 @@ func (r *deferredBI2XFeeHTTPRecoveryV8) ReadOriginalBI2XFeeV8(ctx context.Contex
 	}
 	return c.ReadOriginalBI2XFeeV8(ctx, l, digest)
 }
-func newStandardBI2XFeeHTTPDispatchV8(scope futuresV2Scope, epoch int64, l wallet.BI2XFeeRecoveryLeaseV8, leaseSHA, kind string, a wallet.BI2XFeeFreshAuthorityV8, prestate, executor *wallet.AtomicBI2XFeeV8Client) (*standardBI2XFeeFreshDispatchV8, error) {
-	if prestate == nil || executor == nil || !prestate.MatchesRole("PRESTATE", scope.Release, scope.Symbol, scope.Writer, epoch, scope.Epoch, leaseSHA) || !executor.MatchesFreshAuthority(a) || !prestate.SeparateRole(executor) {
+func newStandardBI2XFeeHTTPDispatchV8(scope futuresV2Scope, epoch int64, l wallet.BI2XFeeRecoveryLeaseV8, leaseSHA, kind string, a wallet.BI2XFeeFreshAuthorityV8, prestate, executor *wallet.AtomicBI2XFeeV8Client, journal *wallet.BI2XFeeAttemptJournalV8) (*standardBI2XFeeFreshDispatchV8, error) {
+	if prestate == nil || executor == nil || !prestate.MatchesRole("PRESTATE", scope.Release, scope.Symbol, scope.Writer, epoch, scope.Epoch, leaseSHA) || !executor.MatchesFreshAuthority(a) || !executor.MatchesAttemptJournal(journal) || !prestate.SeparateRole(executor) {
 		return nil, errV2LaneAuthority
 	}
 	r := &deferredBI2XFeeHTTPRecoveryV8{prestate: prestate, executor: executor}
-	return newStandardBI2XFeeFreshDispatchV8(scope, epoch, l, leaseSHA, kind, a, prestate, executor, r)
+	g, e := newStandardBI2XFeeFreshDispatchV8(scope, epoch, l, leaseSHA, kind, a, prestate, executor, r)
+	if e != nil {
+		return nil, e
+	}
+	g.journal = journal
+	return g, nil
 }
 
 // Protected orchestration must durably retain these original inputs and
@@ -64,7 +69,7 @@ func (g *standardBI2XFeeFreshDispatchV8) attachHTTPRecovery(c *wallet.AtomicBI2X
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	r, ok := g.original.(*deferredBI2XFeeHTTPRecoveryV8)
-	if !ok || r == nil || !g.used || g.pending == nil || !c.MatchesFreshPending(g.pending.verified) || !r.prestate.SeparateRole(c) || !r.executor.SeparateRole(c) {
+	if !ok || r == nil || !g.used || g.pending == nil || !c.MatchesFreshPending(g.pending.verified) || !c.MatchesRetainedJournal(g.journal) || !r.prestate.SeparateRole(c) || !r.executor.SeparateRole(c) {
 		return wallet.ErrUnknown
 	}
 	r.mu.Lock()
@@ -154,8 +159,8 @@ func (g *standardBI2XFeeFreshDispatchV8) recoverHTTPOriginal(ctx context.Context
 // The client is explicitly configured with independently retained original
 // full proof, lease and authentication time and one exact original digest.
 // No fresh dispatch is created, and historical output remains read-only.
-func newStandardBI2XFeeHTTPRecoveryAttemptV8(ctx context.Context, scope futuresV2Scope, epoch int64, l wallet.BI2XFeeRecoveryLeaseV8, p wallet.OwnerModeRecoveryPinV3, cp, cpSig []byte, c *wallet.AtomicBI2XFeeV8Client) (*standardBI2XFeeRecoveryAttempt, error) {
-	if c == nil || ctx == nil || ctx.Err() != nil || scope.Checkpoint != p.CurrentCheckpointRef || !c.MatchesRole("RECOVERY", scope.Release, scope.Symbol, scope.Writer, epoch, scope.Epoch, p.LeaseSHA256) {
+func newStandardBI2XFeeHTTPRecoveryAttemptV8(ctx context.Context, scope futuresV2Scope, epoch int64, l wallet.BI2XFeeRecoveryLeaseV8, p wallet.OwnerModeRecoveryPinV3, cp, cpSig []byte, c *wallet.AtomicBI2XFeeV8Client, journal *wallet.BI2XFeeAttemptJournalV8) (*standardBI2XFeeRecoveryAttempt, error) {
+	if c == nil || journal == nil || !c.MatchesRetainedJournal(journal) || ctx == nil || ctx.Err() != nil || scope.Checkpoint != p.CurrentCheckpointRef || !c.MatchesRole("RECOVERY", scope.Release, scope.Symbol, scope.Writer, epoch, scope.Epoch, p.LeaseSHA256) {
 		return nil, errV2LaneAuthority
 	}
 	observed, e := c.ObserveOriginalV8(ctx, l, p, cp, cpSig)
@@ -164,8 +169,8 @@ func newStandardBI2XFeeHTTPRecoveryAttemptV8(ctx context.Context, scope futuresV
 	}
 	in, _, _, ok := observed.Evidence()
 	digest, good := observed.PlanSHA256()
-	if !ok || !good {
+	if !ok || !good || !journal.MatchesRecovery(in) {
 		return nil, wallet.ErrUnknown
 	}
-	return newStandardBI2XFeeRecoveryAttempt(standardBI2XFeeRecoveryBinding{scope: scope, releaseEpoch: epoch, lease: l, reader: c}, in, p.LeaseSHA256, digest)
+	return newStandardBI2XFeeRecoveryAttempt(standardBI2XFeeRecoveryBinding{scope: scope, releaseEpoch: epoch, lease: l, reader: c, journal: journal}, in, p.LeaseSHA256, digest)
 }

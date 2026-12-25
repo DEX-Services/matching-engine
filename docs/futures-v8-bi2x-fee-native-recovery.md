@@ -108,3 +108,48 @@ signed observation and two exact original reads; an expired or changed
 view and a lost acknowledgement cannot authorize a resend. This source
 adds no listener, signer, credential, native execution, live gate or
 cross-restart dispatch-journal provisioning.
+
+## Durable original attempt barrier
+
+The concrete V8 executor now requires an explicitly pinned existing
+owner-private `attempts.v8.jsonl` journal under an explicitly provisioned
+canonical exclusive directory. The protected pin names the exact physical
+release, epoch, BI2X symbol, store reference, canonical first-line digest,
+and actual file device/inode. The constructor never creates, replaces,
+truncates, repairs, or rotates it. The file is exclusively locked and
+bounded; canonical chained append records are checked on open and before
+each write, and the exact append is fsynced and read back before a
+process-local one-use send capability is available. A corrupt, partial,
+missing, full or ambiguous journal holds new admission. An externally
+restored storage snapshot, alternate host, or operator replacement is not
+proved safe by this single-file local durability mechanism; the actual
+native global identities and independent deployment storage controls
+remain mandatory. No runtime provisioning is added by this source.
+
+Before the protected native attempt, after both verified current images
+and the final original proof check, the matcher retains the exact bounded
+canonical original plan, actual full detached signed proof (including the
+public signed mark-reader envelope if applicable, not a writer credential),
+actual authentication milliseconds, original lease **digest**, owner and
+order/action identity, original native signer-roster digest and recovery
+signer pin. A different new plan cannot enter while one original remains
+unresolved. The concrete executor consumes the in-process attempt permit
+before sending; it cannot be reconstructed from the file after restart.
+An expiry, failed write, lost ACK or unknown result grants no resend or
+recovery pin replacement. A skipped transport after the durability
+barrier also remains pending. A post-attempt or restart recovery client
+must match the precise retained original and original roles before any
+original observation; a current lease/checkpoint still requires its
+own independently verified current proof.
+
+Only two equal actual original reads under the independently signed
+recovery observation and exact original proof can durably append the
+verified native original outcome. Replaying the same outcome is
+idempotent, and completed owner/order or exit-action identities cannot
+be submitted again. The retained outcome is historical evidence, never
+a current Book, and the current mirror still requires the previous exact
+current-post checks and expiry following the durable append. The journal
+stores no raw writer token, TLS credentials, signing key or role grant.
+The focused synthetic reopen tests exercise real local file locking,
+fsync and original replay; they do not install a production file, test
+host/disk failure, prove multi-host fencing or fund a native effect.

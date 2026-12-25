@@ -201,6 +201,9 @@ func TestAtomicBI2XFeeV8TransportExecuteAndPrestate(t *testing.T) {
 	}
 	leaseSHA := ownerModeDigestV3([]byte(l.token))
 	cfg := AtomicBI2XFeeV8ClientConfig{TLS: v8ClientFixtureTLS(t), ServerSPKISHA256: rnTestHash("fixture peer"), ReleaseRef: cxt.release, ReleaseEpoch: cxt.epoch, WriterGeneration: cxt.generation, Mode: "EXIT", LeaseSHA256: leaseSHA, ExpectedKind: "CANCEL", ExpectedOuterPlanSHA256: ownerModeDigestV3(plan), NativePins: f.pin.OriginalPins}
+	journal, pin := v8SyntheticJournal(t, cxt.release, cxt.epoch)
+	defer journal.Close()
+	cfg.AttemptJournal = journal
 	client, e := NewAtomicBI2XFeeV8Client(cfg)
 	if e != nil {
 		t.Fatal(e)
@@ -220,12 +223,39 @@ func TestAtomicBI2XFeeV8TransportExecuteAndPrestate(t *testing.T) {
 	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, bad); e == nil || calls != 0 {
 		t.Fatal("wrong original signature reached role")
 	}
+	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e == nil || calls != 0 {
+		t.Fatal("undurable concrete send")
+	}
+	v := v8FreshJournalPlan(t, f, plan, proof, leaseSHA, time.Now().UnixMilli())
+	if e = journal.Claim(v); e != nil {
+		t.Fatal("durable claim", e)
+	}
 	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e != ErrUnknown || calls != 1 {
 		t.Fatal("exact native attempt unknown", e)
 	}
 	if _, e = client.ReadOriginalBI2XFeeV8(t.Context(), l, cfg.ExpectedOuterPlanSHA256); e == nil || calls != 1 {
 		t.Fatal("executor exposed original role")
 	}
+	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e == nil || calls != 1 {
+		t.Fatal("permit replay")
+	}
+	journal.Close()
+	journal, e = OpenBI2XFeeAttemptJournalV8(pin)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer journal.Close()
+	cfg.AttemptJournal = journal
+	restarted, e := NewAtomicBI2XFeeV8Client(cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer restarted.Close()
+	restarted.http = client.http
+	if _, e = restarted.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e == nil || calls != 1 {
+		t.Fatal("restart resent original")
+	}
+	cfg.AttemptJournal = nil
 	cfg.Mode = "PRESTATE"
 	cfg.ExpectedKind, cfg.ExpectedOuterPlanSHA256 = "", ""
 	cfg.NativePins = BI2XFeeNativePinsV8{}

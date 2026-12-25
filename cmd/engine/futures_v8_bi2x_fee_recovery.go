@@ -17,10 +17,12 @@ type standardBI2XFeeNativeRecoveryReader interface {
 	ReadOriginalBI2XFeeV8(context.Context, wallet.BI2XFeeRecoveryLeaseV8, string) ([]byte, error)
 }
 type standardBI2XFeeRecoveryBinding struct {
-	scope        futuresV2Scope
-	releaseEpoch int64
-	lease        wallet.BI2XFeeRecoveryLeaseV8
-	reader       standardBI2XFeeNativeRecoveryReader
+	scope          futuresV2Scope
+	releaseEpoch   int64
+	lease          wallet.BI2XFeeRecoveryLeaseV8
+	reader         standardBI2XFeeNativeRecoveryReader
+	journal        *wallet.BI2XFeeAttemptJournalV8
+	provisionalSHA string
 }
 type standardBI2XFeeRecoveryAttempt struct {
 	binding           standardBI2XFeeRecoveryBinding
@@ -39,7 +41,7 @@ func (a *standardBI2XFeeRecoveryAttempt) valid() bool {
 }
 func newStandardBI2XFeeRecoveryAttempt(b standardBI2XFeeRecoveryBinding, in wallet.BI2XFeeRecoveryInputsV8, leaseSHA, planSHA string) (*standardBI2XFeeRecoveryAttempt, error) {
 	a := &standardBI2XFeeRecoveryAttempt{binding: b, inputs: in, planSHA: planSHA, leaseSHA: leaseSHA}
-	if !a.valid() {
+	if !a.valid() || (b.journal != nil && !b.journal.MatchesRecovery(in)) {
 		return nil, errV2LaneAuthority
 	}
 	return a, nil
@@ -85,8 +87,13 @@ func (a *standardBI2XFeeRecoveryAttempt) originalReplay(ctx context.Context) ([]
 	}
 	o, ok := v.OriginalOutcome()
 	p, good := again.OriginalOutcome()
-	if !ok || !good || !bytes.Equal(o, p) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+	if !ok || !good || !bytes.Equal(o, p) || (a.binding.provisionalSHA != "" && standardV2PreflightDigest(o) != a.binding.provisionalSHA) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
 		return nil, wallet.ErrUnknown
+	}
+	if a.binding.journal != nil {
+		if e := a.binding.journal.Resolve(checked, a.inputs, raw, second, a.binding.provisionalSHA); e != nil || !a.stillFresh(checked, again) {
+			return nil, wallet.ErrUnknown
+		}
 	}
 	return o, nil
 }
@@ -150,9 +157,15 @@ func (a *standardBI2XFeeRecoveryAttempt) restoreCurrent(ctx context.Context) (*s
 	current, _, currentOK := again.CurrentBook()
 	o, ok := v.OriginalOutcome()
 	p, good := again.OriginalOutcome()
-	if !currentOK || current != m || !ok || !good || !bytes.Equal(o, p) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
+	if !currentOK || current != m || !ok || !good || !bytes.Equal(o, p) || (a.binding.provisionalSHA != "" && standardV2PreflightDigest(o) != a.binding.provisionalSHA) || !a.stillFresh(checked, v) || !a.stillFresh(checked, again) {
 		ref.Stop()
 		return nil, wallet.ErrUnknown
+	}
+	if a.binding.journal != nil {
+		if e := a.binding.journal.Resolve(checked, a.inputs, raw, second, a.binding.provisionalSHA); e != nil || !a.stillFresh(checked, again) {
+			ref.Stop()
+			return nil, wallet.ErrUnknown
+		}
 	}
 	return &standardBI2XFeeRecoveredMirror{ref: ref, signed: m, original: o}, nil
 }

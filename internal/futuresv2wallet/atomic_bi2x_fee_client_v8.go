@@ -23,6 +23,7 @@ type AtomicBI2XFeeV8ClientConfig struct {
 	CloseEnabled                                          bool
 	ExpectedKind, ExpectedOuterPlanSHA256                 string
 	NativePins                                            BI2XFeeNativePinsV8
+	AttemptJournal                                        *BI2XFeeAttemptJournalV8
 	OriginalPlan                                          []byte
 	OriginalProof                                         BI2XFeeNativeProofV8
 	OriginalLeaseSHA256                                   string
@@ -47,6 +48,7 @@ type AtomicBI2XFeeV8Client struct {
 	originalAuthMillis, latestExpiry                                               int64
 	currentCheckpoint, recovery                                                    OwnerFeeSignerPinV1
 	http                                                                           *http.Client
+	journal                                                                        *BI2XFeeAttemptJournalV8
 }
 
 func v8TransportSignerEmpty(x OwnerFeeSignerPinV1) bool { return x.Ref == "" && len(x.Key) == 0 }
@@ -161,6 +163,13 @@ func NewAtomicBI2XFeeV8Client(p AtomicBI2XFeeV8ClientConfig) (*AtomicBI2XFeeV8Cl
 		return nil, fail
 	}
 	recoveryEmpty := p.OriginalPlan == nil && v8TransportProofEmpty(p.OriginalProof) && p.OriginalLeaseSHA256 == "" && p.OriginalAuthenticationMillis == 0 && p.CurrentLatestExpiryUnix == 0 && v8TransportSignerEmpty(p.CurrentCheckpointSigner) && v8TransportSignerEmpty(p.RecoverySigner)
+	if p.Mode == "OPEN" || p.Mode == "EXIT" {
+		if !p.AttemptJournal.Matches(p.ReleaseRef, p.TLS.Symbol, p.ReleaseEpoch) {
+			return nil, fail
+		}
+	} else if p.AttemptJournal != nil {
+		return nil, fail
+	}
 	var path string
 	switch p.Mode {
 	case "PRESTATE":
@@ -258,7 +267,7 @@ func NewAtomicBI2XFeeV8Client(p AtomicBI2XFeeV8ClientConfig) (*AtomicBI2XFeeV8Cl
 		h.CloseIdleConnections()
 		return nil, fail
 	}
-	return &AtomicBI2XFeeV8Client{base: base, writer: p.TLS.Writer, release: p.ReleaseRef, mode: p.Mode, kind: p.ExpectedKind, expectedSHA: p.ExpectedOuterPlanSHA256, leaseSHA: p.LeaseSHA256, writerURI: p.TLS.WriterURI, walletURI: p.TLS.WalletURI, releaseEpoch: p.ReleaseEpoch, generation: p.WriterGeneration, closeEnabled: p.CloseEnabled, nativePins: p.NativePins, originalPlan: p.OriginalPlan, originalProof: p.OriginalProof, originalLeaseSHA: p.OriginalLeaseSHA256, originalAuthMillis: p.OriginalAuthenticationMillis, latestExpiry: p.CurrentLatestExpiryUnix, currentCheckpoint: p.CurrentCheckpointSigner, recovery: p.RecoverySigner, http: h}, nil
+	return &AtomicBI2XFeeV8Client{base: base, writer: p.TLS.Writer, release: p.ReleaseRef, mode: p.Mode, kind: p.ExpectedKind, expectedSHA: p.ExpectedOuterPlanSHA256, leaseSHA: p.LeaseSHA256, writerURI: p.TLS.WriterURI, walletURI: p.TLS.WalletURI, releaseEpoch: p.ReleaseEpoch, generation: p.WriterGeneration, closeEnabled: p.CloseEnabled, nativePins: p.NativePins, originalPlan: p.OriginalPlan, originalProof: p.OriginalProof, originalLeaseSHA: p.OriginalLeaseSHA256, originalAuthMillis: p.OriginalAuthenticationMillis, latestExpiry: p.CurrentLatestExpiryUnix, currentCheckpoint: p.CurrentCheckpointSigner, recovery: p.RecoverySigner, http: h, journal: p.AttemptJournal}, nil
 }
 func (c *AtomicBI2XFeeV8Client) Close() {
 	if c != nil && c.http != nil {
@@ -273,6 +282,9 @@ func (c *AtomicBI2XFeeV8Client) MatchesRole(mode, release, symbol, writer string
 }
 func (c *AtomicBI2XFeeV8Client) SeparateRole(d *AtomicBI2XFeeV8Client) bool {
 	return c != nil && d != nil && c.mode != d.mode && c.base != d.base && c.writerURI != d.writerURI && c.walletURI != d.walletURI && c.writerURI != d.walletURI && c.walletURI != d.writerURI
+}
+func (c *AtomicBI2XFeeV8Client) MatchesAttemptJournal(s *BI2XFeeAttemptJournalV8) bool {
+	return c != nil && c.journal != nil && c.journal == s && c.journal.Matches(c.release, bi2xAtomicSymbol, c.releaseEpoch)
 }
 func (c *AtomicBI2XFeeV8Client) MatchesFreshAuthority(a BI2XFeeFreshAuthorityV8) bool {
 	p := a.pin.Head
@@ -387,7 +399,7 @@ func (c *AtomicBI2XFeeV8Client) SubmitBI2XFeeV8(ctx context.Context, l BI2XFeeRe
 	}
 	plan = bytes.Clone(plan)
 	proof, ok := ownBI2XFeeRecoveryOriginalV8(proof, kind)
-	if !ok || ownerModeDigestV3(plan) != c.expectedSHA {
+	if !ok || ownerModeDigestV3(plan) != c.expectedSHA || !c.journal.consume(plan, proof, kind, c.leaseSHA, c.nativePins) {
 		return nil, ErrAuthority
 	}
 	p, _, ok := bi2xFeeRecoveryPlanContextV8(plan, kind)

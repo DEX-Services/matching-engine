@@ -35,6 +35,7 @@ type standardBI2XFeeFreshDispatchV8 struct {
 	executor       standardBI2XFeeExecutorV8
 	original       standardBI2XFeeNativeRecoveryReader
 	pending        *standardBI2XFeeFreshPendingV8
+	journal        *wallet.BI2XFeeAttemptJournalV8
 }
 type standardBI2XFeeFreshPendingV8 struct {
 	verified                wallet.BI2XFeeFreshPlanV8
@@ -195,11 +196,23 @@ func (g *standardBI2XFeeFreshDispatchV8) submit(ctx context.Context, observation
 	if !ok || !bytes.Equal(raw, plan) || checked.Err() != nil || time.Now().UTC().UnixMilli() >= expiry {
 		return "", errV2LaneAuthority
 	}
+	// Concrete transport cannot send without this fsynced immutable claim.
+	// If expiry crosses the durability barrier, preserve the pending attempt
+	// and never send or recreate a permit after restart.
+	if g.journal != nil {
+		if e := g.journal.Claim(final); e != nil {
+			return "", wallet.ErrUnknown
+		}
+		defer g.journal.DiscardPermit(final.PlanSHA256())
+	}
 	if observation != nil {
 		observation.used = true
 	}
 	g.used = true
 	g.pending = &standardBI2XFeeFreshPendingV8{verified: final, planSHA: final.PlanSHA256()}
+	if checked.Err() != nil || time.Now().UTC().UnixMilli() >= expiry {
+		return g.pending.planSHA, wallet.ErrUnknown
+	}
 	// Never turn transport error, raw acknowledgement or timeout into a
 	// retryable "no effect". Preserve exact original identity before calling.
 	original, sendErr := g.executor.SubmitBI2XFeeV8(checked, g.lease, g.kind, raw, full)
@@ -220,7 +233,7 @@ func (g *standardBI2XFeeFreshDispatchV8) recoverAttempt(ctx context.Context, p w
 	}
 	scope := g.scope
 	scope.Checkpoint = p.CurrentCheckpointRef
-	return newStandardBI2XFeeRecoveryAttempt(standardBI2XFeeRecoveryBinding{scope: scope, releaseEpoch: g.releaseEpoch, lease: g.lease, reader: g.original}, in, g.leaseSHA, g.pending.planSHA)
+	return newStandardBI2XFeeRecoveryAttempt(standardBI2XFeeRecoveryBinding{scope: scope, releaseEpoch: g.releaseEpoch, lease: g.lease, reader: g.original, journal: g.journal, provisionalSHA: g.pending.provisionalSHA}, in, g.leaseSHA, g.pending.planSHA)
 }
 func (g *standardBI2XFeeFreshDispatchV8) recoverCurrent(ctx context.Context, p wallet.OwnerModeRecoveryPinV3, manifest, signature, currentCP, currentCPSig []byte) (*standardBI2XFeeRecoveredMirror, error) {
 	if g == nil {

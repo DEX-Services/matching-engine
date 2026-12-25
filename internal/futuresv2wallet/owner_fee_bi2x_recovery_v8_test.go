@@ -19,7 +19,7 @@ type bi2xFeeRecoveryFixtureV8 struct {
 	preBook, postBook                     bi2xFeeNativeBookV8
 }
 
-func bi2xFeeSignedCancelFixtureV8(t *testing.T) bi2xFeeRecoveryFixtureV8 {
+func bi2xFeeSignedCancelFixtureV8(t *testing.T, observed ...int64) bi2xFeeRecoveryFixtureV8 {
 	t.Helper()
 	f := newBI2XExitRecoveryFixtureV1(t, "CANCEL")
 	inner, e := DecodeBI2XAtomicExitPlanV1(f.plan)
@@ -27,6 +27,10 @@ func bi2xFeeSignedCancelFixtureV8(t *testing.T) bi2xFeeRecoveryFixtureV8 {
 		t.Fatal(e)
 	}
 	d := &inner.Plan
+	if len(observed) == 1 {
+		d.ObservedUnix = observed[0]
+		d.ExpiresUnix = observed[0] + 60
+	}
 	d.SourceSequence, d.BookSequence = 2, 2
 	openingTerms := rnTestHash("immutable original fee terms")
 	priorOuter := rnTestHash("prior original opening")
