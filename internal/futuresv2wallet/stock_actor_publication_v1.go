@@ -82,11 +82,15 @@ func StockActorPublicationHeadersV1(key []byte, destination string) ([]StockActo
 	return headers, original, nil
 }
 func stockActorTopicV1(s string) bool {
-	if !strings.HasPrefix(s, StockActorPublicationTopicPrefixV1) || len(s) <= len(StockActorPublicationTopicPrefixV1) || len(s) > 120 {
+	if !strings.HasPrefix(s, StockActorPublicationTopicPrefixV1) || len(s) <= len(StockActorPublicationTopicPrefixV1) || len(s) > 100 {
+		return false
+	}
+	suffix := s[len(StockActorPublicationTopicPrefixV1):]
+	if !((suffix[0] >= 'a' && suffix[0] <= 'z') || (suffix[0] >= '0' && suffix[0] <= '9')) {
 		return false
 	}
 	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
 			return false
 		}
 	}
@@ -148,7 +152,7 @@ func OwnStockActorPublicationAdmissionPinV1(p StockActorPublicationAdmissionPinV
 	p.ReceiptVerifier.Key = bytes.Clone(p.ReceiptVerifier.Key)
 	if !feeSignerPinGoodV1(p.AdmissionSigner) || !feeSignerPinGoodV1(p.ReceiptVerifier) || a.Version != 1 || a.Role != StockActorPublicationAdmissionRoleV1 || a.SignerRef != p.AdmissionSigner.Ref || a.ReceiptVerifierRef != p.ReceiptVerifier.Ref || a.ReceiptVerifierKeySHA256 != ownerModeDigestV3(p.ReceiptVerifier.Key) ||
 		!ownerModeIDsV3(a.ApprovalRef, a.AttemptRef, a.ProducerRef, a.ClusterID) || !stockActorTopicV1(a.Topic) || a.Partition != 0 || a.IssuedUnix < 1 || a.ExpiresUnix <= a.IssuedUnix || a.ExpiresUnix > q.ExpiresUnix || a.ExpiresUnix > 999999999999 ||
-		a.ReviewApprovalRef != q.ReadApprovalRef || a.ReviewApprovalSHA256 != q.ReadApprovalSHA256 || a.Head != q.Head || a.GrantEpoch != q.GrantEpoch || a.GrantSHA256 != q.GrantSHA256 || a.Destination != q.Destination || a.PreviousDispatch != q.PreviousDispatch || a.PreviousEventSHA256 != q.PreviousEventSHA256 || a.ApprovalRef == q.ReadApprovalRef || a.ProducerRef == a.Head.WriterID ||
+		a.ReviewApprovalRef != q.ReadApprovalRef || a.ReviewApprovalSHA256 != q.ReadApprovalSHA256 || a.Head != q.Head || a.GrantEpoch != q.GrantEpoch || a.GrantSHA256 != q.GrantSHA256 || a.Destination != q.Destination || a.PreviousDispatch != q.PreviousDispatch || a.PreviousEventSHA256 != q.PreviousEventSHA256 || a.ApprovalRef == q.ReadApprovalRef || a.ProducerRef == a.Head.WriterID || a.ProducerRef == q.CurrentCheckpointSigner.Ref || a.ProducerRef == q.ReadApprovalSignerRef || a.ReceiptVerifierRef == a.Head.WriterID || a.SignerRef == a.Head.WriterID ||
 		!ownerModeDigestsV3(a.ReviewSHA256, a.IndependentOriginalProofSHA256, a.KeySHA256, a.HeadersSHA256) || a.ReviewSHA256 == a.IndependentOriginalProofSHA256 {
 		return z, false
 	}

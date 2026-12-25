@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 func stockActorPreparedFixtureV1(t *testing.T, now int64) (StockActorPreparedClaimV1, StockActorPublicationClaimV1, StockActorPublicationAdmissionInputsV1, StockPublicationPreflightPinV1, []byte) {
 	t.Helper()
 	r, _, _ := unionOldFixtureV1(t, "OPEN_OWNER", false)
+	r.GrantSHA256 = ownerModeDigestV3([]byte(strings.Repeat("g", 43)))
 	current, cp, sig := unionCurrentFixtureV1(t, r, now)
 	q, raw := sealUnionIndependentFixtureV1(t, &r, current, cp, sig, now)
 	f := newRecoveryFixtureV3(t, "post-only")

@@ -18,12 +18,19 @@ import (
 // The independently signed publication admission and actual semantic
 // original/current review must agree. It is not a native claim, nor a permit.
 type StockActorPreparedClaimV1 struct {
-	pin       StockActorPublicationAdmissionPinV1
-	admission StockActorPublicationVerifiedAdmissionV1
-	inputs    StockActorPublicationAdmissionInputsV1
+	pin             StockActorPublicationAdmissionPinV1
+	admission       StockActorPublicationVerifiedAdmissionV1
+	inputs          StockActorPublicationAdmissionInputsV1
+	proofSignerSPKI []string
 }
 
 func PrepareStockActorClaimV1(pin StockActorPublicationAdmissionPinV1, in StockActorPublicationAdmissionInputsV1, preflightPin StockPublicationPreflightPinV1, preflightRaw []byte, now int64) (StockActorPreparedClaimV1, error) {
+	return prepareStockActorAdmissionV1(pin, in, preflightPin, preflightRaw, "CLAIM", now)
+}
+
+// Shared exact semantic preflight verification; callers separately bind a
+// receipt approval to its authenticated original native claim.
+func prepareStockActorAdmissionV1(pin StockActorPublicationAdmissionPinV1, in StockActorPublicationAdmissionInputsV1, preflightPin StockPublicationPreflightPinV1, preflightRaw []byte, purpose string, now int64) (StockActorPreparedClaimV1, error) {
 	var z StockActorPreparedClaimV1
 	if len(preflightRaw) == 0 || len(preflightRaw) > StockPublicationPreflightMaxV1 {
 		return z, ErrAuthority
@@ -36,7 +43,7 @@ func PrepareStockActorClaimV1(pin StockActorPublicationAdmissionPinV1, in StockA
 
 	p, ok := OwnStockActorPublicationAdmissionPinV1(pin)
 	q, good := OwnStockPublicationPreflightPinV1(preflightPin, now)
-	if !ok || !good || p.Expected.Purpose != "CLAIM" || q.Mode != StockPublicationActiveReviewModeV1 || !reflect.DeepEqual(p.Review, *q.Active) || p.Expected.ReviewSHA256 != q.NativeReviewSHA256 || p.Expected.IndependentOriginalProofSHA256 != q.RetainedProofSHA256 {
+	if !ok || !good || p.Expected.Purpose != purpose || q.Mode != StockPublicationActiveReviewModeV1 || !reflect.DeepEqual(p.Review, *q.Active) || p.Expected.ReviewSHA256 != q.NativeReviewSHA256 || p.Expected.IndependentOriginalProofSHA256 != q.RetainedProofSHA256 {
 		return z, ErrAuthority
 	}
 	env, e := DecodeStockPublicationPreflightV1(preflightRaw, q, now)
@@ -60,14 +67,26 @@ func PrepareStockActorClaimV1(pin StockActorPublicationAdmissionPinV1, in StockA
 	if !ok || e != nil || k != (StockActorPublicationKeyV1{1, StockActorPublicationLaneV1, ref.ReleaseRef, ref.ReleaseEpoch, ref.Symbol, ref.DispatchNo, ref.Actor, ref.ItemRef, ref.NativeTxID, ref.PlanSHA256, ref.OutcomeSHA256, ref.EventSHA256}) || !bytes.Equal(event, original) {
 		return z, ErrAuthority
 	}
-	return StockActorPreparedClaimV1{p, ad, in}, nil
+	for _, role := range []OwnerFeeSignerPinV1{p.AdmissionSigner, p.ReceiptVerifier} {
+		spki, e := x509.MarshalPKIXPublicKey(role.Key)
+		if e != nil {
+			return z, ErrAuthority
+		}
+		for _, h := range held.proofSignerSPKI {
+			if ownerModeDigestV3(spki) == h {
+				return z, ErrAuthority
+			}
+		}
+	}
+	return StockActorPreparedClaimV1{p, ad, in, append([]string(nil), held.proofSignerSPKI...)}, nil
 }
 
 // These two opaque types are intentionally not created by a public raw
 // decoder. Only the concrete independently configured native role client
 // can create them on authenticated exact native original readback. CLAIMED
 // on its one fresh request creates the one-use permit; RECONCILE_ONLY never
-// creates it. The role/endpoint is not yet supplied by the canonical peer.
+// creates it. Only the fixed private protected native role issues that
+// opaque result, not another adapter or a caller-supplied decoded reply.
 // Merely holding a signed admission or receipt, even a valid one, cannot
 // construct or restore a send permit after process restart.
 type StockActorNativeClaimOriginalV1 struct {

@@ -34,6 +34,16 @@ func TestStockActorPublicationAdmissionClaimReceiptV1(t *testing.T) {
 			if e != nil {
 				t.Fatal("signed admission", e)
 			}
+			claimRequest := StockActorPublicationClaimRequestV1{h.Symbol, in}
+			if q, e := DecodeStockActorPublicationClaimRequestV1(recoveryJSONV3(t, claimRequest)); e != nil || q.Symbol != h.Symbol || !bytes.Equal(q.Admission.KeyOriginal, key) {
+				t.Fatal("canonical protected claim request", e)
+			}
+			if _, e := DecodeStockActorPublicationClaimRequestV1(recoveryJSONV3(t, StockActorPublicationClaimRequestV1{"BI2X-BI2XUSD", in})); e == nil {
+				t.Fatal("BI2X claim fallback")
+			}
+			if stockActorTopicV1(StockActorPublicationTopicPrefixV1+"bad.topic") || stockActorTopicV1(StockActorPublicationTopicPrefixV1+"bad_topic") {
+				t.Fatal("unsupported legacy broker grammar widened")
+			}
 			claim := StockActorPublicationClaimV1{1, "CLAIMED", a.AttemptRef, a.ApprovalRef, "91", 106, key, headersRaw, r.EventOriginal, a.ReviewSHA256, a.GrantEpoch, a.GrantSHA256, a.PreviousDispatch, a.PreviousEventSHA256, a.PreviousReceiptSHA256, a.ExpiresUnix}
 			got, e := DecodeStockActorPublicationClaimV1(recoveryJSONV3(t, claim), ad, 106)
 			if e != nil || got.Status != "CLAIMED" {
@@ -65,6 +75,14 @@ func TestStockActorPublicationAdmissionClaimReceiptV1(t *testing.T) {
 			if _, e = VerifyStockActorPublicationAdmissionV1(pin, badIn, 106); e == nil {
 				t.Fatal("unsigned review cannot authorize")
 			}
+			for _, ref := range []string{review.CurrentCheckpointSigner.Ref, review.ReadApprovalSignerRef} {
+				alias := a
+				alias.ProducerRef = ref
+				ap, ai := approve(alias)
+				if _, e = VerifyStockActorPublicationAdmissionV1(ap, ai, 106); e == nil {
+					t.Fatal("producer aliases independent current approval")
+				}
+			}
 			badA := a
 			badA.GrantEpoch++
 			bp, bi := approve(badA)
@@ -93,6 +111,16 @@ func TestStockActorPublicationAdmissionClaimReceiptV1(t *testing.T) {
 				t.Fatal("distinct current approval of exact already signed receipt", e)
 			}
 
+			importRequest := StockActorPublicationReceiptImportRequestV1{h.Symbol, receiptAd, ri}
+			if q, e := DecodeStockActorPublicationReceiptImportRequestV1(recoveryJSONV3(t, importRequest)); e != nil || !bytes.Equal(q.Receipt.ReceiptOriginal, ri.ReceiptOriginal) {
+				t.Fatal("canonical protected receipt import", e)
+			}
+			if _, e := DecodeStockActorPublicationClaimRequestV1(recoveryJSONV3(t, importRequest)); e == nil {
+				t.Fatal("receipt request accepted by claim")
+			}
+			if _, e := DecodeStockActorPublicationReceiptImportRequestV1(recoveryJSONV3(t, claimRequest)); e == nil {
+				t.Fatal("claim request accepted by receipt")
+			}
 			vr, e := VerifyStockActorPublicationReceiptV1(receiptPin, rad, ri, 109)
 			if e != nil {
 				t.Fatal("exact independent durable observation receipt", e)
