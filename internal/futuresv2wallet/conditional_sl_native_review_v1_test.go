@@ -319,6 +319,21 @@ func TestConditionalSLNativeTerminalExactCommitV1(t *testing.T) {
 	if _, e = VerifyConditionalSLCurrentCommitV1(v, post, groupRaw, protectSignV1(3, ConditionalProtectionReceiptDomainV1, groupRaw), gp, 117); e != nil {
 		t.Fatal("independent actual signed synthetic current group commit", e)
 	}
+	// Adjacent positive roster cannot promote raw consumption without
+	// the full independently signed original receipt and same-XID proof.
+	candidate := SLIntentNativeCandidateV1{IntentSHA256: ownerModeDigestV3(r.IntentOriginal), GroupVersion: 1, ActionRef: term.ActionRef, EffectID: term.EffectID, ClosePlanSHA256: term.ClosePlanSHA256, ProofSHA256: tp.CloseProofsSHA256, IntentOriginal: r.IntentOriginal, StateOriginal: r.StateOriginal, StateKeyDigest: r.StateKeyDigest, StateSignature: r.StateSignature, MarkOriginal: r.MarkOriginal, MarkKeyDigest: r.MarkKeyDigest, MarkSignature: r.MarkSignature, ClosePlanOriginal: r.ClosePlanOriginal, CloseProofsOriginal: r.CloseProofsOriginal, ApprovalUntilMicros: 118000000, PlanApprovalUntilMicros: 124000000, Status: "CONSUMED_NATIVE_ORIGINAL", Consumption: &SLIntentRosterConsumptionV1{NativeTxID: term.NativeTxID, TerminalSHA256: tp.TerminalSHA256, ReceiptSHA256: term.CloseReceiptSHA256, PostSourceSHA256: term.ActualPostSourceSHA256, PostBookSHA256: term.ActualPostBookSHA256, OutboxSHA256: term.OutboxSHA256}}
+	rosterPin, rosterRaw := sealSLPositiveReviewRosterV1(t, ConditionalSLNativeReadPinV1{p, ownerModeDigestV3(raw), pin.IndependentReadProofSHA256}, raw, []SLIntentNativeCandidateV1{candidate}, 124, 117)
+	roster, e := VerifyConditionalSLIntentRosterV1(rosterRaw, rosterPin, post, old, arm, opening, openingPlan, 117)
+	if e != nil {
+		t.Fatal("consumed native original roster", e)
+	}
+	consumed, e := VerifyConditionalSLRosterConsumedOriginalV1(roster, pending, original, tp, 117)
+	if actual, ok := consumed.OriginalReceipt(117); e != nil || !ok || !bytes.Equal(actual, receiptRaw) {
+		t.Fatal("exact consumed original through typed reconciliation", e)
+	}
+	if _, e = VerifyConditionalSLRosterConsumedOriginalV1(roster, pending, AtomicV3VerifiedExitRecovery{}, tp, 117); e == nil {
+		t.Fatal("raw consumption is not independently signed original")
+	}
 	event.Destination = "wrong-but-structurally-valid"
 	r.CloseOutboxOriginal = recoveryJSONV3(t, event)
 	term.OutboxSHA256 = ownerModeDigestV3(r.CloseOutboxOriginal)
