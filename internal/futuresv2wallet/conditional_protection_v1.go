@@ -285,10 +285,11 @@ type ConditionalProtectionIntentV1 struct {
 	ExpiresMS       int64                       `json:"expiresMS"`
 }
 type VerifiedConditionalIntentV1 struct {
-	intent ConditionalProtectionIntentV1
-	state  ConditionalProtectionStateV1
-	arm    VerifiedConditionalArmV1
-	raw    []byte
+	intent                                                      ConditionalProtectionIntentV1
+	state                                                       ConditionalProtectionStateV1
+	arm                                                         VerifiedConditionalArmV1
+	raw                                                         []byte
+	originalCheckpointSignerRef, originalCheckpointSignerSHA256 string
 }
 
 func (v VerifiedConditionalIntentV1) Proposal(nowMS int64) ([]byte, bool) {
@@ -387,7 +388,7 @@ func PrepareConditionalProtectionIntentV1(v NativePlanVerifiedPrestateV1, arm Ve
 	if e != nil {
 		return z, fail
 	}
-	return VerifiedConditionalIntentV1{intent, s, arm, raw}, nil
+	return VerifiedConditionalIntentV1{intent, s, arm, raw, v.pin.CheckpointSignerRef, ownerModeDigestV3(v.pin.CheckpointSigner)}, nil
 }
 
 // This is a distinct same-XID native group receipt contract, not a
