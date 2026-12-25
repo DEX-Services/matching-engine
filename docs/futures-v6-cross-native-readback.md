@@ -66,3 +66,48 @@ reserve/cancel execution, native signer or independent pin is created.
 These source-only clients require actual external protected role and
 witness provisioning. The native V6 source hard stop remains. Synthetic
 transport tests use no socket or native database.
+
+## Matched trade logical V6 Book and original receipt correlation
+
+The exact accepted backend Cross matchable admission/full-one-maker
+opening and paired close calculators are mirrored. The separately
+authenticated actual current logical Book bytes must match the exact
+all-nine head and actual complete owner roster. The existing CURRENT
+transport intentionally does not supply Book bytes: a separately
+authorized exact native image producer remains required. Current
+CROSS_RESERVED_ONLY rows are never returned as matchable; only actual
+CROSS_MATCHABLE rows with original admission identity may be selected
+by the existing exact FIFO calculator. The positive opening subset
+continues to refuse mixed isolated resting Book rows. Separate close-only
+correlation can preserve an actual mixed logical Book and complete
+unrelated isolated collateral, but never exposes matchable rows.
+
+The protected preparation functions use the exact native current
+independently pinned Book/owner roster, actual reserve/admission proofs
+and existing arithmetic without inventing a second planner. Admission,
+one full FIFO maker/taker fill and paired whole/partial close are distinct.
+No unapproved partial/multi-maker new-order behavior or nonzero execution
+fees are added.
+
+The native trade original read returns separate actual original receipt,
+ordered before/after account-roster arrays, and all-nine before/after
+heads. This is not the single-account reserve/cancel original read.
+An independently authenticated original/same-XID pin must bind every
+exact byte array and native transaction identity, plus independently
+verified actual clearing after-head for a funded paired close. The source
+correlates actual result fields to the reviewed prepared economics,
+complete actual before/after owner roster and post Book, native same-XID
+identity and all-nine source increments. GTC admission alone cannot
+change custody; actual matched opening must establish both actual new
+lot rows and remove both original orders; paired close must match exact
+actual allocated entry/risk/fee residual and preserve unrelated holds
+and positions. The native original opening receipt stores decimal
+entry and released excess as strings, not the stock numeric Book shape.
+
+These are source-only read/proof consumers; the caller must independently
+authenticate actual current and original pins and use real time. The
+native trade original endpoint/ACK and actual independently signed
+current Book and complete multi-account source provider are not created
+here. The existing witness horizons are not extended for historical
+replay. No native trade, checkpoint acknowledgement, Book mutation,
+funding, live role or deployment is claimed.
