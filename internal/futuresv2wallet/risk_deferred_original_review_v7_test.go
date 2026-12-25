@@ -610,6 +610,10 @@ func TestRiskDeferredOriginalV7ActualInitialCashAndClaims(t *testing.T) {
 	} else if status, ok := pay.ObservedPayableStatus(); !ok || status.OutstandingRaw != "6" {
 		t.Fatal(status)
 	}
+	// Reconstruct the actual opaque deferred original from independently
+	// retained exact raw and actual verified prefix, then review the same
+	// full original 8 -> 6 outstanding with no extra native execution.
+	verifyRetainedIncidentFixtureV7(t, incRaw, fullPin, raw, p, ledger)
 	bad := read
 	bad.WillingCashOriginal = bytes.ReplaceAll(read.WillingCashOriginal, []byte(`"tradingCreditRaw":"2"`), []byte(`"tradingCreditRaw":"3"`))
 	raw2, e := EncodeRiskDeferredOriginalReadbackV7(bad, scope)
