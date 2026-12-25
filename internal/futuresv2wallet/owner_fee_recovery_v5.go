@@ -176,6 +176,10 @@ type ownerFeeImagesV5 struct {
 }
 
 func readOwnerFeeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, srcRaw []byte) (*ownerFeeImagesV5, bool) {
+	return readOwnerFeeNativeImagesV5(p, r, bookRaw, srcRaw, true)
+}
+
+func readOwnerFeeNativeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, srcRaw []byte, requireOriginal bool) (*ownerFeeImagesV5, bool) {
 	var b ownerFeeRecoveryBookV5
 	var s ownerFeeRecoverySourceV5
 	i := p.Intent
@@ -246,7 +250,7 @@ func readOwnerFeeImagesV5(p OwnerModePlanV3, r ownerFeeRecoveryReadV5, bookRaw, 
 		}
 		outcomes[x.OuterPlanSHA256] = x.OutcomeSHA256
 	}
-	if outcomes[r.OuterPlanSHA256] != r.OutcomeSHA256 {
+	if requireOriginal && (!ownerModeDigestsV3(r.OuterPlanSHA256, r.OutcomeSHA256) || outcomes[r.OuterPlanSHA256] != r.OutcomeSHA256) {
 		return nil, false
 	}
 	effectPlan := map[string]string{}

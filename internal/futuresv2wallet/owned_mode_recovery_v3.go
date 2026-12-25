@@ -385,6 +385,10 @@ func readOwnerModeRecoveryImagesV3(release, symbol, writer string, epoch, genera
 	return readOwnerModeRecoveryImagesInScopeV3(release, symbol, writer, epoch, generation, r, bookRaw, sourceRaw, ownerModeStockScopeV3)
 }
 func readOwnerModeRecoveryImagesInScopeV3(release, symbol, writer string, epoch, generation int64, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte, scope ownerModeScopeV3) (*ownerModeRecoveryImagesV3, bool) {
+	return readOwnerModeNativeImagesInScopeV3(release, symbol, writer, epoch, generation, r, bookRaw, sourceRaw, scope, true)
+}
+
+func readOwnerModeNativeImagesInScopeV3(release, symbol, writer string, epoch, generation int64, r ownerModeRecoveryReadV3, bookRaw, sourceRaw []byte, scope ownerModeScopeV3, requireOriginal bool) (*ownerModeRecoveryImagesV3, bool) {
 	var sb ownerModeRecoveryBookImageV3
 	var ss ownerModeRecoverySourceImageV3
 	bk := []string{"version", "releaseRef", "releaseEpoch", "symbol", "bookSequence", "orders"}
@@ -484,7 +488,7 @@ func readOwnerModeRecoveryImagesInScopeV3(release, symbol, writer string, epoch,
 		}
 		outcomes[o.PlanSHA256] = o.OutcomeSHA256
 	}
-	if outcomes[r.PlanSHA256] != r.OutcomeSHA256 {
+	if requireOriginal && (!ownerModeDigestsV3(r.PlanSHA256, r.OutcomeSHA256) || outcomes[r.PlanSHA256] != r.OutcomeSHA256) {
 		return nil, false
 	}
 	effects := map[string]ownerModeRecoveryEffectV3{}
