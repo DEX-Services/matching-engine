@@ -58,3 +58,48 @@ empty local orders nor a prospective match proves exhausted liquidity.
 The native SQL remains installation-blocked; the actual independent
 read role, source and no-effect terminal producer are not activated by
 these review helpers.
+
+### Deferred payable original readback and actual disbursement
+
+The dedicated deferred payable reader and disbursement reader expose
+immutable original claims and independently approved allocation originals,
+with actual coverage, sink debit, beneficiary/clearing receipt bytes and
+same-transaction source witnesses. The matcher consumer reconstructs the
+current payable balances and revisions from zero-paid original claim
+identities and the independently verified ordered native incident receipt
+chain. The current raw roster must match those actual paid and outstanding
+amounts, never a proposed allocation or locally inferred credit.
+
+Beneficiary-first immediate cash and the separate clearing receivable
+are retained as distinct nonspendable claims. A later allocation is the
+explicit independently approved actual allocation, not inferred FIFO or
+beneficiary priority. The original claim source identity includes its
+original release/epoch and actual recipient funding/custody. Actual
+positive coverage, exact sink debit, and exact per-claim native cash
+postings must agree; the same owner's independently verified original
+ADL debit/post-lot custody may be extended only by the actually committed
+ordered same-transaction own-claim credit tail, never by rewriting or
+netting the original receipt. Clearing collection uses actual separately
+prefunded clearing principal/surplus and an exact original collection
+receipt, not trading-wallet spendable cash.
+
+The observed payable component can remain outstanding with zero debtor
+quantity: for the synthetic L10 / D2 / C5 source, original claims are
+3 beneficiary + 5 clearing, outstanding 8. Actual independently approved
+coverage and collection of 2 against one exact original clearing claim
+leaves outstanding 6 and does not alter either claim identity. The
+independently authenticated receipt chain reconstructs the same result
+after restart. No payable-status accessor authorizes retirement,
+handback or new-epoch transfer; native actual handback requires actual
+complete discharge or separately authorized same-claim recovery, plus all
+other independent release gates.
+
+The existing native claim reader does not supply the original deferred
+funded-pair component and actual timing/physical cash posting bytes.
+The matcher checks the signed admitted claim split and actual original
+loss/debit/deficit receipts, but cannot certify the entire initial
+beneficiary-credit/clearing timing settlement from claim arithmetic alone.
+The independently verified supplemental original native read remains
+required; no nonexistent cash, authority or source is fabricated. The
+native producer remains hard installation stopped, no native role or live
+settlement is asserted.
