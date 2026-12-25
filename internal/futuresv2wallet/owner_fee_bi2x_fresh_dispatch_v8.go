@@ -7,28 +7,6 @@ import (
 	"strconv"
 )
 
-const BI2XFeeNativePrestateMaxV8 = 7 << 20
-
-// Exact separate V8 current read producer ABI agreed with the native role.
-// Raw observations are not authority: the complete native image is checked
-// against a separately independently pinned and signed current checkpoint.
-type BI2XFeeNativePrestateReadV8 struct {
-	Version          int    `json:"version"`
-	Lane             string `json:"lane"`
-	CustodyLane      string `json:"custodyLane"`
-	ReleaseRef       string `json:"releaseRef"`
-	ReleaseEpoch     int64  `json:"releaseEpoch"`
-	Symbol           string `json:"symbol"`
-	WriterID         string `json:"writerId"`
-	WriterGeneration int64  `json:"writerGeneration"`
-	SourceSequence   int64  `json:"sourceSequence"`
-	BookSequence     int64  `json:"bookSequence"`
-	SourceSHA256     string `json:"sourceSha256"`
-	BookSHA256       string `json:"bookSha256"`
-	SourceBytes      []byte `json:"sourceBytes"`
-	BookBytes        []byte `json:"bookBytes"`
-}
-
 // The head names Current* are the independently expected CURRENT PRE-state
 // here, not a historical outcome or a repinned prior mirror. A distinct
 // eventual recovery role is fixed by the same independent configuration.
@@ -161,6 +139,18 @@ func (v BI2XFeeFreshPlanV8) Submission() (plan []byte, proof BI2XFeeNativeProofV
 	}
 	return bytes.Clone(v.raw), proof, true
 }
+
+// Retain the final actually authenticated clock with the exact opaque
+// original proof for a separate protected recovery role, even after expiry.
+// This accessor creates neither a recovery signer nor a new authorization.
+func (v BI2XFeeFreshPlanV8) RecoveryOriginalEvidence() (plan []byte, proof BI2XFeeNativeProofV8, authenticationMillis int64, ok bool) {
+	plan, proof, ok = v.Submission()
+	if !ok {
+		return nil, proof, 0, false
+	}
+	return plan, proof, v.authMillis, true
+}
+
 func (v BI2XFeeFreshPlanV8) Reverify(nowMillis int64) (BI2XFeeFreshPlanV8, error) {
 	if !v.valid {
 		return BI2XFeeFreshPlanV8{}, ErrOwnerModeInvalidV3
@@ -198,9 +188,9 @@ func VerifyBI2XFeeFreshPrestateV8(v BI2XFeeFreshPlanV8, raw []byte, nowMillis in
 		return z, fail
 	}
 	raw = bytes.Clone(raw)
-	var r BI2XFeeNativePrestateReadV8
 	cp := v.checkpoint
-	if !rnDecodeV1(raw, &r, BI2XFeeNativePrestateMaxV8) || r.Version != 8 || r.Lane != BI2XFeeLaneV1 || r.CustodyLane != BI2XAtomicCustodyLaneV1 || r.ReleaseRef != cp.ReleaseRef || r.ReleaseEpoch != cp.ReleaseEpoch || r.Symbol != cp.Symbol || r.WriterID != cp.WriterID || r.WriterGeneration != cp.WriterGeneration || r.SourceSequence != cp.SourceSequence || r.BookSequence != cp.BookSequence || r.SourceSHA256 != cp.SourceSHA256 || r.BookSHA256 != cp.BookSHA256 {
+	r, readErr := DecodeBI2XFeeNativePrestateV8(raw, cp.ReleaseRef, cp.ReleaseEpoch, cp.Symbol, cp.WriterID, cp.WriterGeneration)
+	if readErr != nil || r.SourceSequence != cp.SourceSequence || r.BookSequence != cp.BookSequence || r.SourceSHA256 != cp.SourceSHA256 || r.BookSHA256 != cp.BookSHA256 {
 		return z, fail
 	}
 	img, ok := parseBI2XFeeNativeImagesV8(r.SourceBytes, r.BookBytes, cp)

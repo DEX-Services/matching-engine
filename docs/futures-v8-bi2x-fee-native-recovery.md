@@ -84,3 +84,27 @@ it must recover the original instead of automatically starting another
 attempt after a restart. Native exact source/head/global identities and
 original atomic receipt retention remain the real effect fence. No
 fallback to V4, stock, V1, generic reader or inferred consent is allowed.
+
+## Protected V8 transport composition
+
+The concrete client uses the exact dedicated V8 wallet transport peer:
+`/internal/v8/futures/bi2x/fee/atomic/{open,exit,prestate,original,observation}`.
+OPEN, EXIT, PRESTATE and RECOVERY remain distinct fixed roles. Each
+listener has a separately configured canonical private IPv4 TLS origin,
+peer identity and client principal; no stock, V4, legacy or generic
+reader alias is used. The separate recovery client is attached only after the attempt and
+independently configured for one exact original plan, kind, retained
+authenticated original full proof, original lease digest and actual final
+authentication millisecond clock. A preconstructed guessed time is not
+accepted. Only the independently signed observation has a longer bounded
+transport horizon, with earlier current authorization expiry winning.
+The current checkpoint and recovery signer must be independently pinned;
+no response-selected authority or raw writer token is forwarded to a
+signer. The prestate and original raw outputs are unsigned evidence, not
+success. A concrete first-dispatch composition uses the existing one-use
+attempt gate, two independently authorized current prestate reads and
+original-proof revalidation. Current adoption follows the independently
+signed observation and two exact original reads; an expired or changed
+view and a lost acknowledgement cannot authorize a resend. This source
+adds no listener, signer, credential, native execution, live gate or
+cross-restart dispatch-journal provisioning.
