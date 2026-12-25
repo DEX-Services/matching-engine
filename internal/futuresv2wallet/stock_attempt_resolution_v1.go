@@ -79,7 +79,7 @@ func (s *StockAttemptJournalV1) resolve(ctx context.Context, kind, planSHA strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, ok := s.entries[planSHA]
-	if !ok || !s.unchangedV1() || s.pending != "" && s.pending != planSHA || a.attempt.Kind != kind || p.ReleaseRef != s.pin.ReleaseRef || p.ReleaseEpoch != s.pin.ReleaseEpoch || p.Symbol != s.pin.Symbol || p.WriterGeneration < a.attempt.WriterGeneration || p.WriterGeneration == a.attempt.WriterGeneration && (p.WriterID != a.attempt.WriterID || p.LeaseSHA256 != a.attempt.LeaseSHA256) || !stockAttemptSameSignerV1(a.attempt.Proof.Pins.Recovery, OwnerFeeSignerPinV1{Ref: p.RecoverySignerRef, Key: p.RecoverySigner}) {
+	if !ok || !s.rosterValidV1() || !s.unchangedV1() || s.pending != "" && s.pending != planSHA || a.attempt.Kind != kind || p.ReleaseRef != s.pin.ReleaseRef || p.ReleaseEpoch != s.pin.ReleaseEpoch || p.Symbol != s.pin.Symbol || p.WriterGeneration < a.attempt.WriterGeneration || p.WriterGeneration == a.attempt.WriterGeneration && (p.WriterID != a.attempt.WriterID || p.LeaseSHA256 != a.attempt.LeaseSHA256) || !stockAttemptSameSignerV1(a.attempt.Proof.Pins.Recovery, OwnerFeeSignerPinV1{Ref: p.RecoverySignerRef, Key: p.RecoverySigner}) {
 		return ErrUnknown
 	}
 	// A rotated current checkpoint cannot alias an original participant,
@@ -112,10 +112,11 @@ func (s *StockAttemptJournalV1) resolve(ctx context.Context, kind, planSHA strin
 		}
 		return ErrUnknown
 	}
-	if s.pending != planSHA {
+	head := nativeAttemptHeadFromRecoveryV1(p)
+	if s.pending != planSHA || !nativeAttemptFenceAdvanceV1(s.latestHead, head, true) {
 		return ErrUnknown
 	}
-	if e := s.appendV1(stockAttemptJournalEventV1{Version: 1, PreviousSHA256: s.lastSHA, OriginalPlanSHA256: planSHA, OriginalOutcomeSHA256: ownerModeDigestV3(outcome), OriginalOutcome: outcome, RecoveryManifestSHA256: ownerModeDigestV3(manifest)}); e != nil {
+	if e := s.appendV1(stockAttemptJournalEventV1{Version: 1, PreviousSHA256: s.lastSHA, RosterSHA256: s.roster.identityV1(), ResolutionHead: &head, OriginalPlanSHA256: planSHA, OriginalOutcomeSHA256: ownerModeDigestV3(outcome), OriginalOutcome: outcome, RecoveryManifestSHA256: ownerModeDigestV3(manifest)}); e != nil {
 		return e
 	}
 	s.permit = ""

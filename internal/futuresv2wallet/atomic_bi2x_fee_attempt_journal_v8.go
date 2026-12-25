@@ -21,8 +21,8 @@ const bi2xFeeJournalEventMaxV8 = 4096
 
 // Native outcome is at most 2 MiB; canonical JSON encodes it as base64.
 // The fixed event keys, version, previous/plan/outcome/manifest digests,
-// null attempt and trailing newline fit well within the remaining 1024 bytes.
-const bi2xFeeJournalResolutionMaxV8 = ((AtomicBI2XFeeV8OutcomeMax+2)/3)*4 + 1024
+// null attempt and trailing newline fit well within the remaining 4096 bytes.
+const bi2xFeeJournalResolutionMaxV8 = ((AtomicBI2XFeeV8OutcomeMax+2)/3)*4 + 4096
 
 // An independently provisioned existing file and exclusive owner-private
 // directory. No creation, repair, truncation, rotation or fallback here.
@@ -60,13 +60,15 @@ type bi2xFeeJournalAttemptV8 struct {
 	Proof                AtomicBI2XFeeV8Proof `json:"proof"`
 }
 type bi2xFeeJournalEventV8 struct {
-	Version                int                      `json:"version"`
-	PreviousSHA256         string                   `json:"previousSha256"`
-	Attempt                *bi2xFeeJournalAttemptV8 `json:"attempt"`
-	OriginalPlanSHA256     string                   `json:"originalPlanSha256"`
-	OriginalOutcomeSHA256  string                   `json:"originalOutcomeSha256"`
-	OriginalOutcome        []byte                   `json:"originalOutcome"`
-	RecoveryManifestSHA256 string                   `json:"recoveryManifestSha256"`
+	RosterSHA256           string                       `json:"rosterSha256"`
+	ResolutionHead         *ConditionalProtectionHeadV1 `json:"resolutionHead"`
+	Version                int                          `json:"version"`
+	PreviousSHA256         string                       `json:"previousSha256"`
+	Attempt                *bi2xFeeJournalAttemptV8     `json:"attempt"`
+	OriginalPlanSHA256     string                       `json:"originalPlanSha256"`
+	OriginalOutcomeSHA256  string                       `json:"originalOutcomeSha256"`
+	OriginalOutcome        []byte                       `json:"originalOutcome"`
+	RecoveryManifestSHA256 string                       `json:"recoveryManifestSha256"`
 }
 type bi2xFeeJournalEntryV8 struct {
 	attempt bi2xFeeJournalAttemptV8
@@ -74,6 +76,9 @@ type bi2xFeeJournalEntryV8 struct {
 }
 
 type BI2XFeeAttemptJournalV8 struct {
+	roster                                *NativeAttemptRosterV1
+	latestHead                            ConditionalProtectionHeadV1
+	rosterSHA256                          string
 	mu                                    sync.Mutex
 	pin                                   BI2XFeeAttemptJournalPinV8
 	root                                  *os.Root
@@ -251,12 +256,12 @@ func (s *BI2XFeeAttemptJournalV8) parseV8(raw []byte) bool {
 	return true
 }
 func (s *BI2XFeeAttemptJournalV8) applyV8(e bi2xFeeJournalEventV8) bool {
-	if e.Version != 1 || e.PreviousSHA256 != s.lastSHA {
+	if e.Version != 1 || e.PreviousSHA256 != s.lastSHA || !ownerModeDigestsV3(e.RosterSHA256) || s.rosterSHA256 != "" && s.rosterSHA256 != e.RosterSHA256 {
 		return false
 	}
 	if e.Attempt != nil {
 		a := *e.Attempt
-		if e.OriginalPlanSHA256 != "" || e.OriginalOutcomeSHA256 != "" || e.OriginalOutcome != nil || e.RecoveryManifestSHA256 != "" || s.pending != "" || len(a.Plan) == 0 || len(a.Plan) > feeMaxPlanBytesV1 || !ownerModeDigestsV3(a.LeaseSHA256, a.PlanSHA256, a.ProofSHA256, a.OriginalPinsSHA256, a.RecoverySignerSHA256) || !ownerModeIDsV3(a.RecoverySignerRef) || !bi2xMillisV1(a.AuthenticationMillis) || ownerModeDigestV3(a.Plan) != a.PlanSHA256 {
+		if e.ResolutionHead != nil || e.OriginalPlanSHA256 != "" || e.OriginalOutcomeSHA256 != "" || e.OriginalOutcome != nil || e.RecoveryManifestSHA256 != "" || s.pending != "" || len(a.Plan) == 0 || len(a.Plan) > feeMaxPlanBytesV1 || !ownerModeDigestsV3(a.LeaseSHA256, a.PlanSHA256, a.ProofSHA256, a.OriginalPinsSHA256, a.RecoverySignerSHA256) || !ownerModeIDsV3(a.RecoverySignerRef) || !bi2xMillisV1(a.AuthenticationMillis) || ownerModeDigestV3(a.Plan) != a.PlanSHA256 {
 			return false
 		}
 		if a.Kind != "OPEN" && a.Kind != "CANCEL" && a.Kind != "CLOSE" {
@@ -275,12 +280,18 @@ func (s *BI2XFeeAttemptJournalV8) applyV8(e bi2xFeeJournalEventV8) bool {
 		if _, ok := s.entries[a.PlanSHA256]; ok {
 			return false
 		}
+		head := ConditionalProtectionHeadV1{c.release, c.epoch, c.symbol, c.writer, c.generation, a.LeaseSHA256, c.checkpoint, c.sourceSeq, c.bookSeq, c.sourceHash, c.bookHash}
+		if s.latestHead.WriterGeneration > 0 && !nativeAttemptFenceAdvanceV1(s.latestHead, head, false) {
+			return false
+		}
+		s.rosterSHA256 = e.RosterSHA256
+		s.latestHead = head
 		s.identities[bi2xFeeJournalIdentityV8(a)] = true
 		s.entries[a.PlanSHA256] = bi2xFeeJournalEntryV8{attempt: a}
 		s.pending = a.PlanSHA256
 		return true
 	}
-	if e.OriginalPlanSHA256 == "" || e.OriginalPlanSHA256 != s.pending || len(e.OriginalOutcome) == 0 || len(e.OriginalOutcome) > AtomicBI2XFeeV8OutcomeMax || !ownerModeDigestsV3(e.OriginalOutcomeSHA256, e.RecoveryManifestSHA256) || ownerModeDigestV3(e.OriginalOutcome) != e.OriginalOutcomeSHA256 {
+	if e.ResolutionHead == nil || !nativeAttemptRosterHeadValidV1(*e.ResolutionHead, s.pin.ReleaseRef, s.pin.Symbol, s.pin.ReleaseEpoch) || !nativeAttemptFenceAdvanceV1(s.latestHead, *e.ResolutionHead, true) || e.OriginalPlanSHA256 == "" || e.OriginalPlanSHA256 != s.pending || len(e.OriginalOutcome) == 0 || len(e.OriginalOutcome) > AtomicBI2XFeeV8OutcomeMax || !ownerModeDigestsV3(e.OriginalOutcomeSHA256, e.RecoveryManifestSHA256) || ownerModeDigestV3(e.OriginalOutcome) != e.OriginalOutcomeSHA256 {
 		return false
 	}
 	a, ok := s.entries[s.pending]
@@ -290,6 +301,7 @@ func (s *BI2XFeeAttemptJournalV8) applyV8(e bi2xFeeJournalEventV8) bool {
 	if _, err := DecodeBI2XFeeNativeOutcomeV8(e.OriginalOutcome, a.attempt.Plan, a.attempt.Kind); err != nil {
 		return false
 	}
+	s.latestHead = *e.ResolutionHead
 	a.outcome = e.OriginalOutcome
 	s.entries[s.pending] = a
 	s.pending = ""
@@ -352,12 +364,12 @@ func (s *BI2XFeeAttemptJournalV8) Matches(release, symbol string, epoch int64) b
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.poisoned && s.pin.ReleaseRef == release && s.pin.Symbol == symbol && s.pin.ReleaseEpoch == epoch && s.unchangedV8()
+	return !s.poisoned && s.rosterValidV8() && s.pin.ReleaseRef == release && s.pin.Symbol == symbol && s.pin.ReleaseEpoch == epoch && s.unchangedV8()
 }
 
 // One durable immutable attempt before send. No permit is reconstructed on
 // open: any pending record in an existing file is reconciliation only.
-func (s *BI2XFeeAttemptJournalV8) Claim(v BI2XFeeFreshPlanV8) error {
+func (s *BI2XFeeAttemptJournalV8) Claim(v BI2XFeeFreshPlanV8, states [2]BI2XFeeFreshPrestateV8) error {
 	if s == nil || !v.valid {
 		return ErrAuthority
 	}
@@ -365,7 +377,7 @@ func (s *BI2XFeeAttemptJournalV8) Claim(v BI2XFeeFreshPlanV8) error {
 	defer s.mu.Unlock()
 	p := v.authority.pin
 	now := time.Now().UTC().UnixMilli()
-	if now < v.authMillis || now >= v.expiryMillis || s.poisoned || s.pending != "" || s.events+2 > bi2xFeeJournalEventMaxV8 || s.pin.ReleaseRef != p.Head.ReleaseRef || s.pin.Symbol != p.Head.Symbol || s.pin.ReleaseEpoch != p.Head.ReleaseEpoch {
+	if now < v.authMillis || now >= v.expiryMillis || s.poisoned || !s.admitHeadV8(v, states, now) || s.pending != "" || s.events+2 > bi2xFeeJournalEventMaxV8 || s.pin.ReleaseRef != p.Head.ReleaseRef || s.pin.Symbol != p.Head.Symbol || s.pin.ReleaseEpoch != p.Head.ReleaseEpoch {
 		return ErrUnknown
 	}
 	if _, err := v.Reverify(now); err != nil {
@@ -381,7 +393,7 @@ func (s *BI2XFeeAttemptJournalV8) Claim(v BI2XFeeFreshPlanV8) error {
 	if s.identities[bi2xFeeJournalIdentityV8(a)] {
 		return ErrUnknown
 	}
-	if err := s.appendV8(bi2xFeeJournalEventV8{Version: 1, PreviousSHA256: s.lastSHA, Attempt: &a}); err != nil {
+	if err := s.appendV8(bi2xFeeJournalEventV8{Version: 1, PreviousSHA256: s.lastSHA, RosterSHA256: s.roster.identityV1(), Attempt: &a}); err != nil {
 		return err
 	}
 	s.permit = a.PlanSHA256
@@ -396,7 +408,7 @@ func (s *BI2XFeeAttemptJournalV8) consume(plan []byte, proof BI2XFeeNativeProofV
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.permit == "" || s.permit != s.pending || !s.unchangedV8() {
+	if s.permit == "" || s.permit != s.pending || !s.rosterValidV8() || !s.unchangedV8() {
 		s.permit = ""
 		return false
 	}
@@ -427,7 +439,10 @@ func (c *AtomicBI2XFeeV8Client) MatchesRetainedJournal(s *BI2XFeeAttemptJournalV
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, ok := s.entries[c.expectedSHA]
-	if !ok || !s.unchangedV8() {
+	if s.pending != "" && s.pending != c.expectedSHA {
+		return false
+	}
+	if !ok || !s.rosterValidV8() || !s.unchangedV8() {
 		return false
 	}
 	r := a.attempt
@@ -444,7 +459,7 @@ func (s *BI2XFeeAttemptJournalV8) RetainedOriginal(planSHA string, pins BI2XFeeN
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, exists := s.entries[planSHA]
-	if !exists || !s.unchangedV8() {
+	if !exists || !s.rosterValidV8() || !s.unchangedV8() {
 		return
 	}
 	a := r.attempt
@@ -463,6 +478,9 @@ func (s *BI2XFeeAttemptJournalV8) RetainedOriginal(planSHA string, pins BI2XFeeN
 }
 func (s *BI2XFeeAttemptJournalV8) matchesInputsV8(in BI2XFeeRecoveryInputsV8) bool {
 	a, ok := s.entries[in.pin.OuterPlanSHA256]
+	if s.pending != "" && s.pending != in.pin.OuterPlanSHA256 {
+		return false
+	}
 	if !ok {
 		return false
 	}
@@ -477,7 +495,7 @@ func (s *BI2XFeeAttemptJournalV8) MatchesRecovery(in BI2XFeeRecoveryInputsV8) bo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.unchangedV8() && s.matchesInputsV8(in)
+	return s.rosterValidV8() && s.unchangedV8() && s.matchesInputsV8(in)
 }
 
 // The caller supplies the two exact protected native original reads, not a
@@ -494,7 +512,7 @@ func (s *BI2XFeeAttemptJournalV8) Resolve(ctx context.Context, in BI2XFeeRecover
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.unchangedV8() || !s.matchesInputsV8(in) {
+	if !s.rosterValidV8() || !s.unchangedV8() || !s.matchesInputsV8(in) {
 		return ErrUnknown
 	}
 	now := time.Now().UTC().Unix()
@@ -515,12 +533,67 @@ func (s *BI2XFeeAttemptJournalV8) Resolve(ctx context.Context, in BI2XFeeRecover
 		}
 		return ErrUnknown
 	}
-	if s.pending != id {
+	head := nativeAttemptHeadFromRecoveryV1(in.pin.Current)
+	if s.pending != id || !nativeAttemptFenceAdvanceV1(s.latestHead, head, true) {
 		return ErrUnknown
 	}
-	if e = s.appendV8(bi2xFeeJournalEventV8{Version: 1, PreviousSHA256: s.lastSHA, OriginalPlanSHA256: id, OriginalOutcomeSHA256: ownerModeDigestV3(o), OriginalOutcome: o, RecoveryManifestSHA256: ownerModeDigestV3(in.manifest)}); e != nil {
+	if e = s.appendV8(bi2xFeeJournalEventV8{Version: 1, PreviousSHA256: s.lastSHA, RosterSHA256: s.roster.identityV1(), ResolutionHead: &head, OriginalPlanSHA256: id, OriginalOutcomeSHA256: ownerModeDigestV3(o), OriginalOutcome: o, RecoveryManifestSHA256: ownerModeDigestV3(in.manifest)}); e != nil {
 		return e
 	}
 	s.permit = ""
 	return nil
+}
+
+func (s *BI2XFeeAttemptJournalV8) BindNativeAttemptRoster(r *NativeAttemptRosterV1) error {
+	if s == nil || r == nil {
+		return ErrAuthority
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.roster != nil && s.roster != r || !s.unchangedV8() {
+		return ErrAuthority
+	}
+	h, ok := r.expected(BI2XFeeLaneV1, s.pin.ReleaseRef, s.pin.Symbol, s.pin.Directory, s.pin.StoreRef, s.pin.HeaderSHA256, s.pin.ReleaseEpoch, s.pin.Device, s.pin.Inode)
+	if !ok || s.rosterSHA256 != "" && s.rosterSHA256 != r.identityV1() || s.latestHead.WriterGeneration > 0 && !nativeAttemptFenceAdvanceV1(h, s.latestHead, false) {
+		return ErrAuthority
+	}
+	for _, e := range s.entries {
+		a := e.attempt
+		c, _, ok := bi2xFeeRecoveryPlanContextV8(a.Plan, a.Kind)
+		if !ok {
+			return ErrAuthority
+		}
+		head := ConditionalProtectionHeadV1{c.release, c.epoch, c.symbol, c.writer, c.generation, a.LeaseSHA256, c.checkpoint, c.sourceSeq, c.bookSeq, c.sourceHash, c.bookHash}
+		if !nativeAttemptFenceAdvanceV1(h, head, false) {
+			return ErrAuthority
+		}
+	}
+	s.roster = r
+	return nil
+}
+func (s *BI2XFeeAttemptJournalV8) rosterInitialV8() (ConditionalProtectionHeadV1, bool) {
+	if s == nil || s.roster == nil {
+		return ConditionalProtectionHeadV1{}, false
+	}
+	return s.roster.expected(BI2XFeeLaneV1, s.pin.ReleaseRef, s.pin.Symbol, s.pin.Directory, s.pin.StoreRef, s.pin.HeaderSHA256, s.pin.ReleaseEpoch, s.pin.Device, s.pin.Inode)
+}
+func (s *BI2XFeeAttemptJournalV8) rosterValidV8() bool { _, ok := s.rosterInitialV8(); return ok }
+func (s *BI2XFeeAttemptJournalV8) admitHeadV8(v BI2XFeeFreshPlanV8, states [2]BI2XFeeFreshPrestateV8, now int64) bool {
+	initial, ok := s.rosterInitialV8()
+	p := v.authority.pin.Head
+	h := ConditionalProtectionHeadV1{p.ReleaseRef, p.ReleaseEpoch, p.Symbol, p.WriterID, p.WriterGeneration, p.LeaseSHA256, p.CurrentCheckpointRef, p.CurrentSourceSequence, p.CurrentBookSequence, p.CurrentSourceSHA256, p.CurrentBookSHA256}
+	if !ok || s.pending != "" || !nativeAttemptFenceAdvanceV1(initial, h, false) || s.latestHead.WriterGeneration > 0 && !nativeAttemptFenceAdvanceV1(s.latestHead, h, false) {
+		return false
+	}
+	for _, st := range states {
+		if !st.valid || st.head != h || st.planSHA != v.PlanSHA256() || now >= st.expiryMillis {
+			return false
+		}
+		for sha, a := range s.entries {
+			if a.outcome == nil || st.outcomes[sha] != ownerModeDigestV3(a.outcome) {
+				return false
+			}
+		}
+	}
+	return true
 }

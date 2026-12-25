@@ -163,6 +163,8 @@ func (v BI2XFeeFreshPlanV8) Reverify(nowMillis int64) (BI2XFeeFreshPlanV8, error
 }
 
 type BI2XFeeFreshPrestateV8 struct {
+	head         ConditionalProtectionHeadV1
+	outcomes     map[string]string
 	projection   []OwnerModeRecoveryBookRowV3
 	expiryMillis int64
 	planSHA      string
@@ -197,7 +199,12 @@ func VerifyBI2XFeeFreshPrestateV8(v BI2XFeeFreshPlanV8, raw []byte, nowMillis in
 	if !ok || !verifyBI2XFeeFreshImagePlanV8(v, img.Source) {
 		return z, fail
 	}
-	return BI2XFeeFreshPrestateV8{projection: append([]OwnerModeRecoveryBookRowV3{}, img.projection...), expiryMillis: v.expiryMillis, planSHA: v.PlanSHA256(), valid: true}, nil
+	heads := map[string]string{}
+	for _, o := range img.Source.Outcomes {
+		heads[o.OuterPlanSHA256] = o.OutcomeSHA256
+	}
+	h := ConditionalProtectionHeadV1{cp.ReleaseRef, cp.ReleaseEpoch, cp.Symbol, cp.WriterID, cp.WriterGeneration, v.authority.pin.Head.LeaseSHA256, cp.CheckpointRef, cp.SourceSequence, cp.BookSequence, cp.SourceSHA256, cp.BookSHA256}
+	return BI2XFeeFreshPrestateV8{head: h, outcomes: heads, projection: append([]OwnerModeRecoveryBookRowV3{}, img.projection...), expiryMillis: v.expiryMillis, planSHA: v.PlanSHA256(), valid: true}, nil
 }
 func verifyBI2XFeeFreshImagePlanV8(v BI2XFeeFreshPlanV8, s bi2xFeeNativeSourceV8) bool {
 	for _, o := range s.Outcomes {

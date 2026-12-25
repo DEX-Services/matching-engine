@@ -21,6 +21,7 @@ type StockAttemptProofV1 struct {
 	Pins                                         StockAttemptPinsV1
 }
 type stockAttemptInfoV1 struct {
+	head                                                ConditionalProtectionHeadV1
 	kind, lane, release, symbol, writer, owner, subject string
 	epoch, generation, observed, expires                int64
 	plan                                                []byte
@@ -302,6 +303,7 @@ func verifyStockAttemptProofV1(p StockAttemptProofV1, lease string, millis int64
 	if stockAttemptIsOpenV1(i.kind) {
 		i.release, i.symbol, i.writer, i.owner, i.subject = open.Intent.ReleaseRef, open.Intent.Symbol, open.WriterID, open.Intent.OwnerID, open.Intent.OrderID
 		i.epoch, i.generation, i.observed = open.Intent.ReleaseEpoch, open.WriterGeneration, open.ObservedUnix
+		i.head = ConditionalProtectionHeadV1{i.release, i.epoch, i.symbol, i.writer, i.generation, lease, open.CheckpointRef, open.CheckpointSequence, open.BookSequence, open.SourceHeadSHA256, open.BookHeadSHA256}
 		if !stockAttemptCheckpointV1(p.Pins.Checkpoint, cp, cps, version, i.lane, i.release, i.symbol, i.writer, open.CheckpointRef, open.SourceHeadSHA256, open.BookHeadSHA256, i.epoch, i.generation, open.CheckpointSequence, open.BookSequence, open.ObservedUnix, open.ExpiresUnix, now) {
 			return fail()
 		}
@@ -316,6 +318,7 @@ func verifyStockAttemptProofV1(p StockAttemptProofV1, lease string, millis int64
 		}
 		i.release, i.symbol, i.writer, i.owner, i.subject = exit.ReleaseRef, exit.Symbol, exit.WriterID, exit.First.OwnerID, exit.ActionRef
 		i.epoch, i.generation, i.observed = exit.ReleaseEpoch, exit.WriterGeneration, exit.ObservedUnix
+		i.head = ConditionalProtectionHeadV1{i.release, i.epoch, i.symbol, i.writer, i.generation, lease, exit.CheckpointRef, exit.SourceSequence, exit.BookSequence, exit.SourceSHA256, exit.BookSHA256}
 		if !stockAttemptCheckpointV1(p.Pins.Checkpoint, cp, cps, version, i.lane, i.release, i.symbol, i.writer, exit.CheckpointRef, exit.SourceSHA256, exit.BookSHA256, i.epoch, i.generation, exit.SourceSequence, exit.BookSequence, exit.ObservedUnix, exit.ExpiresUnix, now) {
 			return fail()
 		}

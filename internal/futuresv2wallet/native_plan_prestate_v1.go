@@ -62,6 +62,7 @@ type NativePlanVerifiedPrestateV1 struct {
 	currentRows   []OwnerModeRecoveryBookRowV3
 	feeRows       []OwnerFeeRecoveryBookRowV5
 	feeRecipients map[string]ownerFeeImageRecipientV5
+	feeOutcomes   map[string]string
 	custody       map[string]ownerModeRecoveryCustodyV3
 	lots          map[string]ownerModeRecoveryLotV3
 	effects       map[string]bool
@@ -163,6 +164,20 @@ func verifyNativePlanPrestateModeV1(pin NativePlanPrestatePinV1, readerRaw, chec
 		}
 		v.feeRows = image.book
 		v.feeRecipients = image.recipients
+		// The exact already verified native fee source carries immutable
+		// original outcome heads. Keep them solely for local store fencing.
+		var native ownerFeeRecoverySourceV5
+		if json.Unmarshal(s, &native) != nil {
+			return zero, ErrOwnerModeInvalidV3
+		}
+		v.feeOutcomes = map[string]string{}
+		for _, raw := range native.Outcomes {
+			var o ownerFeeImageOutcomeV5
+			if !ownerModeReadObjectV3(raw, &o, "outerPlanSha256", "outcomeSha256") || !ownerModeDigestsV3(o.OuterPlanSHA256, o.OutcomeSHA256) || v.feeOutcomes[o.OuterPlanSHA256] != "" {
+				return zero, ErrOwnerModeInvalidV3
+			}
+			v.feeOutcomes[o.OuterPlanSHA256] = o.OutcomeSHA256
+		}
 		v.currentRows = make([]OwnerModeRecoveryBookRowV3, 0, len(image.book))
 		for _, r := range image.book {
 			v.currentRows = append(v.currentRows, r.OwnerModeRecoveryBookRowV3)

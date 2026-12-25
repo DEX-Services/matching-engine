@@ -201,7 +201,10 @@ func TestAtomicBI2XFeeV8TransportExecuteAndPrestate(t *testing.T) {
 	}
 	leaseSHA := ownerModeDigestV3([]byte(l.token))
 	cfg := AtomicBI2XFeeV8ClientConfig{TLS: v8ClientFixtureTLS(t), ServerSPKISHA256: rnTestHash("fixture peer"), ReleaseRef: cxt.release, ReleaseEpoch: cxt.epoch, WriterGeneration: cxt.generation, Mode: "EXIT", LeaseSHA256: leaseSHA, ExpectedKind: "CANCEL", ExpectedOuterPlanSHA256: ownerModeDigestV3(plan), NativePins: f.pin.OriginalPins}
-	journal, pin := v8SyntheticJournal(t, cxt.release, cxt.epoch)
+	v := v8FreshJournalPlan(t, f, plan, proof, leaseSHA, time.Now().UnixMilli())
+	head, states := v8SyntheticHeadAndStates(t, v, f)
+	journal, pin, roster := v8SyntheticJournal(t, cxt.release, cxt.epoch, head)
+	defer roster.Close()
 	defer journal.Close()
 	cfg.AttemptJournal = journal
 	client, e := NewAtomicBI2XFeeV8Client(cfg)
@@ -226,8 +229,7 @@ func TestAtomicBI2XFeeV8TransportExecuteAndPrestate(t *testing.T) {
 	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e == nil || calls != 0 {
 		t.Fatal("undurable concrete send")
 	}
-	v := v8FreshJournalPlan(t, f, plan, proof, leaseSHA, time.Now().UnixMilli())
-	if e = journal.Claim(v); e != nil {
+	if e = journal.Claim(v, states); e != nil {
 		t.Fatal("durable claim", e)
 	}
 	if _, e = client.SubmitBI2XFeeV8(t.Context(), l, "CANCEL", plan, proof); e != ErrUnknown || calls != 1 {
@@ -245,6 +247,9 @@ func TestAtomicBI2XFeeV8TransportExecuteAndPrestate(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer journal.Close()
+	if e = journal.BindNativeAttemptRoster(roster); e != nil {
+		t.Fatal(e)
+	}
 	cfg.AttemptJournal = journal
 	restarted, e := NewAtomicBI2XFeeV8Client(cfg)
 	if e != nil {

@@ -94,7 +94,8 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 		t.Fatal(e)
 	}
 	approved := wallet.AtomicFeeV5CurrentOpenRequest{Symbol: s.Symbol, Plan: plan, InnerOwnerSignature: sign(ownerKey, "BITDX_FUTURES_V3_OWNER_PLAN_V1\n", p.InnerPlan), InnerPolicySignature: sign(policyKey, "BITDX_FUTURES_V3_POLICY_PLAN_V1\n", p.InnerPlan), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, InnerMakers: []wallet.AtomicV3MakerSignature{}, OuterOwnerSignature: sign(ownerKey, wallet.OwnerFeeOwnerDomainV1, plan), OuterPolicySignature: sign(policyKey, wallet.OwnerFeePlanDomainV1, plan), TakerTermsSignature: sign(policyKey, wallet.OwnerFeeTermsDomainV1, termRaw), FeeMakers: []wallet.OwnerFeeMakerProofV1{}, CurrentRecipientProof: pr, CurrentRecipientSignature: sign(recKey, wallet.OwnerFeeCurrentRecipientDomainV1, pr)}
-	journal, jpin := engineStockAttemptFixtureV1(t, wallet.OwnerFeeLaneV1, s.Release, s.Symbol, 9)
+	journal, jpin, roster := engineStockAttemptFixtureV1(t, wallet.OwnerFeeLaneV1, pin)
+	defer roster.Close()
 	defer journal.Close()
 	leaf, ca, _ := protectedTestTLSPair(t)
 	cert, key := leaf("spiffe://fixture.local/fee-next/matcher", false)
@@ -160,6 +161,9 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 		t.Fatal("actual reopen", e)
 	}
 	defer reopened.Close()
+	if e = reopened.BindNativeAttemptRoster(roster); e != nil {
+		t.Fatal(e)
+	}
 	if sha, _, ok := reopened.PendingOriginal(); !ok || sha != standardV2PreflightDigest(plan) {
 		t.Fatal("native unknown not retained across reopen")
 	}

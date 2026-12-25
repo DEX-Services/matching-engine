@@ -151,6 +151,7 @@ func (g *standardBI2XFeeFreshDispatchV8) submit(ctx context.Context, observation
 	checked, finish := context.WithDeadline(bounded, time.UnixMilli(expiry))
 	defer finish()
 	var first []byte
+	var current [2]wallet.BI2XFeeFreshPrestateV8
 	for j := 0; j < 2; j++ {
 		readCtx, end := context.WithTimeout(checked, 5*time.Second)
 		raw, e := g.current.ReadCurrentBI2XFeeV8(readCtx, g.lease)
@@ -164,6 +165,7 @@ func (g *standardBI2XFeeFreshDispatchV8) submit(ctx context.Context, observation
 		if e != nil {
 			return "", errV2LaneAuthority
 		}
+		current[j] = image
 		rows, ok := image.CurrentBook(verified.PlanSHA256(), time.Now().UTC().UnixMilli())
 		if !ok {
 			return "", errV2LaneAuthority
@@ -200,7 +202,7 @@ func (g *standardBI2XFeeFreshDispatchV8) submit(ctx context.Context, observation
 	// If expiry crosses the durability barrier, preserve the pending attempt
 	// and never send or recreate a permit after restart.
 	if g.journal != nil {
-		if e := g.journal.Claim(final); e != nil {
+		if e := g.journal.Claim(final, current); e != nil {
 			return "", wallet.ErrUnknown
 		}
 		defer g.journal.DiscardPermit(final.PlanSHA256())

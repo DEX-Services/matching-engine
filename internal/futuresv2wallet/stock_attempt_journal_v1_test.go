@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-func stockAttemptSyntheticJournalV1(t *testing.T, lane, release, symbol string, epoch int64) (*StockAttemptJournalV1, StockAttemptJournalPinV1) {
+func stockAttemptSyntheticJournalV1(t *testing.T, lane, release, symbol string, epoch int64, head ConditionalProtectionHeadV1) (*StockAttemptJournalV1, StockAttemptJournalPinV1, *NativeAttemptRosterV1) {
 	t.Helper()
 	dir, e := filepath.EvalSymlinks(t.TempDir())
 	if e != nil {
@@ -45,7 +45,11 @@ func stockAttemptSyntheticJournalV1(t *testing.T, lane, release, symbol string, 
 	if e != nil {
 		t.Fatal(e)
 	}
-	return j, pin
+	roster, _ := syntheticNativeAttemptRosterV1(t, lane, NativeAttemptRosterStoreV1{Symbol: symbol, Directory: pin.Directory, StoreRef: pin.StoreRef, HeaderSHA256: pin.HeaderSHA256, Device: pin.Device, Inode: pin.Inode, InitialHead: head})
+	if e = j.BindNativeAttemptRoster(roster); e != nil {
+		t.Fatal(e)
+	}
+	return j, pin, roster
 }
 
 func stockAttemptTestCheckpointV1(t *testing.T, p AtomicV3ExitPlan, version int, lane string, key ed25519.PrivateKey, current bool, r OwnerModeRecoveryPinV3, now int64) ([]byte, []byte) {
@@ -144,6 +148,16 @@ func stockAttemptNextCancelV1(t *testing.T, previous AtomicV3ExitPlan, scope Own
 	p.CheckpointRef, p.SourceSequence, p.BookSequence = scope.CurrentCheckpointRef, scope.CurrentSourceSequence, scope.CurrentBookSequence
 	p.SourceSHA256, p.BookSHA256 = scope.CurrentSourceSHA256, scope.CurrentBookSHA256
 	p.ObservedUnix, p.ExpiresUnix = now, now+25
+	oldWriter, oldGen := p.WriterID, p.WriterGeneration
+	p.WriterID, p.WriterGeneration, p.CheckpointRef = oldWriter+"-next", oldGen+1, "new-current-writer-checkpoint"
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(source, &doc) != nil {
+		t.Fatal("current source rotation")
+	}
+	doc["writerId"], doc["writerGeneration"] = recoveryJSONV3(t, p.WriterID), recoveryJSONV3(t, p.WriterGeneration)
+	source = recoveryJSONV3(t, doc)
+	p.SourceSHA256 = ownerModeDigestV3(source)
+
 	p.First = AtomicV3ExitLeg{OwnerID: row.Account, OrderID: row.ID, Side: row.Side, Version: row.Version, QtyRaw: row.RemainingRaw, RiskRaw: row.HeldRiskRaw, FeeRaw: row.HeldFeeRaw, CustodyRef: row.CustodyRef, CustodyVersion: row.CustodyVersion, CustodySHA256: row.CustodySHA256, PolicyRef: row.PolicyRef, PolicySHA256: row.PolicySHA256}
 	return p, source, book, opening, terms
 }
@@ -210,7 +224,9 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 				original = mustDecodeRecoveryFixtureV3(f.r.ReceiptBytes)
 			}
 			pins := StockAttemptPinsV1{Owners: map[string]OwnerFeeSignerPinV1{p.First.OwnerID: signer(okey, "stock-owner")}, Policy: signer(pk, "stock-policy"), Checkpoint: signer(ck, rp.CheckpointSignerRef), Recovery: signer(recovery, rp.RecoverySignerRef)}
-			j, jp := stockAttemptSyntheticJournalV1(t, lane, p.ReleaseRef, p.Symbol, p.ReleaseEpoch)
+			head := ConditionalProtectionHeadV1{p.ReleaseRef, p.ReleaseEpoch, p.Symbol, p.WriterID, p.WriterGeneration, leaseSHA, p.CheckpointRef, p.SourceSequence, p.BookSequence, p.SourceSHA256, p.BookSHA256}
+			j, jp, roster := stockAttemptSyntheticJournalV1(t, lane, p.ReleaseRef, p.Symbol, p.ReleaseEpoch, head)
+			defer roster.Close()
 			defer j.Close()
 			if other, e := OpenStockAttemptJournalV1(jp); e == nil {
 				other.Close()
@@ -278,9 +294,17 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 					}
 					np := pins
 					np.Owners = map[string]OwnerFeeSignerPinV1{next.First.OwnerID: signer(okey, "next-stock-owner")}
-					ns := stockAttemptVerifiedStatesV1(t, next, lane, leaseSHA, np.Checkpoint, source, book, current, currentSig, now)
-					q2 := AtomicV3ExitRequest{Symbol: next.Symbol, Plan: raw, FirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", raw), PolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", raw), CheckpointManifest: current, CheckpointSignature: currentSig}
-					return c.ClaimStockExit(l, q2, np, ns)
+					newLease, e := NewLease(next.Symbol, next.WriterID, next.WriterGeneration, strings.Repeat("y", 43))
+					if e != nil {
+						return e
+					}
+					nextCP, nextSig := stockAttemptTestCheckpointV1(t, next, 3, "", ck, false, rp, now)
+					ns := stockAttemptVerifiedStatesV1(t, next, lane, ownerModeDigestV3([]byte(newLease.token)), np.Checkpoint, source, book, nextCP, nextSig, now)
+					q2 := AtomicV3ExitRequest{Symbol: next.Symbol, Plan: raw, FirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", raw), PolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", raw), CheckpointManifest: nextCP, CheckpointSignature: nextSig}
+					c2 := *c
+					c2.writer = next.WriterID
+					c2.journal = j
+					return c2.ClaimStockExit(newLease, q2, np, ns)
 				}
 				submit = func() error { _, e := c.SubmitExitOriginal(t.Context(), l, q); return e }
 				resolve = func() (*StockAttemptResolutionV1, error) {
@@ -319,9 +343,17 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 					}
 					np := pins
 					np.Owners = map[string]OwnerFeeSignerPinV1{next.First.OwnerID: signer(okey, "next-fee-owner")}
-					ns := stockAttemptVerifiedStatesV1(t, next, lane, leaseSHA, np.Checkpoint, source, book, current, currentSig, now)
-					q2 := AtomicFeeV5ExitRequest{Symbol: next.Symbol, Plan: raw, InnerFirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", inner), InnerPolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", inner), CheckpointManifest: current, CheckpointSignature: currentSig, OuterFirstSignature: sign(okey, OwnerFeeExitDomainV1+"first\n", raw), OuterPolicySignature: sign(pk, OwnerFeeExitDomainV1+"policy\n", raw)}
-					return c.ClaimStockExit(l, q2, np, ns)
+					newLease, e := NewOwnerFeeRecoveryLeaseV5(next.Symbol, next.WriterID, next.WriterGeneration, strings.Repeat("y", 43))
+					if e != nil {
+						return e
+					}
+					nextCP, nextSig := stockAttemptTestCheckpointV1(t, next, 5, lane, ck, false, rp, now)
+					ns := stockAttemptVerifiedStatesV1(t, next, lane, ownerModeDigestV3([]byte(newLease.token)), np.Checkpoint, source, book, nextCP, nextSig, now)
+					q2 := AtomicFeeV5ExitRequest{Symbol: next.Symbol, Plan: raw, InnerFirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", inner), InnerPolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", inner), CheckpointManifest: nextCP, CheckpointSignature: nextSig, OuterFirstSignature: sign(okey, OwnerFeeExitDomainV1+"first\n", raw), OuterPolicySignature: sign(pk, OwnerFeeExitDomainV1+"policy\n", raw)}
+					c2 := *c
+					c2.writer = next.WriterID
+					c2.journal = j
+					return c2.ClaimStockExit(newLease, q2, np, ns)
 				}
 				submit = func() error { _, e := c.SubmitExitOriginal(t.Context(), l, q); return e }
 				resolve = func() (*StockAttemptResolutionV1, error) {
@@ -362,6 +394,9 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 				t.Fatal("cold reopen", e)
 			}
 			defer j.Close()
+			if e = j.BindNativeAttemptRoster(roster); e != nil {
+				t.Fatal(e)
+			}
 			setJournal(j)
 			if e := submit(); e == nil || calls != 1 {
 				t.Fatal("restarted permit revived")
@@ -369,6 +404,13 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 			if e := claim(); e == nil {
 				t.Fatal("pending original re-claimed")
 			}
+			if e = claimNext(); e == nil {
+				t.Fatal("new writer admitted while old original unresolved")
+			}
+			if sha, _, ok := j.PendingOriginal(); !ok || sha != ownerModeDigestV3(plan) {
+				t.Fatal("rotation changed original pending")
+			}
+
 			retained, e := j.RetainedOriginal(ownerModeDigestV3(plan), pins)
 			if e != nil || !bytes.Equal(retained.Request, body) || retained.LeaseSHA256 != leaseSHA || retained.Kind != mode {
 				t.Fatal("exact retained original", e)
@@ -416,12 +458,40 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 			if !bytes.Equal(j.entries[ownerModeDigestV3(plan)].outcome, original) {
 				t.Fatal("exact native outcome not retained")
 			}
+			var post struct{ PostSourceBytes, PostBookBytes string }
+			if json.Unmarshal(reader, &post) != nil {
+				t.Fatal("current post")
+			}
+			reviewPlan := p
+			reviewPlan.CheckpointRef = rp.CurrentCheckpointRef
+			reviewPlan.SourceSequence, reviewPlan.BookSequence = rp.CurrentSourceSequence, rp.CurrentBookSequence
+			reviewPlan.SourceSHA256, reviewPlan.BookSHA256 = rp.CurrentSourceSHA256, rp.CurrentBookSHA256
+			reviewPlan.ExpiresUnix = now + 25
+			reviewStates := stockAttemptVerifiedStatesV1(t, reviewPlan, lane, leaseSHA, pins.Checkpoint, mustDecodeRecoveryFixtureV3(post.PostSourceBytes), mustDecodeRecoveryFixtureV3(post.PostBookBytes), current, currentSig, now)
+			report, e := j.ReviewLocalHandbackV1(reviewStates, now)
+			if e != nil || !report.LocalAttemptsReconciled || report.HandbackAuthorized || report.RetainedOriginalCount != 1 || report.RestingOrders != 1 {
+				t.Fatal("local original discharge did not confer handback", e, report)
+			}
+
 			j.Close()
 			j, e = OpenStockAttemptJournalV1(jp)
 			if e != nil {
 				t.Fatal("resolved reopen", e)
 			}
 			defer j.Close()
+			// Even the exact original store inode cannot be rebound to a new
+			// independently well-formed roster after retained attempt history.
+			rebound, _ := syntheticNativeAttemptRosterV1(t, lane, NativeAttemptRosterStoreV1{Symbol: jp.Symbol, Directory: jp.Directory, StoreRef: jp.StoreRef, HeaderSHA256: jp.HeaderSHA256, Device: jp.Device, Inode: jp.Inode, InitialHead: head})
+			defer rebound.Close()
+			if e = j.BindNativeAttemptRoster(rebound); e == nil {
+				t.Fatal("different independently pinned roster rebound existing history")
+			}
+			if e = j.BindNativeAttemptRoster(roster); e != nil {
+				t.Fatal(e)
+			}
+			if j.latestHead != nativeAttemptHeadFromRecoveryV1(rp) || nativeAttemptFenceAdvanceV1(j.latestHead, head, false) {
+				t.Fatal("resolved current head not retained on reopen")
+			}
 			setJournal(j)
 			size := j.size
 			fn, e = resolve()
@@ -443,7 +513,8 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 			if !j.matchesRetainedAttempt(retained) {
 				t.Fatal("same reopened journal retained proof")
 			}
-			otherStore, _ := stockAttemptSyntheticJournalV1(t, lane, p.ReleaseRef, p.Symbol, p.ReleaseEpoch)
+			otherStore, _, otherRoster := stockAttemptSyntheticJournalV1(t, lane, p.ReleaseRef, p.Symbol, p.ReleaseEpoch, head)
+			defer otherRoster.Close()
 			defer otherStore.Close()
 			if otherStore.matchesRetainedAttempt(retained) {
 				t.Fatal("other independently pinned inode admitted")
@@ -468,7 +539,10 @@ func TestStockAttemptDurableRestartOriginalOnlyV1(t *testing.T) {
 				t.Fatal("second pending reopen", e)
 			}
 			defer j.Close()
-			if sha, _, ok := j.PendingOriginal(); !ok || sha != nextSHA || calls != 1 {
+			if e = j.BindNativeAttemptRoster(roster); e != nil {
+				t.Fatal(e)
+			}
+			if sha, _, ok := j.PendingOriginal(); !ok || sha != nextSHA || calls != 1 || j.latestHead.WriterGeneration != p.WriterGeneration+1 || j.latestHead.LeaseSHA256 != ownerModeDigestV3([]byte(strings.Repeat("y", 43))) {
 				t.Fatal("different pending lost or duplicate actual transport")
 			}
 

@@ -54,7 +54,8 @@ func TestStockExitFirstDispatchDurableV1(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	journal, jpin := engineStockAttemptFixtureV1(t, wallet.NativeStockPlanLaneV1, s.Release, s.Symbol, 9)
+	journal, jpin, roster := engineStockAttemptFixtureV1(t, wallet.NativeStockPlanLaneV1, pin)
+	defer roster.Close()
 	defer journal.Close()
 	leaf, ca, _ := protectedTestTLSPair(t)
 	cert, key := leaf("spiffe://fixture.local/stock-exit/matcher", false)
@@ -110,6 +111,9 @@ func TestStockExitFirstDispatchDurableV1(t *testing.T) {
 		t.Fatal("actual reopen", e)
 	}
 	defer reopened.Close()
+	if e = reopened.BindNativeAttemptRoster(roster); e != nil {
+		t.Fatal(e)
+	}
 	if sha, _, ok := reopened.PendingOriginal(); !ok || sha != standardV2PreflightDigest(q.Plan) {
 		t.Fatal("native unknown not retained across reopen")
 	}
