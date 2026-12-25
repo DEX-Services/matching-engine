@@ -65,6 +65,7 @@ type NativePlanVerifiedPrestateV1 struct {
 	custody       map[string]ownerModeRecoveryCustodyV3
 	lots          map[string]ownerModeRecoveryLotV3
 	effects       map[string]bool
+	stockHistory  *nativeStockImmutableHistoryV1
 	valid         bool
 	cumulativeFee bool
 }
@@ -181,6 +182,15 @@ func verifyNativePlanPrestateModeV1(pin NativePlanPrestatePinV1, readerRaw, chec
 		v.lots = image.lots
 		for id := range image.effects {
 			v.effects[id] = true
+		}
+		// Retain actual immutable STOCK V3 history tuples from the exact
+		// already signed source; no change to accepted old wire fields.
+		if pin.Version == 3 {
+			history, ok := readNativeStockImmutableHistoryV1(s)
+			if !ok {
+				return zero, ErrOwnerModeInvalidV3
+			}
+			v.stockHistory = history
 		}
 	}
 	return v, nil
