@@ -301,7 +301,10 @@ func feeHeadValidV1(h OwnerFeeRecipientHeadV1) bool {
 // receipt/outbox, reserve/cancel and complete post-image verification.
 func VerifyOwnerFeeFillReceiptConservationV1(rawPlan []byte, legOriginals [][]byte, proofs []OwnerFeeNativeLegProofV1,
 	postingOriginals [][]byte, postingSHA256 []string, heads, tails []OwnerFeeRecipientHeadV1) bool {
-	p, e := DecodeOwnerFeePlanV1(rawPlan)
+	return verifyOwnerFeeFillConservationRecipientModeV1(rawPlan, legOriginals, proofs, postingOriginals, postingSHA256, heads, tails, nil)
+}
+func verifyOwnerFeeFillConservationRecipientModeV1(rawPlan []byte, legOriginals [][]byte, proofs []OwnerFeeNativeLegProofV1, postingOriginals [][]byte, postingSHA256 []string, heads, tails []OwnerFeeRecipientHeadV1, currentProof *VerifiedOwnerFeeCurrentRecipientsV1) bool {
+	p, e := decodeOwnerFeePlanRecipientModeV1(rawPlan, currentProof != nil)
 	if e != nil || len(legOriginals) != 2*len(p.Fills) || len(proofs) != len(legOriginals) ||
 		len(postingSHA256) != len(postingOriginals) || len(postingOriginals) > 4*len(p.Fills) {
 		return false
@@ -393,7 +396,10 @@ func VerifyOwnerFeeFillReceiptConservationV1(rawPlan []byte, legOriginals [][]by
 	for _, h := range heads {
 		r := h.Recipient
 		original, ok := planRecipients[r.RecipientID]
-		if !ok || original != r || !feeHeadValidV1(h) || current[r.RecipientID].Recipient.RecipientID != "" || traderCustodies[r.CustodyRef] != "" {
+		if !ok || !feeHeadValidV1(h) || current[r.RecipientID].Recipient.RecipientID != "" || traderCustodies[r.CustodyRef] != "" {
+			return false
+		}
+		if currentProof == nil && original != r || currentProof != nil && (!sameFeeRecipientIdentityV1(original, r) || currentProof.heads[r.RecipientID] != h) {
 			return false
 		}
 		current[r.RecipientID] = h

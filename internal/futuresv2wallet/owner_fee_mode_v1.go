@@ -230,7 +230,8 @@ type OwnerFeePlanV1 struct {
 func (t OwnerFeeTermsV1) bindsPlan(p OwnerModePlanV3, owner, policyDigest string) bool {
 	return t.ReleaseRef == p.Intent.ReleaseRef && t.ReleaseEpoch == p.Intent.ReleaseEpoch && t.Symbol == p.Intent.Symbol && t.OwnerID == owner && t.PolicySHA256 == policyDigest && t.ObservedUnix <= p.ObservedUnix && t.ExpiresUnix >= p.ExpiresUnix
 }
-func (p OwnerFeePlanV1) Validate() bool {
+func (p OwnerFeePlanV1) Validate() bool { return p.validateRecipientModeV1(false) }
+func (p OwnerFeePlanV1) validateRecipientModeV1(current bool) bool {
 	if p.Version != OwnerFeeVersionV1 || p.Lane != OwnerFeeLaneV1 || len(p.InnerPlan) > ownerModeMaxPlanBytesV3 || len(p.TakerTerms) > feeMaxTermsBytesV1 || p.Fills == nil || len(p.Fills) > OwnerModeMaxFillsV3 ||
 		!ownerModeDigestsV3(p.InnerPlanSHA256, p.TakerTermsSHA256) || ownerModeDigestV3(p.InnerPlan) != p.InnerPlanSHA256 || ownerModeDigestV3(p.TakerTerms) != p.TakerTermsSHA256 {
 		return false
@@ -248,7 +249,7 @@ func (p OwnerFeePlanV1) Validate() bool {
 	recipients := map[string]OwnerFeeRecipientV1{}
 	custodyIDs := map[string]string{}
 	checkRecipient := func(r OwnerFeeRecipientV1) bool {
-		if old, ok := recipients[r.RecipientID]; ok && old != r {
+		if old, ok := recipients[r.RecipientID]; ok && ((!current && old != r) || (current && !sameFeeRecipientIdentityV1(old, r))) {
 			return false
 		}
 		if old, ok := custodyIDs[r.CustodyRef]; ok && old != r.RecipientID {
@@ -321,8 +322,11 @@ func EncodeOwnerFeePlanV1(p OwnerFeePlanV1) ([]byte, error) {
 	return b, nil
 }
 func DecodeOwnerFeePlanV1(raw []byte) (OwnerFeePlanV1, error) {
+	return decodeOwnerFeePlanRecipientModeV1(raw, false)
+}
+func decodeOwnerFeePlanRecipientModeV1(raw []byte, current bool) (OwnerFeePlanV1, error) {
 	var p OwnerFeePlanV1
-	if !ownerModeDecodeV3(raw, &p, feeMaxPlanBytesV1) || !p.Validate() {
+	if !ownerModeDecodeV3(raw, &p, feeMaxPlanBytesV1) || !p.validateRecipientModeV1(current) {
 		return OwnerFeePlanV1{}, ErrOwnerModeInvalidV3
 	}
 	return p, nil
@@ -359,6 +363,9 @@ func feeVerifyV1(pin OwnerFeeSignerPinV1, domain string, raw, sig []byte) bool {
 // never the request. This verifies signatures, not source truth, role ACL,
 // current Book/custody or execution. Native authorization repeats the joins.
 func VerifyOwnerFeePlanProofV1(raw []byte, proof OwnerFeePlanProofV1, policy OwnerFeeSignerPinV1, owners map[string]OwnerFeeSignerPinV1, now int64) bool {
+	return verifyOwnerFeePlanProofRecipientModeV1(raw, proof, policy, owners, now, false)
+}
+func verifyOwnerFeePlanProofRecipientModeV1(raw []byte, proof OwnerFeePlanProofV1, policy OwnerFeeSignerPinV1, owners map[string]OwnerFeeSignerPinV1, now int64, current bool) bool {
 	// Capture exact bounded owned inputs before decoding or verification.
 	if len(raw) == 0 || len(raw) > feeMaxPlanBytesV1 || len(proof.Makers) > OwnerModeMaxFillsV3 ||
 		len(proof.PolicySignature) != 64 || len(proof.OwnerSignature) != 64 || len(proof.TakerTermsSignature) != 64 || !feeSignerPinGoodV1(policy) {
@@ -377,7 +384,7 @@ func VerifyOwnerFeePlanProofV1(raw []byte, proof OwnerFeePlanProofV1, policy Own
 		makers[i] = OwnerFeeMakerProofV1{m.EffectID, bytes.Clone(m.TermsSignature), bytes.Clone(m.ConsentSignature)}
 	}
 	proof.Makers = makers
-	p, e := DecodeOwnerFeePlanV1(raw)
+	p, e := decodeOwnerFeePlanRecipientModeV1(raw, current)
 	if e != nil || now < 1 || len(proof.Makers) != len(p.Fills) {
 		return false
 	}

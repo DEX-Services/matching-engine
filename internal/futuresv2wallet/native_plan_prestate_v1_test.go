@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -263,6 +264,64 @@ func TestNativePlanPreparationSeparateBI2XFeeLanes(t *testing.T) {
 				if _, e := submit(nil); e == nil {
 					t.Fatal("stale recipient head")
 				}
+				// Actual fresh signed native source may contain advanced posting heads.
+				// Original fee terms are retained, not rerated; only explicit current
+				// recipient proposal encoding accepts this state.
+				currentRows := append([]ownerFeeImageRecipientV5(nil), src["feeRecipients"].([]ownerFeeImageRecipientV5)...)
+				for j := range currentRows {
+					currentRows[j].Version += 4
+					currentRows[j].CustodySHA256 = feeReceiptFixtureDigestV1("new actual recipient " + currentRows[j].RecipientID)
+					currentRows[j].CreditedRaw = "700"
+				}
+				src["feeRecipients"] = currentRows
+				signedSource := feeRecoveryTestRawV5(t, src)
+				pin.SourceSHA256 = ownerModeDigestV3(signedSource)
+				read.SourceSHA256 = pin.SourceSHA256
+				read.SourceBytes = base64.StdEncoding.EncodeToString(signedSource)
+				checkpoint.SourceSHA256 = pin.SourceSHA256
+				cp = feeRecoveryTestRawV5(t, checkpoint)
+				fresh, e := VerifyNativePlanPrestateV1(pin, feeRecoveryTestRawV5(t, read), cp, ed25519.Sign(cpKey, append([]byte(domain), cp...)), now)
+				if e != nil {
+					t.Fatal("fresh advanced source", e)
+				}
+				g.SourceSHA256 = pin.SourceSHA256
+				grant := feeRecoveryTestRawV5(t, g)
+				gsig := ed25519.Sign(prepKey, append([]byte(NativePlanPreparationDomainV1), grant...))
+				gp := NativePlanPreparationPinV1{SignerRef: g.SignerRef, GrantRef: g.GrantRef, IntentSHA256: g.IntentSHA256, Signer: prepKey.Public().(ed25519.PublicKey)}
+				if _, e := PrepareNativeOwnerModeV1(fresh, gp, grant, gsig, terms, nil, now); e == nil {
+					t.Fatal("legacy quietly accepted advanced recipient head")
+				}
+				newPlan, e := PrepareNativeOwnerFeeCurrentRecipientV1(fresh, gp, grant, gsig, terms, now)
+				if e != nil {
+					t.Fatal("explicit current unsigned proposal", e)
+				}
+				decoded, e := decodeOwnerFeePlanRecipientModeV1(newPlan.Raw, true)
+				if e != nil || !bytes.Equal(decoded.TakerTerms, terms.Taker) || decoded.OpeningFeeReserveRaw != 45000 {
+					t.Fatal("original fee terms or amount changed")
+				}
+				proofKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{18}, 32))
+				signer := OwnerFeeSignerPinV1{Ref: "current-recipient", Key: proofKey.Public().(ed25519.PublicKey)}
+				proof := OwnerFeeCurrentRecipientProofV1{Version: 1, Lane: OwnerFeeLaneV1, SignerRef: signer.Ref, OuterPlanSHA256: ownerModeDigestV3(newPlan.Raw), InnerPlanSHA256: decoded.InnerPlanSHA256, ReleaseRef: i.ReleaseRef, ReleaseEpoch: i.ReleaseEpoch, Symbol: i.Symbol, WriterID: g.WriterID, WriterGeneration: g.WriterGeneration, LeaseSHA256: g.LeaseSHA256, CheckpointRef: g.CheckpointRef, SourceSequence: g.SourceSequence, BookSequence: g.BookSequence, SourceSHA256: g.SourceSHA256, BookSHA256: g.BookSHA256, ObservedUnix: now, ExpiresUnix: g.ExpiresUnix}
+				for _, r := range currentRows {
+					proof.Recipients = append(proof.Recipients, OwnerFeeCurrentRecipientV1{RecipientID: r.RecipientID, CustodyRef: r.CustodyRef, ApprovalRef: r.ApprovalRef, ApprovalSHA256: r.ApprovalSHA256, CustodyVersion: r.Version, CustodySHA256: r.CustodySHA256, CreditedRaw: r.CreditedRaw, TermsSHA256s: []string{g.TakerFeeTermsSHA256}})
+				}
+				sort.Slice(proof.Recipients, func(a, b int) bool { return proof.Recipients[a].RecipientID < proof.Recipients[b].RecipientID })
+				pr, e := EncodeOwnerFeeCurrentRecipientProofV1(proof)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if _, e = VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(fresh, newPlan.Raw, pr, ed25519.Sign(proofKey, append([]byte(OwnerFeeCurrentRecipientDomainV1), pr...)), signer, now); e != nil {
+					t.Fatal("actual signed current posting heads rejected", e)
+				}
+				proof.Recipients[0].CreditedRaw = "701"
+				pr, e = EncodeOwnerFeeCurrentRecipientProofV1(proof)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if _, e = VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(fresh, newPlan.Raw, pr, ed25519.Sign(proofKey, append([]byte(OwnerFeeCurrentRecipientDomainV1), pr...)), signer, now); e == nil {
+					t.Fatal("signed but wrong actual current credited head accepted")
+				}
+
 			}
 		})
 	}

@@ -1,9 +1,11 @@
 package futuresv2wallet
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"sort"
 	"testing"
 )
 
@@ -30,8 +32,61 @@ func feeRecoveryTestOrderV5(t *testing.T, outer, id, kind string, q, p int64, po
 
 // Synthetic exact reserve, paired fill, four fee postings and terminal
 // remainder; independently constructed same-XID-style facts and source image.
-func TestFeeRecoveryExactV5(t *testing.T) {
+func TestFeeRecoveryExactV5(t *testing.T)                 { feeRecoveryExactFixtureTestV5(t, false) }
+func TestFeeCurrentRecipientRecoveryExactV5(t *testing.T) { feeRecoveryExactFixtureTestV5(t, true) }
+func feeRecoveryExactFixtureTestV5(t *testing.T, current bool) {
 	f := feeMakeConservationFixtureV1(t)
+	var currentSigner OwnerFeeSignerPinV1
+	var currentKey ed25519.PrivateKey
+	originalLease := feeReceiptFixtureDigestV1("independently retained original lease")
+	if current {
+		// Separate actual later posting preheads, independently witnessed.
+		// Existing immutable maker terms may retain an older different revision.
+		for j := range f.heads {
+			f.heads[j].Recipient.CustodyVersion += 5
+			f.heads[j].Recipient.CustodySHA256 = feeReceiptFixtureDigestV1("later actual recipient " + f.heads[j].Recipient.RecipientID)
+			f.heads[j].CreditedRaw = "10000"
+		}
+		feeRepeatedMakerSealV1(t, &f)
+		f.maker.Treasury.CustodyVersion += 1
+		f.maker.Treasury.CustodySHA256 = feeReceiptFixtureDigestV1("different original maker head")
+		mr, e := EncodeOwnerFeeTermsV1(f.maker)
+		if e != nil {
+			t.Fatal(e)
+		}
+		f.plan.Fills[0].MakerTerms = mr
+		f.plan.Fills[0].MakerTermsSHA256 = ownerModeDigestV3(mr)
+		f.rawPlan, e = EncodeOwnerFeeCurrentRecipientPlanProposalV1(f.plan)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = DecodeOwnerFeePlanV1(f.rawPlan); e == nil {
+			t.Fatal("legacy plan accepted original head drift")
+		}
+		f.proofs[0].Policy.TermsSHA256 = f.plan.Fills[0].MakerTermsSHA256
+		outer := ownerModeDigestV3(f.rawPlan)
+		for k, role := range []string{"MAKER", "TAKER"} {
+			alloc := f.plan.Fills[0].MakerAllocation
+			if k == 1 {
+				alloc = f.plan.Fills[0].TakerAllocation
+			}
+			raw := feeFixtureJSONBLikeV1(t, feeTestLegReceiptV1(outer, role, f.inner.Fills[0], alloc, f.proofs[k]))
+			f.legs[k] = raw
+			f.proofs[k].OriginalSHA256 = ownerModeDigestV3(raw)
+		}
+		for k, b := range f.postings {
+			var post OwnerFeeRecipientPostingV1
+			if json.Unmarshal(b, &post) != nil {
+				t.Fatal("post fixture")
+			}
+			post.OuterPlanSHA256 = outer
+			raw := feeFixtureJSONBLikeV1(t, post)
+			f.postings[k] = raw
+			f.postingPins[k] = ownerModeDigestV3(raw)
+		}
+		currentKey = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{21}, 32))
+		currentSigner = OwnerFeeSignerPinV1{Ref: "original-current-recipient", Key: currentKey.Public().(ed25519.PublicKey)}
+	}
 	i := f.inner
 	outer := ownerModeDigestV3(f.rawPlan)
 	m, taker := f.proofs[0], f.proofs[1]
@@ -56,7 +111,7 @@ func TestFeeRecoveryExactV5(t *testing.T) {
 	effectRaw := feeRecoveryTestRawV5(t, effect)
 	outcome := OwnerFeeOutcomeV1{Version: 1, Lane: OwnerFeeLaneV1, OuterPlanSHA256: outer, InnerPlanSHA256: f.plan.InnerPlanSHA256, Outcome: "COMMITTED", DecisionUnix: 110, WriterGeneration: i.WriterGeneration, FilledRaw: 100000000, CanceledRaw: 200000000, Reserve: &reserve, Fills: []OwnerFeeOriginalV1{{effectRaw, ownerModeDigestV3(effectRaw)}}, Remainder: &cancel, AtomicCommitRef: "fee-atomic-" + outer, DecisionEvidenceSHA256: feeReceiptFixtureDigestV1("decision")}
 	outRaw := feeRecoveryTestRawV5(t, outcome)
-	if _, e := DecodeOwnerFeeOutcomeV1(outRaw, f.rawPlan); e != nil {
+	if _, e := decodeOwnerFeeOutcomeRecipientModeV1(outRaw, f.rawPlan, current); e != nil {
 		t.Fatal("original outcome fixture", e)
 	}
 	legs := []map[string]any{}
@@ -76,6 +131,34 @@ func TestFeeRecoveryExactV5(t *testing.T) {
 		recipients = append(recipients, ownerFeeImageRecipientV5{Symbol: i.Intent.Symbol, RecipientID: r.RecipientID, CustodyRef: r.CustodyRef, ApprovalRef: r.ApprovalRef, ApprovalSHA256: r.ApprovalSHA256, CreditedRaw: v.CreditedRaw, Version: r.CustodyVersion, CustodySHA256: r.CustodySHA256})
 	}
 	witness := map[string]any{"version": 5, "lane": OwnerFeeLaneV1, "outerPlanSha256": outer, "outcomeSha256": ownerModeDigestV3(outRaw), "orderEffects": []map[string]any{resFact, canFact}, "legs": legs, "postings": postFacts, "recipientHeads": heads, "recipientTails": tails}
+	if current {
+		roster, ok := feeOriginalRecipientRosterForPlanV1(f.plan)
+		if !ok {
+			t.Fatal("original terms roster")
+		}
+		proof := OwnerFeeCurrentRecipientProofV1{Version: 1, Lane: OwnerFeeLaneV1, SignerRef: currentSigner.Ref, OuterPlanSHA256: outer, InnerPlanSHA256: f.plan.InnerPlanSHA256, ReleaseRef: i.Intent.ReleaseRef, ReleaseEpoch: i.Intent.ReleaseEpoch, Symbol: i.Intent.Symbol, WriterID: i.WriterID, WriterGeneration: i.WriterGeneration, LeaseSHA256: originalLease, CheckpointRef: i.CheckpointRef, SourceSequence: i.CheckpointSequence, BookSequence: i.BookSequence, SourceSHA256: i.SourceHeadSHA256, BookSHA256: i.BookHeadSHA256, ObservedUnix: i.ObservedUnix, ExpiresUnix: i.ExpiresUnix}
+		for _, h := range f.heads {
+			r := h.Recipient
+			entry := OwnerFeeCurrentRecipientV1{RecipientID: r.RecipientID, CustodyRef: r.CustodyRef, ApprovalRef: r.ApprovalRef, ApprovalSHA256: r.ApprovalSHA256, CustodyVersion: r.CustodyVersion, CustodySHA256: r.CustodySHA256, CreditedRaw: h.CreditedRaw}
+			for d := range roster[r.RecipientID].terms {
+				entry.TermsSHA256s = append(entry.TermsSHA256s, d)
+			}
+			sort.Strings(entry.TermsSHA256s)
+			proof.Recipients = append(proof.Recipients, entry)
+		}
+		sort.Slice(proof.Recipients, func(a, b int) bool { return proof.Recipients[a].RecipientID < proof.Recipients[b].RecipientID })
+		pb, e := EncodeOwnerFeeCurrentRecipientProofV1(proof)
+		if e != nil {
+			t.Fatal(e)
+		}
+		sig := ed25519.Sign(currentKey, append([]byte(OwnerFeeCurrentRecipientDomainV1), pb...))
+		witness["currentRecipientProofVersion"] = 1
+		witness["currentRecipientProofBytes"] = base64.StdEncoding.EncodeToString(pb)
+		witness["currentRecipientProofSha256"] = ownerModeDigestV3(pb)
+		witness["currentRecipientSignerRef"] = currentSigner.Ref
+		witness["currentRecipientSignerKeySha256"] = ownerModeDigestV3(currentSigner.Key)
+		witness["currentRecipientSignature"] = base64.StdEncoding.EncodeToString(sig)
+	}
 	bRaw := feeRecoveryTestRawV5(t, map[string]any{"version": 5, "lane": OwnerFeeLaneV1, "releaseRef": i.Intent.ReleaseRef, "releaseEpoch": i.Intent.ReleaseEpoch, "symbol": i.Intent.Symbol, "bookSequence": i.BookSequence + 1, "orders": []any{}})
 	src := map[string]any{"version": 5, "lane": OwnerFeeLaneV1, "releaseRef": i.Intent.ReleaseRef, "releaseEpoch": i.Intent.ReleaseEpoch, "symbol": i.Intent.Symbol, "writerId": i.WriterID, "writerGeneration": i.WriterGeneration, "sourceSequence": i.CheckpointSequence + 1, "bookSequence": i.BookSequence + 1, "bookSha256": ownerModeDigestV3(bRaw),
 		"custody": []ownerModeRecoveryCustodyV3{{m.Policy.OwnerID, m.Policy.CustodyRef, m.After.CustodyVersion, m.After.CustodySHA256}, {taker.Policy.OwnerID, taker.Policy.CustodyRef, terminal.CustodyVersion, terminal.CustodySHA256}}, "positions": lots, "feeRecipients": recipients,
@@ -99,7 +182,13 @@ func TestFeeRecoveryExactV5(t *testing.T) {
 	verify := func(historical bool, want bool) {
 		t.Helper()
 		p, r, s, sig := build(historical)
-		v, e := VerifyOwnerFeeRecoveryV5(p, f.rawPlan, r, s, sig, 120)
+		var v OwnerFeeVerifiedRecoveryV5
+		var e error
+		if current {
+			v, e = VerifyOwnerFeeCurrentRecipientRecoveryV5(OwnerFeeCurrentRecipientRecoveryPinV5{p, currentSigner, originalLease}, f.rawPlan, r, s, sig, 120)
+		} else {
+			v, e = VerifyOwnerFeeRecoveryV5(p, f.rawPlan, r, s, sig, 120)
+		}
 		if (e == nil) != want {
 			t.Fatalf("receipt verification historical=%v expected=%v err=%v", historical, want, e)
 		}
@@ -131,6 +220,31 @@ func TestFeeRecoveryExactV5(t *testing.T) {
 	verify(false, false)
 	src["feePostings"] = srcPost
 	p, r, s, sig := build(false)
+	if current {
+		if _, e := VerifyOwnerFeeRecoveryV5(p, f.rawPlan, r, s, sig, 120); e == nil {
+			t.Fatal("legacy accepted explicit current proof")
+		}
+		cp := OwnerFeeCurrentRecipientRecoveryPinV5{p, currentSigner, originalLease}
+		if _, e := VerifyOwnerFeeCurrentRecipientRecoveryV5(cp, f.rawPlan, r, s, sig, 135); e == nil {
+			t.Fatal("current recovery expiry")
+		}
+		cp.OriginalLeaseSHA256 = feeReceiptFixtureDigestV1("wrong original lease")
+		if _, e := VerifyOwnerFeeCurrentRecipientRecoveryV5(cp, f.rawPlan, r, s, sig, 120); e == nil {
+			t.Fatal("wrong original lease")
+		}
+		oldProof := witness["currentRecipientProofVersion"]
+		delete(witness, "currentRecipientProofVersion")
+		verify(false, false)
+		witness["currentRecipientProofVersion"] = oldProof
+		oldSig := witness["currentRecipientSignature"]
+		witness["currentRecipientSignature"] = base64.StdEncoding.EncodeToString(make([]byte, 64))
+		verify(false, false)
+		witness["currentRecipientSignature"] = oldSig
+		return
+	}
+	witness["currentRecipientProofVersion"] = 1
+	verify(false, false)
+	delete(witness, "currentRecipientProofVersion")
 	if _, e := VerifyOwnerFeeRecoveryV5(p, f.rawPlan, r, s, sig, 135); e == nil {
 		t.Fatal("expiry accepted")
 	}

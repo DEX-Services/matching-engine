@@ -41,3 +41,26 @@ fee exit/close and complete native runtime authority remain separate.
 No production registration, DB migration or original admission gate is
 enabled here. Synthetic local tests do not prove actual PostgreSQL,
 transport, roles, recorded native posting, custody or deployment.
+
+## Explicit current posting-recipient proof
+
+The separately versioned current-recipient verification path preserves the
+original economic terms, identity and consent. It cannot rerate an existing
+order or replace the original terms digest. A prospective unsigned fee
+plan may use later recipient revisions only through the explicit preparation
+path; every independently signed current recipient head is compared with
+the exact native signed current prestate, including the actual credited
+amount. The legacy strict plan/recovery paths still refuse these extensions.
+
+Recovery requires the separate original recipient signer and original
+execution lease commitment as independently retained admission pins. The
+expanded native same-transaction conservation bytes carry the exact original
+proof, signature and digest. The actual authenticated original receipt's
+decision time checks the original proof's validity; neither the present time
+nor the current recovery lease is substituted. Original receipt and posting
+conservation checks still apply. The separately pinned current recovery
+signature, current checkpoint and two matching bounded current reads remain
+necessary for private current Book adoption; an older original is read-only
+history. This is not a fee dispatch or independent signer implementation.
+No live role, configured authority, native transaction or deployment is
+established by the source or synthetic tests.

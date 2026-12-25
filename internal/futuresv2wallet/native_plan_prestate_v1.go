@@ -278,6 +278,19 @@ type NativePlanPreparedV1 struct {
 }
 
 func PrepareNativeOwnerModeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, mark *NativePlanPreparationMarkV1, nowUnix int64) (NativePlanPreparedV1, error) {
+	return prepareNativeOwnerModeRecipientV1(v, pin, grantRaw, signature, terms, mark, nowUnix, false)
+}
+
+// Current-recipient proposal only: original immutable fee economics remain
+// exact; separately signed actual posting-recipient proof must still bind
+// this exact proposal and current native source before native execution.
+func PrepareNativeOwnerFeeCurrentRecipientV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, nowUnix int64) (NativePlanPreparedV1, error) {
+	if v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 {
+		return NativePlanPreparedV1{}, ErrOwnerModeInvalidV3
+	}
+	return prepareNativeOwnerModeRecipientV1(v, pin, grantRaw, signature, terms, nil, nowUnix, true)
+}
+func prepareNativeOwnerModeRecipientV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, mark *NativePlanPreparationMarkV1, nowUnix int64, current bool) (NativePlanPreparedV1, error) {
 	var zero NativePlanPreparedV1
 	deny := ErrOwnerModeInvalidV3
 	if !v.valid || len(pin.Signer) != 32 || len(grantRaw) == 0 || len(grantRaw) > 128<<10 || len(signature) != 64 || nowUnix < 1 {
@@ -513,7 +526,16 @@ func PrepareNativeOwnerModeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPrep
 		currentRecipients := func(t OwnerFeeTermsV1) bool {
 			match := func(r OwnerFeeRecipientV1) bool {
 				x, ok := v.feeRecipients[i.Symbol+"\x00"+r.RecipientID]
-				return ok && x.head().Recipient == r
+				if !ok {
+					return false
+				}
+				actual := x.head().Recipient
+				if !current {
+					return actual == r
+				}
+				// Only mutable head advance is admitted on this explicit unsigned
+				// proposal path; immutable identity and original terms never change.
+				return sameFeeRecipientIdentityV1(r, actual) && actual.CustodyVersion >= r.CustodyVersion && (actual.CustodyVersion != r.CustodyVersion || actual.CustodySHA256 == r.CustodySHA256)
 			}
 			return match(t.Treasury) && (t.Referral == nil || match(*t.Referral))
 		}
@@ -561,11 +583,43 @@ func PrepareNativeOwnerModeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPrep
 			}
 			p.Fills = append(p.Fills, OwnerFeeFillV1{EffectID: f.Effect.EffectID, MakerTerms: mr, MakerTermsSHA256: a.MakerFeeTermsSHA256, MakerAllocation: ma, TakerAllocation: ta})
 		}
-		out, e := EncodeOwnerFeePlanV1(p)
+		var out []byte
+		if current {
+			out, e = EncodeOwnerFeeCurrentRecipientPlanProposalV1(p)
+		} else {
+			out, e = EncodeOwnerFeePlanV1(p)
+		}
 		if e != nil {
 			return zero, e
 		}
 		return NativePlanPreparedV1{core, out}, nil
 	}
 	return zero, deny
+}
+
+// A separately signed current posting-recipient proof for the exact
+// unsigned proposal must additionally match the actual signed native
+// prestate read, not just a consistent roster of claimed recipient rows.
+// This remains proof only; native final owner/maker/policy authorization
+// and same-transaction current source/receipt guards independently apply.
+func VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(v NativePlanVerifiedPrestateV1, planRaw, proofRaw, signature []byte, signer OwnerFeeSignerPinV1, nowUnix int64) (VerifiedOwnerFeeCurrentRecipientsV1, error) {
+	var zero VerifiedOwnerFeeCurrentRecipientsV1
+	if !v.valid || v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 || nowUnix < v.checkpoint.ObservedUnix || nowUnix >= v.checkpoint.ExpiresUnix || nowUnix >= v.pin.ExpiresUnix || len(signer.Key) != 32 {
+		return zero, ErrOwnerModeInvalidV3
+	}
+	signer.Key = bytes.Clone(signer.Key)
+	if signer.Ref == v.pin.CheckpointSignerRef || bytes.Equal(signer.Key, v.pin.CheckpointSigner) {
+		return zero, ErrOwnerModeInvalidV3
+	}
+	proof, e := VerifyOwnerFeeCurrentRecipientProofV1(planRaw, proofRaw, signature, signer, v.pin.LeaseSHA256, nowUnix)
+	if e != nil || proof.proof.ReleaseRef != v.pin.ReleaseRef || proof.proof.ReleaseEpoch != v.pin.ReleaseEpoch || proof.proof.Symbol != v.pin.Symbol || proof.proof.WriterID != v.pin.WriterID || proof.proof.WriterGeneration != v.pin.WriterGeneration || proof.proof.CheckpointRef != v.pin.CheckpointRef || proof.proof.SourceSequence != v.pin.SourceSequence || proof.proof.BookSequence != v.pin.BookSequence || proof.proof.SourceSHA256 != v.pin.SourceSHA256 || proof.proof.BookSHA256 != v.pin.BookSHA256 || proof.proof.ExpiresUnix > min(v.checkpoint.ExpiresUnix, v.pin.ExpiresUnix) {
+		return zero, ErrOwnerModeInvalidV3
+	}
+	for id, h := range proof.heads {
+		actual, ok := v.feeRecipients[v.pin.Symbol+"\x00"+id]
+		if !ok || actual.head() != h {
+			return zero, ErrOwnerModeInvalidV3
+		}
+	}
+	return proof, nil
 }

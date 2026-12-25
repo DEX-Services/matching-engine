@@ -73,6 +73,19 @@ type standardNativePlanPreparationInput struct {
 // receipt, no authority to submit, no plan signing and no historical outcome
 // fallback. Every read must obtain current role-verified native source.
 func (b standardNativePlanReadBinding) prepare(ctx context.Context, in standardNativePlanPreparationInput) ([]byte, error) {
+	return b.prepareRecipientMode(ctx, in, false)
+}
+
+// Separate explicit fee current-recipient proposal; no current recipient
+// signature is minted here. Only the actual protected V5 source can later
+// support the independent current posting-recipient signer.
+func (b standardNativePlanReadBinding) prepareCurrentFeeRecipient(ctx context.Context, in standardNativePlanPreparationInput) ([]byte, error) {
+	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 {
+		return nil, errV2LaneAuthority
+	}
+	return b.prepareRecipientMode(ctx, in, true)
+}
+func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context, in standardNativePlanPreparationInput, current bool) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || b.read == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || len(b.pin.CheckpointSigner) != 32 || len(in.preparationPin.Signer) != 32 || len(in.checkpoint) == 0 || len(in.checkpoint) > 8192 || len(in.checkpointSignature) != 64 || len(in.grant) == 0 || len(in.grant) > 128<<10 || len(in.grantSignature) != 64 || len(in.feeTerms.Taker) > 8192 || len(in.feeTerms.Makers) > wallet.OwnerModeMaxFillsV3 {
 		return nil, errV2LaneAuthority
 	}
@@ -150,7 +163,13 @@ func (b standardNativePlanReadBinding) prepare(ctx context.Context, in standardN
 	if in.mark != nil {
 		in.mark.NowMillis = now.UnixMilli()
 	}
-	plan, e := wallet.PrepareNativeOwnerModeV1(v, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, in.mark, now.Unix())
+	prepare := func(v wallet.NativePlanVerifiedPrestateV1, now time.Time) (wallet.NativePlanPreparedV1, error) {
+		if current {
+			return wallet.PrepareNativeOwnerFeeCurrentRecipientV1(v, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, now.Unix())
+		}
+		return wallet.PrepareNativeOwnerModeV1(v, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, in.mark, now.Unix())
+	}
+	plan, e := prepare(v, now)
 	if e != nil || checked.Err() != nil {
 		return nil, wallet.ErrUnknown
 	}
@@ -190,7 +209,7 @@ func (b standardNativePlanReadBinding) prepare(ctx context.Context, in standardN
 	if in.mark != nil {
 		in.mark.NowMillis = now.UnixMilli()
 	}
-	same, e := wallet.PrepareNativeOwnerModeV1(again, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, in.mark, now.Unix())
+	same, e := prepare(again, now)
 	if e != nil || !bytes.Equal(plan.Raw, same.Raw) || checked.Err() != nil || !compare() || checked.Err() != nil {
 		return nil, wallet.ErrUnknown
 	}

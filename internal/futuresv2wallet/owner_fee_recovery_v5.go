@@ -373,7 +373,13 @@ func (v *ownerFeeImagesV5) matchEffect(id, kind, role, outer, digest string) boo
 }
 func verifyOwnerFeeConservationV5(planRaw []byte, p OwnerFeePlanV1, i OwnerModePlanV3, o OwnerFeeOutcomeV1, r ownerFeeRecoveryReadV5, raw []byte, v *ownerFeeImagesV5) bool {
 	var w ownerFeeConservationV5
-	if !ownerModeReadObjectV3(raw, &w, "version", "lane", "outerPlanSha256", "outcomeSha256", "orderEffects", "legs", "postings", "recipientHeads", "recipientTails") || w.Version != 5 || w.Lane != OwnerFeeLaneV1 || w.OuterPlanSHA256 != r.OuterPlanSHA256 || w.OutcomeSHA256 != r.OutcomeSHA256 || w.OrderEffects == nil || len(w.OrderEffects) > 2 || w.Legs == nil || len(w.Legs) != 2*len(o.Fills) || w.Postings == nil || len(w.Postings) > 4*len(o.Fills) || w.RecipientHeads == nil || len(w.RecipientHeads) > 130 || w.RecipientTails == nil || len(w.RecipientTails) > 130 {
+	if !ownerModeReadObjectV3(raw, &w, "version", "lane", "outerPlanSha256", "outcomeSha256", "orderEffects", "legs", "postings", "recipientHeads", "recipientTails") {
+		return false
+	}
+	return verifyOwnerFeeConservationFactsV5(planRaw, p, i, o, r, w, v, nil)
+}
+func verifyOwnerFeeConservationFactsV5(planRaw []byte, p OwnerFeePlanV1, i OwnerModePlanV3, o OwnerFeeOutcomeV1, r ownerFeeRecoveryReadV5, w ownerFeeConservationV5, v *ownerFeeImagesV5, current *VerifiedOwnerFeeCurrentRecipientsV1) bool {
+	if w.Version != 5 || w.Lane != OwnerFeeLaneV1 || w.OuterPlanSHA256 != r.OuterPlanSHA256 || w.OutcomeSHA256 != r.OutcomeSHA256 || w.OrderEffects == nil || len(w.OrderEffects) > 2 || w.Legs == nil || len(w.Legs) != 2*len(o.Fills) || w.Postings == nil || len(w.Postings) > 4*len(o.Fills) || w.RecipientHeads == nil || len(w.RecipientHeads) > 130 || w.RecipientTails == nil || len(w.RecipientTails) > 130 {
 		return false
 	}
 	heads, ok := feeRecoveryHeadsV5(w.RecipientHeads)
@@ -418,6 +424,9 @@ func verifyOwnerFeeConservationV5(planRaw []byte, p OwnerFeePlanV1, i OwnerModeP
 		c, ok := v.custody[i.Intent.OwnerID]
 		if len(w.OrderEffects) != 0 || len(w.Legs) != 0 || len(w.Postings) != 0 || v.effectCount != 0 || v.postingCount != 0 || v.events[r.OuterPlanSHA256] || v.orders[i.Intent.OrderID].ID != "" || !ok || c.CustodyRef != i.Intent.CustodyRef || c.Version != i.Intent.CustodyVersion || c.CustodySHA256 != i.Intent.CustodySHA256 {
 			return false
+		}
+		if current != nil {
+			return current.VerifyConservation(nil, nil, nil, nil, heads, tails)
 		}
 		return VerifyOwnerFeeFillReceiptConservationV1(planRaw, nil, nil, nil, nil, heads, tails)
 	}
@@ -482,7 +491,14 @@ func verifyOwnerFeeConservationV5(planRaw []byte, p OwnerFeePlanV1, i OwnerModeP
 			expectedPostings++
 		}
 	}
-	if pk != len(w.Postings) || !VerifyOwnerFeeFillReceiptConservationV1(planRaw, legOriginals, proofs, postingOriginals, postingHashes, heads, tails) {
+	if pk != len(w.Postings) {
+		return false
+	}
+	if current != nil {
+		if !current.VerifyConservation(legOriginals, proofs, postingOriginals, postingHashes, heads, tails) {
+			return false
+		}
+	} else if !VerifyOwnerFeeFillReceiptConservationV1(planRaw, legOriginals, proofs, postingOriginals, postingHashes, heads, tails) {
 		return false
 	}
 	if o.Remainder != nil {
@@ -552,6 +568,9 @@ func (v OwnerFeeVerifiedRecoveryV5) CurrentBook() (OwnerFeeRecoveryManifestV5, [
 // witness and byte conservation verification. No native signer, custody,
 // policy or startup admission is supplied by this parser.
 func VerifyOwnerFeeRecoveryV5(pin OwnerFeeRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
+	return verifyOwnerFeeRecoveryRecipientModeV5(pin, nil, planRaw, readerRaw, manifestRaw, signature, nowUnix)
+}
+func verifyOwnerFeeRecoveryRecipientModeV5(pin OwnerFeeRecoveryPinV5, current *OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
 	var zero OwnerFeeVerifiedRecoveryV5
 	deny := ErrOwnerModeInvalidV3
 	if pin.Lane != OwnerFeeLaneV1 || len(pin.RecoverySigner) != ed25519.PublicKeySize || nowUnix < 1 || nowUnix >= pin.ExpiresUnix || len(planRaw) == 0 || len(planRaw) > feeMaxPlanBytesV1 || len(readerRaw) == 0 || len(readerRaw) > ownerFeeRecoveryReadMaxV5 || len(manifestRaw) == 0 || len(manifestRaw) > 8192 || len(signature) != ed25519.SignatureSize {
@@ -559,7 +578,7 @@ func VerifyOwnerFeeRecoveryV5(pin OwnerFeeRecoveryPinV5, planRaw, readerRaw, man
 	}
 	planRaw, readerRaw, manifestRaw, signature = bytes.Clone(planRaw), bytes.Clone(readerRaw), bytes.Clone(manifestRaw), bytes.Clone(signature)
 	pin.RecoverySigner = bytes.Clone(pin.RecoverySigner)
-	p, e := DecodeOwnerFeePlanV1(planRaw)
+	p, e := decodeOwnerFeePlanRecipientModeV1(planRaw, current != nil)
 	if e != nil || !ownerModeRecoveryPinValidV3(pin.OwnerModeRecoveryPinV3) {
 		return zero, deny
 	}
@@ -579,7 +598,7 @@ func VerifyOwnerFeeRecoveryV5(pin OwnerFeeRecoveryPinV5, planRaw, readerRaw, man
 	if !ok || ownerModeDigestV3(outRaw) != r.OutcomeSHA256 {
 		return zero, deny
 	}
-	o, e := DecodeOwnerFeeOutcomeV1(outRaw, planRaw)
+	o, e := decodeOwnerFeeOutcomeRecipientModeV1(outRaw, planRaw, current != nil)
 	if e != nil || o.DecisionUnix > m.ObservedUnix || (o.Outcome == "REFUSED" && r.PostBookSequence != r.PreBookSequence) {
 		return zero, deny
 	}
@@ -596,7 +615,14 @@ func VerifyOwnerFeeRecoveryV5(pin OwnerFeeRecoveryPinV5, planRaw, readerRaw, man
 		return zero, deny
 	}
 	v, ok := readOwnerFeeImagesV5(i, r, b, s)
-	if !ok || !verifyOwnerFeeConservationV5(planRaw, p, i, o, r, w, v) {
+	if !ok {
+		return zero, deny
+	}
+	if current != nil {
+		if !verifyOwnerFeeCurrentConservationV5(*current, planRaw, outRaw, p, i, o, r, w, v) {
+			return zero, deny
+		}
+	} else if !verifyOwnerFeeConservationV5(planRaw, p, i, o, r, w, v) {
 		return zero, deny
 	}
 	immediate := r.CurrentSourceSequence == r.PostSourceSequence && r.CurrentBookSequence == r.PostBookSequence && r.CurrentSourceSHA256 == r.PostSourceSHA256 && r.CurrentBookSHA256 == r.PostBookSHA256 && r.WriterID == i.WriterID && r.WriterGeneration == i.WriterGeneration && m.CurrentCheckpointRef != i.CheckpointRef

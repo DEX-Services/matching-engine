@@ -29,8 +29,11 @@ type OwnerFeeCheckpointManifestV5 struct {
 }
 
 func DecodeOwnerFeeCheckpointV5(raw []byte, p OwnerFeePlanV1) (OwnerFeeCheckpointManifestV5, error) {
+	return decodeOwnerFeeCheckpointRecipientModeV5(raw, p, false)
+}
+func decodeOwnerFeeCheckpointRecipientModeV5(raw []byte, p OwnerFeePlanV1, current bool) (OwnerFeeCheckpointManifestV5, error) {
 	var c OwnerFeeCheckpointManifestV5
-	if !p.Validate() || !ownerModeDecodeV3(raw, &c, 8192) {
+	if !p.validateRecipientModeV1(current) || !ownerModeDecodeV3(raw, &c, 8192) {
 		return c, ErrOwnerModeInvalidV3
 	}
 	i, e := DecodeOwnerModePlanV3(p.InnerPlan)
@@ -208,11 +211,14 @@ func feeEffectOriginalV1(o OwnerFeeOriginalV1, outerSHA string, p OwnerFeePlanV1
 // signed fee recovery and VerifyOwnerFeeFillReceiptConservationV1 must still
 // authenticate real source/custody/recipient state before adopting a mirror.
 func DecodeOwnerFeeOutcomeV1(raw, rawPlan []byte) (OwnerFeeOutcomeV1, error) {
+	return decodeOwnerFeeOutcomeRecipientModeV1(raw, rawPlan, false)
+}
+func decodeOwnerFeeOutcomeRecipientModeV1(raw, rawPlan []byte, current bool) (OwnerFeeOutcomeV1, error) {
 	var out OwnerFeeOutcomeV1
 	if len(raw) == 0 || len(raw) > ownerFeeOutcomeMaxV1 || !feeReadOutcomeObjectV1(raw, &out, []string{"version", "lane", "outerPlanSha256", "innerPlanSha256", "outcome", "refusalReason", "decisionUnix", "writerGeneration", "filledRaw", "canceledRaw", "restingRaw", "reserve", "fills", "remainder", "atomicCommitRef", "decisionEvidenceSha256"}, map[string]bool{"reserve": true, "remainder": true}) {
 		return out, ErrOwnerModeInvalidV3
 	}
-	p, e := DecodeOwnerFeePlanV1(rawPlan)
+	p, e := decodeOwnerFeePlanRecipientModeV1(rawPlan, current)
 	if e != nil {
 		return OwnerFeeOutcomeV1{}, e
 	}
