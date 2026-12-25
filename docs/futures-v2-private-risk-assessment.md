@@ -38,3 +38,23 @@ native forced mutator, actual role, independently signed current source,
 deployed fee policy, funding or reserve provisioning is asserted. The
 legacy risk evaluator's mark-based prospective list is not an alternative
 V7 execution authorization.
+
+### Funded original and terminal marker review
+
+The dedicated V7 funded-original readback correlates the original
+funded plan, willing consent, clearing and actual timing posting against
+the independently authenticated complete receipt ledger. This is the
+existing funded-pair, zero-new-deficit path, not a new funding source,
+bridge or deferred-payable settlement. It never treats a proposal as an
+actual loss, cash posting or cap consumption.
+
+Terminal matching review requires the actual verified funded liquidation
+originals in order and the separately authenticated complete terminal
+matching and attempt roster. Preparing the marker does not advance the
+incident; a separate native original readback must correlate the exact
+marker, original matching proof, immutable prior receipts and the
+same-transaction receipt/source witness before accepting completion. Neither
+empty local orders nor a prospective match proves exhausted liquidity.
+The native SQL remains installation-blocked; the actual independent
+read role, source and no-effect terminal producer are not activated by
+these review helpers.
