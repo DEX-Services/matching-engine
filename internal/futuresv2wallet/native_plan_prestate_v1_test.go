@@ -321,6 +321,62 @@ func TestNativePlanPreparationSeparateBI2XFeeLanes(t *testing.T) {
 				if _, e = VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(fresh, newPlan.Raw, pr, ed25519.Sign(proofKey, append([]byte(OwnerFeeCurrentRecipientDomainV1), pr...)), signer, now); e == nil {
 					t.Fatal("signed but wrong actual current credited head accepted")
 				}
+				// Actual cumulative fee source includes a prior exit close/posting.
+				oldOuter, oldReceipt, oldPost := modeFixtureHashV3("2"), modeFixtureHashV3("3"), modeFixtureHashV3("4")
+				rr := currentRows[0]
+				src["effects"] = []ownerFeeImageEffectV5{{EffectID: "exit-historical", Kind: "exit-close", OuterPlanSHA256: oldOuter, ReceiptSHA256: oldReceipt}}
+				src["outcomes"] = []ownerFeeImageOutcomeV5{{oldOuter, oldReceipt}}
+				src["outbox"] = []ownerFeeImageEventV5{{oldOuter, modeFixtureHashV3("5")}}
+				src["feePostings"] = []ownerFeeImagePostingV5{{EffectID: "exit-historical", Role: "MAKER", Kind: "TREASURY", RecipientID: rr.RecipientID, CustodyRef: rr.CustodyRef, CreditRaw: 1, VersionAfter: rr.Version, OuterPlanSHA256: oldOuter, PostingSHA256: oldPost}}
+				signedSource = feeRecoveryTestRawV5(t, src)
+				pin.SourceSHA256 = ownerModeDigestV3(signedSource)
+				read.SourceSHA256 = pin.SourceSHA256
+				read.SourceBytes = base64.StdEncoding.EncodeToString(signedSource)
+				checkpoint.SourceSHA256 = pin.SourceSHA256
+				cp = feeRecoveryTestRawV5(t, checkpoint)
+				cps := ed25519.Sign(cpKey, append([]byte(domain), cp...))
+				g.SourceSHA256 = pin.SourceSHA256
+				grant = feeRecoveryTestRawV5(t, g)
+				gsig = ed25519.Sign(prepKey, append([]byte(NativePlanPreparationDomainV1), grant...))
+				if _, e = VerifyNativePlanPrestateV1(pin, feeRecoveryTestRawV5(t, read), cp, cps, now); e == nil {
+					t.Fatal("old current parser accepted exit source")
+				}
+				cumulative, e := VerifyNativeFeeCumulativePrestateV1(pin, feeRecoveryTestRawV5(t, read), cp, cps, now)
+				if e != nil {
+					t.Fatal("explicit fee cumulative current source", e)
+				}
+				if _, e = PrepareNativeOwnerFeeCurrentRecipientV1(cumulative, gp, grant, gsig, terms, now); e == nil {
+					t.Fatal("implicit old proposal widened")
+				}
+				newer, e := PrepareNativeOwnerFeeCumulativeV1(cumulative, gp, grant, gsig, terms, now)
+				if e != nil {
+					t.Fatal("new cumulative next opening", e)
+				}
+				newerOuter, e := decodeOwnerFeePlanRecipientModeV1(newer.Raw, true)
+				if e != nil || !bytes.Equal(newerOuter.TakerTerms, terms.Taker) || newerOuter.OpeningFeeReserveRaw != 45000 {
+					t.Fatal("immutable economic terms drift")
+				}
+				proof.Recipients[0].CreditedRaw = "700"
+				proof.OuterPlanSHA256 = ownerModeDigestV3(newer.Raw)
+				proof.InnerPlanSHA256 = newerOuter.InnerPlanSHA256
+				proof.SourceSHA256 = g.SourceSHA256
+				pr, e = EncodeOwnerFeeCurrentRecipientProofV1(proof)
+				if e != nil {
+					t.Fatal(e)
+				}
+				ps := ed25519.Sign(proofKey, append([]byte(OwnerFeeCurrentRecipientDomainV1), pr...))
+				if _, e = VerifyOwnerFeeRecipientsAgainstCumulativePrestateV1(cumulative, newer.Raw, pr, ps, signer, now); e != nil {
+					t.Fatal("current actual recipient heads", e)
+				}
+				if _, e = VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(cumulative, newer.Raw, pr, ps, signer, now); e == nil {
+					t.Fatal("old proof path widened")
+				}
+				g.ReserveEffectID = "exit-historical"
+				grant = feeRecoveryTestRawV5(t, g)
+				gsig = ed25519.Sign(prepKey, append([]byte(NativePlanPreparationDomainV1), grant...))
+				if _, e = PrepareNativeOwnerFeeCumulativeV1(cumulative, gp, grant, gsig, terms, now); e == nil {
+					t.Fatal("already consumed exit effect reused")
+				}
 
 			}
 		})

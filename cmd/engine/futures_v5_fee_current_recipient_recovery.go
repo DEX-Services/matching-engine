@@ -56,6 +56,7 @@ type standardFeeCurrentRecipientRecoveryAttempt struct {
 	pin                       wallet.OwnerFeeCurrentRecipientRecoveryPinV5
 	plan, manifest, signature []byte
 	planSHA256                string
+	cumulative                bool
 }
 
 func newStandardFeeCurrentRecipientRecoveryAttempt(b standardFeeV5RecoveryBinding, p wallet.OwnerFeeCurrentRecipientRecoveryPinV5,
@@ -83,6 +84,17 @@ func newStandardFeeCurrentRecipientRecoveryAttempt(b standardFeeV5RecoveryBindin
 	return &standardFeeCurrentRecipientRecoveryAttempt{binding: b, pin: p, plan: plan, manifest: manifest, signature: signature, planSHA256: hex.EncodeToString(d[:])}, nil
 }
 
+// Explicit current cumulative fee source after exit receipts. No automatic
+// fallback from the original strict current-recipient recovery entry point.
+func newStandardFeeCumulativeRecoveryAttempt(b standardFeeV5RecoveryBinding, p wallet.OwnerFeeCurrentRecipientRecoveryPinV5, plan, manifest, signature []byte) (*standardFeeCurrentRecipientRecoveryAttempt, error) {
+	a, e := newStandardFeeCurrentRecipientRecoveryAttempt(b, p, plan, manifest, signature)
+	if e != nil {
+		return nil, e
+	}
+	a.cumulative = true
+	return a, nil
+}
+
 func (a *standardFeeCurrentRecipientRecoveryAttempt) read(ctx context.Context) (wallet.OwnerFeeVerifiedRecoveryV5, []byte, error) {
 	var zero wallet.OwnerFeeVerifiedRecoveryV5
 	if a == nil || ctx == nil || ctx.Err() != nil || !validStandardFeeV5RecoveryBinding(a.binding, a.pin.OwnerFeeRecoveryPinV5) || a.pin.ExpiresUnix <= time.Now().UTC().Unix() {
@@ -103,7 +115,12 @@ func (a *standardFeeCurrentRecipientRecoveryAttempt) read(ctx context.Context) (
 		return zero, nil, wallet.ErrUnknown
 	}
 	raw = bytes.Clone(raw)
-	verified, e := wallet.VerifyOwnerFeeCurrentRecipientRecoveryV5(a.pin, a.plan, raw, a.manifest, a.signature, time.Now().UTC().Unix())
+	var verified wallet.OwnerFeeVerifiedRecoveryV5
+	if a.cumulative {
+		verified, e = wallet.VerifyOwnerFeeCurrentRecipientCumulativeRecoveryV5(a.pin, a.plan, raw, a.manifest, a.signature, time.Now().UTC().Unix())
+	} else {
+		verified, e = wallet.VerifyOwnerFeeCurrentRecipientRecoveryV5(a.pin, a.plan, raw, a.manifest, a.signature, time.Now().UTC().Unix())
+	}
 	if e != nil || !a.stillFresh(checked, verified) {
 		return zero, nil, wallet.ErrUnknown
 	}

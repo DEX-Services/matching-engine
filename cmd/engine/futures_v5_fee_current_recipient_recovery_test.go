@@ -16,6 +16,9 @@ import (
 )
 
 func feeCurrentRecipientRecoveryTestAttemptV5(t *testing.T, stale, changeSecond bool) (*standardFeeCurrentRecipientRecoveryAttempt, *feeRecoveryTestReaderV5, []byte) {
+	return feeCurrentRecipientRecoveryTestModeV5(t, stale, changeSecond, false)
+}
+func feeCurrentRecipientRecoveryTestModeV5(t *testing.T, stale, changeSecond, cumulative bool) (*standardFeeCurrentRecipientRecoveryAttempt, *feeRecoveryTestReaderV5, []byte) {
 	t.Helper()
 	now := time.Now().UTC().Unix()
 	s := standardExecutionScope()
@@ -78,7 +81,15 @@ func feeCurrentRecipientRecoveryTestAttemptV5(t *testing.T, stale, changeSecond 
 		t.Fatal(e)
 	}
 	proofSig := ed25519.Sign(originalRecipientKey, append([]byte(wallet.OwnerFeeCurrentRecipientDomainV1), proofRaw...))
-	src := v3RecoveryTestJSON(t, map[string]any{"version": 5, "lane": wallet.OwnerFeeLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": 2, "bookSequence": 2, "bookSha256": bSHA, "custody": []any{map[string]any{"ownerId": i.OwnerID, "custodyRef": i.CustodyRef, "version": 2, "custodySha256": afterSHA}}, "positions": []any{}, "feeRecipients": []any{map[string]any{"symbol": s.Symbol, "recipientId": recipient.RecipientID, "custodyRef": recipient.CustodyRef, "approvalRef": recipient.ApprovalRef, "approvalSha256": recipient.ApprovalSHA256, "creditedRaw": "1000", "version": currentRecipient.CustodyVersion, "custodySha256": currentRecipient.CustodySHA256}}, "effects": []any{map[string]any{"effectId": p.Reserve.EffectID, "kind": "reserve", "role": "", "outerPlanSha256": planSHA, "receiptSha256": storedSHA}}, "feePostings": []any{}, "outcomes": []any{map[string]any{"outerPlanSha256": planSHA, "outcomeSha256": outSHA}}, "outbox": []any{map[string]any{"outerPlanSha256": planSHA, "eventSha256": d}}})
+	srcImage := map[string]any{"version": 5, "lane": wallet.OwnerFeeLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": 2, "bookSequence": 2, "bookSha256": bSHA, "custody": []any{map[string]any{"ownerId": i.OwnerID, "custodyRef": i.CustodyRef, "version": 2, "custodySha256": afterSHA}}, "positions": []any{}, "feeRecipients": []any{map[string]any{"symbol": s.Symbol, "recipientId": recipient.RecipientID, "custodyRef": recipient.CustodyRef, "approvalRef": recipient.ApprovalRef, "approvalSha256": recipient.ApprovalSHA256, "creditedRaw": "1000", "version": currentRecipient.CustodyVersion, "custodySha256": currentRecipient.CustodySHA256}}, "effects": []any{map[string]any{"effectId": p.Reserve.EffectID, "kind": "reserve", "role": "", "outerPlanSha256": planSHA, "receiptSha256": storedSHA}}, "feePostings": []any{}, "outcomes": []any{map[string]any{"outerPlanSha256": planSHA, "outcomeSha256": outSHA}}, "outbox": []any{map[string]any{"outerPlanSha256": planSHA, "eventSha256": d}}}
+	if cumulative {
+		oldOuter, oldReceipt, oldPost := strings.Repeat("4", 64), strings.Repeat("5", 64), strings.Repeat("6", 64)
+		srcImage["effects"] = append(srcImage["effects"].([]any), map[string]any{"effectId": "exit-before-opening", "kind": "exit-close", "role": "", "outerPlanSha256": oldOuter, "receiptSha256": oldReceipt})
+		srcImage["outcomes"] = append(srcImage["outcomes"].([]any), map[string]any{"outerPlanSha256": oldOuter, "outcomeSha256": oldReceipt})
+		srcImage["outbox"] = append(srcImage["outbox"].([]any), map[string]any{"outerPlanSha256": oldOuter, "eventSha256": d})
+		srcImage["feePostings"] = []any{map[string]any{"effectId": "exit-before-opening", "role": "MAKER", "kind": "TREASURY", "recipientId": currentRecipient.RecipientID, "custodyRef": currentRecipient.CustodyRef, "creditRaw": 1, "versionAfter": currentRecipient.CustodyVersion, "outerPlanSha256": oldOuter, "postingSha256": oldPost}}
+	}
+	src := v3RecoveryTestJSON(t, srcImage)
 	srcSHA := v3RecoveryTestDigest(src)
 	heads := []any{map[string]any{"recipient": currentRecipient, "creditedRaw": "1000"}}
 	witness := v3RecoveryTestJSON(t, map[string]any{"version": 5, "lane": wallet.OwnerFeeLaneV1, "outerPlanSha256": planSHA, "outcomeSha256": outSHA, "orderEffects": []any{map[string]any{"originalSha256": storedSHA, "kind": "reserve", "policy": policy, "before": before, "after": after}}, "legs": []any{}, "postings": []any{}, "recipientHeads": heads, "recipientTails": heads, "currentRecipientProofVersion": 1, "currentRecipientProofBytes": base64.StdEncoding.EncodeToString(proofRaw), "currentRecipientProofSha256": v3RecoveryTestDigest(proofRaw), "currentRecipientSignerRef": originalRecipientSigner.Ref, "currentRecipientSignerKeySha256": v3RecoveryTestDigest(originalRecipientSigner.Key), "currentRecipientSignature": base64.StdEncoding.EncodeToString(proofSig)})
@@ -109,7 +120,12 @@ func feeCurrentRecipientRecoveryTestAttemptV5(t *testing.T, stale, changeSecond 
 		CurrentSourceSequence: currentSourceSeq, CurrentBookSequence: 2, CurrentSourceSHA256: currentSourceSHA, CurrentBookSHA256: bSHA, ObservedUnix: now - 1, ExpiresUnix: now + 30})
 	sig := ed25519.Sign(key, append([]byte(wallet.OwnerFeeRecoveryDomainV5), manifest...))
 	reader := &feeRecoveryTestReaderV5{raw: readRaw, scope: s, planDigest: planSHA, changeSecond: changeSecond}
-	a, e := newStandardFeeCurrentRecipientRecoveryAttempt(standardFeeV5RecoveryBinding{s, 9, lease, reader}, pin, plan, manifest, sig)
+	var a *standardFeeCurrentRecipientRecoveryAttempt
+	if cumulative {
+		a, e = newStandardFeeCumulativeRecoveryAttempt(standardFeeV5RecoveryBinding{s, 9, lease, reader}, pin, plan, manifest, sig)
+	} else {
+		a, e = newStandardFeeCurrentRecipientRecoveryAttempt(standardFeeV5RecoveryBinding{s, 9, lease, reader}, pin, plan, manifest, sig)
+	}
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -163,5 +179,42 @@ func TestFeeCurrentRecipientV5RecoveryAdoptsOnlyVerifiedCurrentReadback(t *testi
 				}
 			}
 		})
+	}
+}
+
+func TestFeeCumulativeOpeningRecoveryCurrentOnlyV5(t *testing.T) {
+	ctx := context.Background()
+	a, r, want := feeCurrentRecipientRecoveryTestModeV5(t, false, false, true)
+	old := *a
+	old.cumulative = false
+	if v, e := old.restoreCurrent(ctx); e == nil || v != nil {
+		if v != nil {
+			v.Close()
+		}
+		t.Fatal("legacy current-recipient recovery widened")
+	}
+	r.calls = 0
+	v, e := a.restoreCurrent(ctx)
+	if e != nil || v == nil || r.calls != 2 {
+		t.Fatal("explicit cumulative private readback", e)
+	}
+	defer v.Close()
+	if orig, ok := v.OriginalOutcome(); !ok || !bytes.Equal(orig, want) {
+		t.Fatal("original changed")
+	}
+	for _, stale := range []bool{true, false} {
+		b, _, want := feeCurrentRecipientRecoveryTestModeV5(t, stale, !stale, true)
+		if v, e := b.restoreCurrent(ctx); e == nil || v != nil {
+			if v != nil {
+				v.Close()
+			}
+			t.Fatal("stale or changed second read adopted")
+		}
+		if stale {
+			got, e := b.originalReplay(ctx)
+			if e != nil || !bytes.Equal(got, want) {
+				t.Fatal("original historical evidence", e)
+			}
+		}
 	}
 }

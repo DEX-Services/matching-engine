@@ -576,9 +576,9 @@ func (v OwnerFeeVerifiedRecoveryV5) CurrentBook() (OwnerFeeRecoveryManifestV5, [
 // witness and byte conservation verification. No native signer, custody,
 // policy or startup admission is supplied by this parser.
 func VerifyOwnerFeeRecoveryV5(pin OwnerFeeRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
-	return verifyOwnerFeeRecoveryRecipientModeV5(pin, nil, planRaw, readerRaw, manifestRaw, signature, nowUnix)
+	return verifyOwnerFeeRecoveryRecipientModeV5(pin, nil, planRaw, readerRaw, manifestRaw, signature, nowUnix, false)
 }
-func verifyOwnerFeeRecoveryRecipientModeV5(pin OwnerFeeRecoveryPinV5, current *OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
+func verifyOwnerFeeRecoveryRecipientModeV5(pin OwnerFeeRecoveryPinV5, current *OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64, cumulative bool) (OwnerFeeVerifiedRecoveryV5, error) {
 	var zero OwnerFeeVerifiedRecoveryV5
 	deny := ErrOwnerModeInvalidV3
 	if pin.Lane != OwnerFeeLaneV1 || len(pin.RecoverySigner) != ed25519.PublicKeySize || nowUnix < 1 || nowUnix >= pin.ExpiresUnix || len(planRaw) == 0 || len(planRaw) > feeMaxPlanBytesV1 || len(readerRaw) == 0 || len(readerRaw) > ownerFeeRecoveryReadMaxV5 || len(manifestRaw) == 0 || len(manifestRaw) > 8192 || len(signature) != ed25519.SignatureSize {
@@ -622,7 +622,7 @@ func verifyOwnerFeeRecoveryRecipientModeV5(pin OwnerFeeRecoveryPinV5, current *O
 	if !ok || ownerModeDigestV3(w) != r.ConservationSHA256 {
 		return zero, deny
 	}
-	v, ok := readOwnerFeeImagesV5(i, r, b, s)
+	v, ok := readOwnerFeeNativeImagesModeV5(i, r, b, s, true, cumulative)
 	if !ok {
 		return zero, deny
 	}

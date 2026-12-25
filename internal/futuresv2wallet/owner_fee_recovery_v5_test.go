@@ -240,6 +240,34 @@ func feeRecoveryExactFixtureTestV5(t *testing.T, current bool) {
 		witness["currentRecipientSignature"] = base64.StdEncoding.EncodeToString(make([]byte, 64))
 		verify(false, false)
 		witness["currentRecipientSignature"] = oldSig
+		// Only explicitly selected cumulative opening recovery accepts an
+		// earlier native exit included in this original post-image.
+		priorOuter, priorReceipt := feeReceiptFixtureDigestV1("prior fee close"), feeReceiptFixtureDigestV1("prior fee close receipt")
+		existingEffects := src["effects"].([]ownerFeeImageEffectV5)
+		src["effects"] = append(existingEffects, ownerFeeImageEffectV5{EffectID: "exit-prior", Kind: "exit-close", OuterPlanSHA256: priorOuter, ReceiptSHA256: priorReceipt})
+		src["outcomes"] = append(src["outcomes"].([]ownerFeeImageOutcomeV5), ownerFeeImageOutcomeV5{priorOuter, priorReceipt})
+		src["outbox"] = append(src["outbox"].([]ownerFeeImageEventV5), ownerFeeImageEventV5{priorOuter, feeReceiptFixtureDigestV1("prior event")})
+		head := recipients[0]
+		src["feePostings"] = append(append([]ownerFeeImagePostingV5{}, srcPost...), ownerFeeImagePostingV5{EffectID: "exit-prior", Role: "MAKER", Kind: "TREASURY", RecipientID: head.RecipientID, CustodyRef: head.CustodyRef, CreditRaw: 1, VersionAfter: head.Version, OuterPlanSHA256: priorOuter, PostingSHA256: feeReceiptFixtureDigestV1("prior posting")})
+		p, r, s, sig = build(false)
+		verify(false, false)
+		cp = OwnerFeeCurrentRecipientRecoveryPinV5{p, currentSigner, originalLease}
+		v, e := VerifyOwnerFeeCurrentRecipientCumulativeRecoveryV5(cp, f.rawPlan, r, s, sig, 120)
+		if e != nil {
+			t.Fatal("explicit cumulative original", e)
+		}
+		if _, _, ok := v.CurrentBook(); !ok {
+			t.Fatal("immediate post current")
+		}
+		p, r, s, sig = build(true)
+		cp.OwnerFeeRecoveryPinV5 = p
+		v, e = VerifyOwnerFeeCurrentRecipientCumulativeRecoveryV5(cp, f.rawPlan, r, s, sig, 120)
+		if e != nil {
+			t.Fatal("original historical", e)
+		}
+		if _, _, ok := v.CurrentBook(); ok {
+			t.Fatal("historical view adopted")
+		}
 		return
 	}
 	witness["currentRecipientProofVersion"] = 1

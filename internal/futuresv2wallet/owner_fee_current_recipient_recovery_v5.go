@@ -27,6 +27,16 @@ type ownerFeeCurrentConservationV5 struct {
 }
 
 func VerifyOwnerFeeCurrentRecipientRecoveryV5(pin OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
+	return verifyOwnerFeeCurrentRecipientRecoveryModeV5(pin, planRaw, readerRaw, manifestRaw, signature, nowUnix, false)
+}
+
+// Explicit fee opening recovery after native fee exits. Retains the separate
+// signed original recipient proof and same current recovery domain. The
+// original strict recovery entry point never opts into cumulative exit rows.
+func VerifyOwnerFeeCurrentRecipientCumulativeRecoveryV5(pin OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64) (OwnerFeeVerifiedRecoveryV5, error) {
+	return verifyOwnerFeeCurrentRecipientRecoveryModeV5(pin, planRaw, readerRaw, manifestRaw, signature, nowUnix, true)
+}
+func verifyOwnerFeeCurrentRecipientRecoveryModeV5(pin OwnerFeeCurrentRecipientRecoveryPinV5, planRaw, readerRaw, manifestRaw, signature []byte, nowUnix int64, cumulative bool) (OwnerFeeVerifiedRecoveryV5, error) {
 	var zero OwnerFeeVerifiedRecoveryV5
 	deny := ErrOwnerModeInvalidV3
 	if len(pin.OriginalRecipientSigner.Key) != ed25519.PublicKeySize || len(pin.RecoverySigner) != ed25519.PublicKeySize {
@@ -37,7 +47,7 @@ func VerifyOwnerFeeCurrentRecipientRecoveryV5(pin OwnerFeeCurrentRecipientRecove
 	if !feeSignerPinGoodV1(pin.OriginalRecipientSigner) || !ownerModeDigestsV3(pin.OriginalLeaseSHA256) || pin.OriginalRecipientSigner.Ref == pin.RecoverySignerRef || pin.OriginalRecipientSigner.Ref == pin.CheckpointSignerRef || bytes.Equal(pin.OriginalRecipientSigner.Key, pin.RecoverySigner) || ownerModeDigestV3(pin.OriginalRecipientSigner.Key) == pin.CheckpointSignerSHA256 {
 		return zero, deny
 	}
-	return verifyOwnerFeeRecoveryRecipientModeV5(pin.OwnerFeeRecoveryPinV5, &pin, planRaw, readerRaw, manifestRaw, signature, nowUnix)
+	return verifyOwnerFeeRecoveryRecipientModeV5(pin.OwnerFeeRecoveryPinV5, &pin, planRaw, readerRaw, manifestRaw, signature, nowUnix, cumulative)
 }
 
 // Expanded original same-XID native witness is parsed on this explicit

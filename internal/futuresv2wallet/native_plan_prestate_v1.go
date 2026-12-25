@@ -66,6 +66,7 @@ type NativePlanVerifiedPrestateV1 struct {
 	lots          map[string]ownerModeRecoveryLotV3
 	effects       map[string]bool
 	valid         bool
+	cumulativeFee bool
 }
 
 func (v NativePlanVerifiedPrestateV1) CurrentBook(nowUnix int64) ([]OwnerModeRecoveryBookRowV3, bool) {
@@ -93,6 +94,18 @@ func nativePlanLaneV1(version int, lane, symbol string) (ownerModeScopeV3, strin
 	}
 }
 func VerifyNativePlanPrestateV1(pin NativePlanPrestatePinV1, readerRaw, checkpointRaw, signature []byte, nowUnix int64) (NativePlanVerifiedPrestateV1, error) {
+	return verifyNativePlanPrestateModeV1(pin, readerRaw, checkpointRaw, signature, nowUnix, false)
+}
+
+// Explicit protected V5 current source after fee exits. Old V3/V4/V5
+// entry points retain strict prior source grammar.
+func VerifyNativeFeeCumulativePrestateV1(pin NativePlanPrestatePinV1, readerRaw, checkpointRaw, signature []byte, nowUnix int64) (NativePlanVerifiedPrestateV1, error) {
+	if pin.Version != 5 || pin.Lane != OwnerFeeLaneV1 {
+		return NativePlanVerifiedPrestateV1{}, ErrOwnerModeInvalidV3
+	}
+	return verifyNativePlanPrestateModeV1(pin, readerRaw, checkpointRaw, signature, nowUnix, true)
+}
+func verifyNativePlanPrestateModeV1(pin NativePlanPrestatePinV1, readerRaw, checkpointRaw, signature []byte, nowUnix int64, cumulative bool) (NativePlanVerifiedPrestateV1, error) {
 	var zero NativePlanVerifiedPrestateV1
 	scope, domain, ok := nativePlanLaneV1(pin.Version, pin.Lane, pin.Symbol)
 	if !ok || len(pin.CheckpointSigner) != ed25519.PublicKeySize || len(readerRaw) == 0 || len(readerRaw) > 4<<20 || len(checkpointRaw) == 0 || len(checkpointRaw) > 8192 || len(signature) != ed25519.SignatureSize || nowUnix < 1 || nowUnix >= pin.ExpiresUnix {
@@ -140,10 +153,10 @@ func VerifyNativePlanPrestateV1(pin NativePlanPrestatePinV1, readerRaw, checkpoi
 	if !ok || ownerModeDigestV3(s) != c.SourceSHA256 {
 		return zero, ErrOwnerModeInvalidV3
 	}
-	v := NativePlanVerifiedPrestateV1{pin: pin, checkpoint: c, effects: map[string]bool{}, valid: true}
+	v := NativePlanVerifiedPrestateV1{pin: pin, checkpoint: c, effects: map[string]bool{}, valid: true, cumulativeFee: cumulative}
 	if pin.Version == 5 {
 		contextOnly := OwnerModePlanV3{Intent: OwnerModeIntentV3{ReleaseRef: c.ReleaseRef, ReleaseEpoch: c.ReleaseEpoch, Symbol: c.Symbol}, WriterID: c.WriterID, WriterGeneration: c.WriterGeneration}
-		image, ok := readOwnerFeeNativeImagesV5(contextOnly, ownerFeeRecoveryReadV5{PostSourceSequence: c.SourceSequence, PostBookSequence: c.BookSequence, PostBookSHA256: c.BookSHA256}, b, s, false)
+		image, ok := readOwnerFeeNativeImagesModeV5(contextOnly, ownerFeeRecoveryReadV5{PostSourceSequence: c.SourceSequence, PostBookSequence: c.BookSequence, PostBookSHA256: c.BookSHA256}, b, s, false, cumulative)
 		if !ok {
 			return zero, ErrOwnerModeInvalidV3
 		}
@@ -278,6 +291,9 @@ type NativePlanPreparedV1 struct {
 }
 
 func PrepareNativeOwnerModeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, mark *NativePlanPreparationMarkV1, nowUnix int64) (NativePlanPreparedV1, error) {
+	if v.cumulativeFee {
+		return NativePlanPreparedV1{}, ErrOwnerModeInvalidV3
+	}
 	return prepareNativeOwnerModeRecipientV1(v, pin, grantRaw, signature, terms, mark, nowUnix, false)
 }
 
@@ -285,7 +301,16 @@ func PrepareNativeOwnerModeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPrep
 // exact; separately signed actual posting-recipient proof must still bind
 // this exact proposal and current native source before native execution.
 func PrepareNativeOwnerFeeCurrentRecipientV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, nowUnix int64) (NativePlanPreparedV1, error) {
-	if v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 {
+	if v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 || v.cumulativeFee {
+		return NativePlanPreparedV1{}, ErrOwnerModeInvalidV3
+	}
+	return prepareNativeOwnerModeRecipientV1(v, pin, grantRaw, signature, terms, nil, nowUnix, true)
+}
+
+// Explicit unsigned proposal for the cumulative V5 source, including
+// original fee exits. Requires the separately verified cumulative prestate.
+func PrepareNativeOwnerFeeCumulativeV1(v NativePlanVerifiedPrestateV1, pin NativePlanPreparationPinV1, grantRaw, signature []byte, terms NativePlanPreparationTermsV1, nowUnix int64) (NativePlanPreparedV1, error) {
+	if !v.cumulativeFee || v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 {
 		return NativePlanPreparedV1{}, ErrOwnerModeInvalidV3
 	}
 	return prepareNativeOwnerModeRecipientV1(v, pin, grantRaw, signature, terms, nil, nowUnix, true)
@@ -603,6 +628,18 @@ func prepareNativeOwnerModeRecipientV1(v NativePlanVerifiedPrestateV1, pin Nativ
 // This remains proof only; native final owner/maker/policy authorization
 // and same-transaction current source/receipt guards independently apply.
 func VerifyOwnerFeeCurrentRecipientsAgainstPrestateV1(v NativePlanVerifiedPrestateV1, planRaw, proofRaw, signature []byte, signer OwnerFeeSignerPinV1, nowUnix int64) (VerifiedOwnerFeeCurrentRecipientsV1, error) {
+	if v.cumulativeFee {
+		return VerifiedOwnerFeeCurrentRecipientsV1{}, ErrOwnerModeInvalidV3
+	}
+	return verifyOwnerFeeRecipientsAgainstPrestateModeV1(v, planRaw, proofRaw, signature, signer, nowUnix)
+}
+func VerifyOwnerFeeRecipientsAgainstCumulativePrestateV1(v NativePlanVerifiedPrestateV1, planRaw, proofRaw, signature []byte, signer OwnerFeeSignerPinV1, nowUnix int64) (VerifiedOwnerFeeCurrentRecipientsV1, error) {
+	if !v.cumulativeFee {
+		return VerifiedOwnerFeeCurrentRecipientsV1{}, ErrOwnerModeInvalidV3
+	}
+	return verifyOwnerFeeRecipientsAgainstPrestateModeV1(v, planRaw, proofRaw, signature, signer, nowUnix)
+}
+func verifyOwnerFeeRecipientsAgainstPrestateModeV1(v NativePlanVerifiedPrestateV1, planRaw, proofRaw, signature []byte, signer OwnerFeeSignerPinV1, nowUnix int64) (VerifiedOwnerFeeCurrentRecipientsV1, error) {
 	var zero VerifiedOwnerFeeCurrentRecipientsV1
 	if !v.valid || v.pin.Version != 5 || v.pin.Lane != OwnerFeeLaneV1 || nowUnix < v.checkpoint.ObservedUnix || nowUnix >= v.checkpoint.ExpiresUnix || nowUnix >= v.pin.ExpiresUnix || len(signer.Key) != 32 {
 		return zero, ErrOwnerModeInvalidV3

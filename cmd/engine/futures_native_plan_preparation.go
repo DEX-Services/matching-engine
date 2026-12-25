@@ -86,6 +86,23 @@ func (b standardNativePlanReadBinding) prepareCurrentFeeRecipient(ctx context.Co
 	return b.prepareRecipientMode(ctx, in, true)
 }
 func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context, in standardNativePlanPreparationInput, current bool) ([]byte, error) {
+	return b.prepareMode(ctx, in, current, false, nil)
+}
+
+// This proof is supplied only after independent final admission. It must
+// match the exact newly prepared plan and both complete current reads.
+type standardFeeCumulativeFinalProof struct {
+	plan, proof, signature []byte
+	signer                 wallet.OwnerFeeSignerPinV1
+}
+
+func (b standardNativePlanReadBinding) prepareCumulativeFee(ctx context.Context, in standardNativePlanPreparationInput, final *standardFeeCumulativeFinalProof) ([]byte, error) {
+	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 {
+		return nil, errV2LaneAuthority
+	}
+	return b.prepareMode(ctx, in, true, true, final)
+}
+func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in standardNativePlanPreparationInput, current, cumulative bool, final *standardFeeCumulativeFinalProof) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || b.read == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || len(b.pin.CheckpointSigner) != 32 || len(in.preparationPin.Signer) != 32 || len(in.checkpoint) == 0 || len(in.checkpoint) > 8192 || len(in.checkpointSignature) != 64 || len(in.grant) == 0 || len(in.grant) > 128<<10 || len(in.grantSignature) != 64 || len(in.feeTerms.Taker) > 8192 || len(in.feeTerms.Makers) > wallet.OwnerModeMaxFillsV3 {
 		return nil, errV2LaneAuthority
 	}
@@ -122,6 +139,15 @@ func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context,
 		makers[j] = bytes.Clone(m)
 	}
 	in.feeTerms.Makers = makers
+	if final != nil {
+		if !cumulative || len(final.plan) == 0 || len(final.plan) > 1<<20 || len(final.proof) == 0 || len(final.proof) > 262144 || len(final.signature) != 64 || len(final.signer.Key) != 32 {
+			return nil, errV2LaneAuthority
+		}
+		f := *final
+		f.plan, f.proof, f.signature = bytes.Clone(f.plan), bytes.Clone(f.proof), bytes.Clone(f.signature)
+		f.signer.Key = bytes.Clone(f.signer.Key)
+		final = &f
+	}
 	// Untrusted hints can only shorten the existing bounded read budget.
 	var cp, grant struct {
 		ExpiresUnix int64 `json:"expiresUnix"`
@@ -132,6 +158,15 @@ func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context,
 	expiry := min(b.pin.ExpiresUnix, cp.ExpiresUnix, grant.ExpiresUnix)
 	if in.mark != nil {
 		expiry = min(expiry, in.mark.Mark.ExpiresMillis/1000)
+	}
+	if final != nil {
+		var hint struct {
+			ExpiresUnix int64 `json:"expiresUnix"`
+		}
+		if json.Unmarshal(final.proof, &hint) != nil || hint.ExpiresUnix < 1 {
+			return nil, errV2LaneAuthority
+		}
+		expiry = min(expiry, hint.ExpiresUnix)
 	}
 	bounded, finish := context.WithTimeout(ctx, 12*time.Second)
 	defer finish()
@@ -149,7 +184,12 @@ func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context,
 			return zero, nil, wallet.ErrUnknown
 		}
 		raw = bytes.Clone(raw)
-		v, e := wallet.VerifyNativePlanPrestateV1(b.pin, raw, in.checkpoint, in.checkpointSignature, time.Now().UTC().Unix())
+		var v wallet.NativePlanVerifiedPrestateV1
+		if cumulative {
+			v, e = wallet.VerifyNativeFeeCumulativePrestateV1(b.pin, raw, in.checkpoint, in.checkpointSignature, time.Now().UTC().Unix())
+		} else {
+			v, e = wallet.VerifyNativePlanPrestateV1(b.pin, raw, in.checkpoint, in.checkpointSignature, time.Now().UTC().Unix())
+		}
 		if e != nil || once.Err() != nil {
 			return zero, nil, wallet.ErrUnknown
 		}
@@ -164,6 +204,21 @@ func (b standardNativePlanReadBinding) prepareRecipientMode(ctx context.Context,
 		in.mark.NowMillis = now.UnixMilli()
 	}
 	prepare := func(v wallet.NativePlanVerifiedPrestateV1, now time.Time) (wallet.NativePlanPreparedV1, error) {
+		if cumulative {
+			p, e := wallet.PrepareNativeOwnerFeeCumulativeV1(v, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, now.Unix())
+			if e != nil {
+				return p, e
+			}
+			if final != nil {
+				if !bytes.Equal(p.Raw, final.plan) {
+					return wallet.NativePlanPreparedV1{}, errV2LaneAuthority
+				}
+				if _, e = wallet.VerifyOwnerFeeRecipientsAgainstCumulativePrestateV1(v, final.plan, final.proof, final.signature, final.signer, now.Unix()); e != nil {
+					return wallet.NativePlanPreparedV1{}, e
+				}
+			}
+			return p, nil
+		}
 		if current {
 			return wallet.PrepareNativeOwnerFeeCurrentRecipientV1(v, in.preparationPin, in.grant, in.grantSignature, in.feeTerms, now.Unix())
 		}

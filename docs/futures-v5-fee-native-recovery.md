@@ -93,3 +93,34 @@ new plans after exits. The new exit-only private mirror restores a Book
 only after current immediate-post signed recovery and two matching bounded
 reads; historical original receipts stay read-only. No endpoint or actual
 receiver role, signing service, database execution or live path is mounted.
+
+## Explicit cumulative fee opening after exits
+
+The separate current-source, unsigned-plan and current-recipient proof
+entry points accept the exact native cumulative V5 source produced after
+fee exits. Earlier strict opening and prestate entry points stay unchanged.
+Past exit effect IDs remain consumed; former close postings belong only to
+that original source effect, never to a cancellation or new opening. Actual
+current recipient heads are independently signed and matched to both exact
+current native reads. Original economics are immutable and are not rerated.
+
+The cumulative fee-only client uses the existing fixed V5 private opening,
+original and observation paths with explicit protected configuration and
+matching separate backend cumulative verifier selection. The peer TLS
+identity and checkpoint, original recipient and recovery signer pins are
+fixed independently; the original execution lease commitment is not a
+caller-selected value or a substitute for the current recovery lease. The
+first-dispatch gate also pins the independently configured preparation and
+final owner/maker/policy keys, checks both inner and outer signature sets,
+then checks the actual signed cumulative source and private native FIFO twice
+before attempting one send with the exact current proof. An ambiguous or
+provisional receipt remains unresolved; the gate retains the immutable plan
+and never sends it again. Only an independently signed current observation
+and two exact native original rereads can construct a fresh private Book.
+Historical original receipts remain read-only, not a new dispatch permit.
+
+The client is source-only, not registered as a live provider. Synthetic
+fixtures exercise the path and exact wire without a socket or native role.
+No actual signer, deployed binding, SQL execution, funds or orders are
+established. This does not supply fee-exit transport or historical-release
+transport; these retain separately protected role-specific contracts.
