@@ -37,11 +37,13 @@ func OwnStockUnequalOriginalReviewPinV1(p StockUnequalOriginalReviewPinV1) (Stoc
 }
 
 type StockUnequalVerifiedOriginalV1 struct {
-	original         []byte
-	current          NativePlanVerifiedPrestateV1
-	head             ConditionalProtectionHeadV1
-	expires          int64
-	immediate, valid bool
+	original                         []byte
+	readSHA, planSHA, eventSHA, txID string
+	preHead, postHead                ConditionalProtectionHeadV1
+	current                          NativePlanVerifiedPrestateV1
+	head                             ConditionalProtectionHeadV1
+	expires                          int64
+	immediate, valid                 bool
 }
 
 func (v StockUnequalVerifiedOriginalV1) OriginalReceipt(now int64) ([]byte, bool) {
@@ -258,5 +260,5 @@ func VerifyStockUnequalOriginalV1(raw []byte, p StockUnequalOriginalReviewPinV1,
 	// The actual historical post image remains read-only if any current
 	// sequence/hash/writer/lease differs, including a writer rotation.
 	immediate := s.Head.WriterID == h.WriterID && s.Head.WriterGeneration == h.WriterGeneration && s.Head.LeaseSHA256 == h.LeaseSHA256 && s.Head.SourceSequence == r.PostSourceSeq && s.Head.BookSequence == r.PostBookSeq && s.Head.SourceSHA256 == ownerModeDigestV3(r.PostSourceOriginal) && s.Head.BookSHA256 == ownerModeDigestV3(r.PostBookOriginal) && s.Head.CheckpointRef != h.CheckpointRef && bytes.Equal(r.CurrentSourceBytes, r.PostSourceOriginal) && bytes.Equal(r.CurrentBookBytes, r.PostBookOriginal)
-	return StockUnequalVerifiedOriginalV1{bytes.Clone(r.ReceiptOriginal), current, s.Head, s.ExpiresUnix, immediate, true}, nil
+	return StockUnequalVerifiedOriginalV1{original: bytes.Clone(r.ReceiptOriginal), readSHA: p.OriginalReadSHA256, planSHA: s.PlanSHA256, eventSHA: ownerModeDigestV3(r.EventOriginal), txID: receipt.NativeTxID, preHead: h, postHead: postHead, current: current, head: s.Head, expires: s.ExpiresUnix, immediate: immediate, valid: true}, nil
 }
