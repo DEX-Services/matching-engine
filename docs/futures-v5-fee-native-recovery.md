@@ -1,0 +1,43 @@
+# Fee-aware V5 original decision and current recovery
+
+The dedicated STOCK_FEE_V1 opening ledger is a separate, currently unmounted
+source. Its original native outcome, complete V5 Book/source image and
+conservation witness are authenticated together by the independently
+provisioned recovery authority. The exact original PostgreSQL JSONB text
+bytes and supplied SHA-256 are preserved, not regenerated from a plan or
+receipt. The signed canonical manifest has its own
+BITDX_FUTURES_FEE_RECOVERY_V1 domain and binds the current checkpoint
+reference, original outer/inner plan and outcome, actual conservation
+witness and original combined reader bytes, pre/post/current source and
+Book sequences/hashes, writer, release and bounded observation expiry.
+The independently authorized current head and role/lease/key pins are
+required external inputs. Distinct key bytes do not themselves prove
+independent organizational custody.
+
+The immutable native same-transaction fact arrays are checked against
+the original reserve, paired maker/taker execution and remainder
+receipts, including all three hold components, per-leg custody transitions,
+original fee recipient credit/posting chain, current source outcome,
+effect and outbox lineage. Recipient pre-/post-heads and every actual
+posting must correlate to the independent native witness; these are not
+reconstructed from receipt claims. Current source rows also bind the
+actual final order, maker/taker lot and custody revisions. A complete fee
+Book row includes the opening fee hold separately from the risk and
+position-fee hold. The private mirror projects only verified resting
+order data and cannot settle, submit, reserve, cancel or move money.
+
+A distinct opaque fee-only recovery lease binds the stock symbol,
+current writer and generation; the lease value is not serialized. The
+protected reader interface is separate from zero-fee V3 and segregated
+BI2X V4. Both reads use the exact immutable original plan digest and must
+return equal original bytes within the earlier of the independently
+pinned expiry and existing five-second read/twelve-second attempt
+bounds. The private Book candidate is created only after full signed
+verification, native Book readback and a second matching current read.
+Failure stops the private candidate; no automatic resubmission or
+compensation. A valid historical original may be returned as immutable
+read-only evidence, never as a current Book. The source is opening-only;
+fee exit/close and complete native runtime authority remain separate.
+No production registration, DB migration or original admission gate is
+enabled here. Synthetic local tests do not prove actual PostgreSQL,
+transport, roles, recorded native posting, custody or deployment.
