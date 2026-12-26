@@ -54,7 +54,7 @@ func ownBI2XZeroAttemptPinsV4(p BI2XZeroAttemptPinsV4) (BI2XZeroAttemptPinsV4, b
 	}
 	refs, keys := map[string]bool{}, map[string]bool{}
 	own := func(x OwnerFeeSignerPinV1) (OwnerFeeSignerPinV1, bool) {
-		if !feeSignerPinGoodV1(x) || refs[x.Ref] || keys[string(x.Key)] || len(x.Key) != 32 {
+		if !feeSignerPinGoodV1(x) || x.Ref == p.Prestate.WriterID || refs[x.Ref] || keys[string(x.Key)] || len(x.Key) != 32 {
 			return OwnerFeeSignerPinV1{}, false
 		}
 		refs[x.Ref], keys[string(x.Key)] = true, true

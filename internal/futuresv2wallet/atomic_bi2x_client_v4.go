@@ -42,6 +42,20 @@ type AtomicBI2XV4Client struct {
 func (c *AtomicBI2XV4Client) MatchesBinding(symbol, writer, release string, epoch int64) bool {
 	return c != nil && c.http != nil && symbol == bi2xAtomicSymbol && c.writer == writer && c.release == release && c.releaseEpoch == epoch
 }
+
+// MatchesZeroAttemptPins binds the local file's immutable historical
+// authority to this actual dedicated protected client. Never a grant or
+// network operation. The journal owner must also check the preparation,
+// policy and owner roster independently at the actual dispatcher.
+func (c *AtomicBI2XV4Client) MatchesZeroAttemptPins(p BI2XZeroAttemptPinsV4) bool {
+	return c.MatchesBinding(p.Prestate.Symbol, p.Prestate.WriterID, p.Prestate.ReleaseRef, p.Prestate.ReleaseEpoch) &&
+		p.Prestate.Version == 4 && p.Prestate.Lane == BI2XAtomicCustodyLaneV1 &&
+		p.Prestate.CheckpointSignerRef == c.checkpointRef && bytes.Equal(p.Prestate.CheckpointSigner, c.checkpointKey) &&
+		p.Recovery.Ref == c.recoveryRef && bytes.Equal(p.Recovery.Key, c.recoveryKey) &&
+		p.Mark.Ref == c.markRef && bytes.Equal(p.Mark.Key, c.markKey) &&
+		p.ReaderIssuer.Ref == c.readerIssuerRef && bytes.Equal(p.ReaderIssuer.Key, c.readerIssuerKey) &&
+		p.MarkHostRef == c.markHost && p.ReaderPolicySHA256 == c.readerPolicy
+}
 func (c *AtomicBI2XV4Client) Close() {
 	if c != nil && c.http != nil {
 		c.http.CloseIdleConnections()

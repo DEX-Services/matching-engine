@@ -7,7 +7,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,9 +20,10 @@ import (
 )
 
 type freshSyntheticBI2XPrestate struct {
-	raw   []byte
-	scope futuresV2Scope
-	calls int
+	raw     []byte
+	scope   futuresV2Scope
+	calls   int
+	blocked bool
 }
 
 func (r *freshSyntheticBI2XPrestate) ReadBI2XNativePrestate(ctx context.Context, l wallet.BI2XAtomicRecoveryLeaseV1) ([]byte, error) {
@@ -25,9 +31,105 @@ func (r *freshSyntheticBI2XPrestate) ReadBI2XNativePrestate(ctx context.Context,
 		return nil, wallet.ErrUnknown
 	}
 	r.calls++
+	if r.blocked {
+		return nil, wallet.ErrUnknown
+	}
 	return bytes.Clone(r.raw), nil
 }
+
+// Explicit synthetic preprovisioning only; the production-shaped journal
+// opener never creates, truncates, repairs or chooses a file.
+func fixtureZeroV4Journal(t *testing.T, p wallet.BI2XZeroAttemptPinsV4) (*wallet.BI2XZeroAttemptJournalV4, wallet.BI2XZeroAttemptJournalPinV4) {
+	t.Helper()
+	dir, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	pinSHA, ok := wallet.BI2XZeroAttemptPinsDigestV4(p)
+	if !ok {
+		t.Fatal("bad independent original pins")
+	}
+	h := p.Prestate
+	header := wallet.BI2XZeroAttemptJournalHeaderV4{Version: 1, Partition: wallet.BI2XZeroAttemptPartitionV4, Lane: wallet.BI2XAtomicCustodyLaneV1, StoreRef: "fixture-v4-store", ApprovalRef: "fixture-v4-storage-approval", ApprovalSHA256: strings.Repeat("f", 64), OriginalPinsSHA256: pinSHA, InitialHead: wallet.ConditionalProtectionHeadV1{ReleaseRef: h.ReleaseRef, ReleaseEpoch: h.ReleaseEpoch, Symbol: h.Symbol, WriterID: h.WriterID, WriterGeneration: h.WriterGeneration, LeaseSHA256: h.LeaseSHA256, CheckpointRef: h.CheckpointRef, SourceSequence: h.SourceSequence, BookSequence: h.BookSequence, SourceSHA256: h.SourceSHA256, BookSHA256: h.BookSHA256}}
+	raw, e := json.Marshal(header)
+	if e != nil {
+		t.Fatal(e)
+	}
+	file := filepath.Join(dir, wallet.BI2XZeroAttemptJournalNameV4)
+	contents := append(bytes.Clone(raw), '\n')
+	if e = os.WriteFile(file, contents, 0600); e != nil {
+		t.Fatal(e)
+	}
+	info, e := os.Stat(file)
+	if e != nil {
+		t.Fatal(e)
+	}
+	identity := info.Sys().(*syscall.Stat_t)
+	external := wallet.BI2XZeroAttemptJournalPinV4{Directory: dir, HeaderSHA256: v3RecoveryTestDigest(raw), ExpectedContentsSHA256: v3RecoveryTestDigest(contents), Header: header, Device: uint64(identity.Dev), Inode: uint64(identity.Ino)}
+	j, e := wallet.OpenBI2XZeroAttemptJournalV4(external, p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return j, external
+}
+
+type fixtureV4JournalChildConfig struct {
+	Pin     wallet.BI2XZeroAttemptJournalPinV4
+	Pins    wallet.BI2XZeroAttemptPinsV4
+	PlanSHA string
+}
+
+func TestNativeFirstDispatchBI2XJournalReopenChild(t *testing.T) {
+	path := os.Getenv("BITDX_SYNTHETIC_V4_JOURNAL_CHILD")
+	if path == "" {
+		t.Skip("child entry only for synthetic cold local-file test")
+	}
+	raw, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var cfg fixtureV4JournalChildConfig
+	if e = json.Unmarshal(raw, &cfg); e != nil {
+		t.Fatal(e)
+	}
+	j, e := wallet.OpenBI2XZeroAttemptJournalV4(cfg.Pin, cfg.Pins)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer j.Close()
+	pending, e := newStandardFreshBI2XPendingRecovery(j)
+	if e != nil || pending.digest != cfg.PlanSHA || pending.bi2xContentsSHA != cfg.Pin.ExpectedContentsSHA256 {
+		t.Fatal("cold child failed exact pending original", e)
+	}
+	if _, e = j.RecordPending(wallet.BI2XZeroAttemptProofV4{}); e != wallet.ErrUnknown {
+		t.Fatal("cold child permitted another local pending write", e)
+	}
+}
+
+// Test-only context that observes the actual local committed marker. It
+// deterministically cancels at the first context check AFTER fsync/readback,
+// not at a guessed delay or with a synthetic writer side effect.
+type fixtureV4CancelAfterPending struct {
+	context.Context
+	cancel  context.CancelFunc
+	journal *wallet.BI2XZeroAttemptJournalV4
+}
+
+func (c fixtureV4CancelAfterPending) Err() error {
+	plan, _, _, known := c.journal.ReadState()
+	if known && len(plan) > 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
 func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
+	t.Run("unknown_send_ack", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false) })
+	t.Run("canceled_after_fsync_before_send", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, true) })
+}
+func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending bool) {
 	now := time.Now().UTC()
 	s := standardExecutionScope()
 	s.Symbol = "BI2X-BI2XUSD"
@@ -103,13 +205,43 @@ func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer c.Close()
-	gate, e := newStandardFreshBI2XOpening(bnd, lease, c, freshNativeFinalPins{Owners: map[string]freshNativeSignerPin{i.OwnerID: {Ref: "owner-final", Key: ownerKey.Public().(ed25519.PublicKey)}}, Policy: freshNativeSignerPin{Ref: "policy-final", Key: policyKey.Public().(ed25519.PublicKey)}}, freshNativeSignerPin{Ref: in.preparationPin.SignerRef, Key: prepKey.Public().(ed25519.PublicKey)})
+	role := func(ref string, k ed25519.PrivateKey) wallet.OwnerFeeSignerPinV1 {
+		return wallet.OwnerFeeSignerPinV1{Ref: ref, Key: k.Public().(ed25519.PublicKey)}
+	}
+	originalPins := wallet.BI2XZeroAttemptPinsV4{Prestate: pin, Preparation: role(in.preparationPin.SignerRef, prepKey), Policy: role("policy-final", policyKey), Recovery: role("fixture-recovery", recKey), Mark: role(mark.MarkSignerRef, markKey), ReaderIssuer: role("fixture-reader", readerKey), Owners: map[string]wallet.OwnerFeeSignerPinV1{i.OwnerID: role("owner-final", ownerKey)}, PreparationGrantRef: in.preparationPin.GrantRef, PreparationIntentSHA256: ih, MarkHostRef: mark.HostRef, ReaderPolicySHA256: d}
+	finalPins := freshNativeFinalPins{Owners: map[string]freshNativeSignerPin{i.OwnerID: {Ref: "owner-final", Key: ownerKey.Public().(ed25519.PublicKey)}}, Policy: freshNativeSignerPin{Ref: "policy-final", Key: policyKey.Public().(ed25519.PublicKey)}}
+	prepPin := freshNativeSignerPin{Ref: in.preparationPin.SignerRef, Key: prepKey.Public().(ed25519.PublicKey)}
+	journal, external := fixtureZeroV4Journal(t, originalPins)
+	defer journal.Close()
+	if _, err := newStandardFreshBI2XOpening(bnd, lease, c, finalPins, prepPin, nil); err == nil {
+		t.Fatal("missing physical V4 journal accepted")
+	}
+	wrong := prepPin
+	wrong.Ref = "other-preparation"
+	if _, err := newStandardFreshBI2XOpening(bnd, lease, c, finalPins, wrong, journal); err == nil {
+		t.Fatal("journal owner roster substituted")
+	}
+	wrongPartition := external
+	wrongPartition.Header.Partition = wallet.NativeBI2XAttemptPartitionV1
+	if bad, err := wallet.OpenBI2XZeroAttemptJournalV4(wrongPartition, originalPins); err == nil {
+		bad.Close()
+		t.Fatal("V8 partition aliases zero V4 storage")
+	}
+	if second, err := wallet.OpenBI2XZeroAttemptJournalV4(external, originalPins); err == nil {
+		second.Close()
+		t.Fatal("second physical writer obtained lock")
+	}
+	gate, e := newStandardFreshBI2XOpening(bnd, lease, c, finalPins, prepPin, journal)
 	if e != nil {
 		t.Fatal(e)
 	}
 	calls := 0
 	gate.bi2xSend = func(ctx context.Context, l wallet.BI2XAtomicRecoveryLeaseV1, q wallet.AtomicBI2XV4OpenRequest, sample wallet.BI2XStandingObservationV1) (wallet.AtomicBI2XV4SubmittedOriginal, error) {
 		calls++
+		written, dig, head, known := journal.ReadState()
+		if !known || !bytes.Equal(written, q.Plan) || dig != v3RecoveryTestDigest(q.Plan) || head == external.ExpectedContentsSHA256 {
+			t.Fatal("first transport called before durable pending fsync/readback")
+		}
 		if ctx.Err() != nil || !l.Matches(s.Symbol, s.Writer, s.Epoch) || !bytes.Equal(q.Plan, plan) || !bytes.Equal(q.ReaderLeaseBytes, ob.readerLease) || sample != ob.observation {
 			t.Fatal("not same exact original protected sample/plan")
 		}
@@ -128,13 +260,138 @@ func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
 		}
 	}
 	ob.readerLease = exactLease
+	// Actual V4 protected native prestate role refuses while V8 enrolled.
+	// An unavailable native prestate simulation must not create a pending
+	// marker, consume the sample or invoke the native sender.
+	reader.blocked = true
 	reader.calls = 0
-	pending, e := gate.submitBI2X(t.Context(), in, req)
-	if e != wallet.ErrUnknown || pending == nil || pending.digest != v3RecoveryTestDigest(plan) || !ob.used || calls != 1 || reader.calls != 2 {
-		t.Fatal("current marked first dispatch", e, calls, reader.calls)
+	if x, err := gate.submitBI2X(t.Context(), in, req); err == nil || x != nil || ob.used || gate.used || calls != 0 || reader.calls != 1 {
+		t.Fatal("withheld V4 source reached send", err)
 	}
-	if _, e = gate.submitBI2X(t.Context(), in, req); e != wallet.ErrUnknown || calls != 1 || reader.calls != 2 {
+	if p, _, h, ok := journal.ReadState(); !ok || p != nil || h != external.ExpectedContentsSHA256 {
+		t.Fatal("withheld current source mutated journal")
+	}
+	reader.blocked = false
+	reader.calls = 0
+	dispatchCtx := context.Context(t.Context())
+	expectedSends := 1
+	if cancelAfterPending {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dispatchCtx = fixtureV4CancelAfterPending{ctx, cancel, journal}
+		expectedSends = 0
+	}
+	pending, e := gate.submitBI2X(dispatchCtx, in, req)
+	if e != wallet.ErrUnknown || pending == nil || pending.digest != v3RecoveryTestDigest(plan) || ob.used == cancelAfterPending || calls != expectedSends || reader.calls != 2 {
+		t.Fatal("current durable first-dispatch or fsync-before-send cancellation", e, calls, reader.calls, ob.used)
+	}
+	if _, e = gate.submitBI2X(t.Context(), in, req); e != wallet.ErrUnknown || calls != expectedSends || reader.calls != 2 {
 		t.Fatal("same mark or unknown plan retried")
+	}
+	// Close the actual file and recreate the gate from an independently
+	// retained expected appended digest, not a caller-supplied receipt.
+	_, _, pendingDigest, known := journal.ReadState()
+	if !known || pendingDigest == external.ExpectedContentsSHA256 || pending.bi2xContentsSHA != pendingDigest {
+		t.Fatal("durable pending digest missing")
+	}
+	journal.Close()
+	if stale, err := wallet.OpenBI2XZeroAttemptJournalV4(external, originalPins); err == nil {
+		stale.Close()
+		t.Fatal("stale external head reopened or normalized")
+	}
+	wrongPhysical := external
+	wrongPhysical.Inode++
+	wrongPhysical.ExpectedContentsSHA256 = pendingDigest
+	if bad, err := wallet.OpenBI2XZeroAttemptJournalV4(wrongPhysical, originalPins); err == nil {
+		bad.Close()
+		t.Fatal("different inode accepted")
+	}
+	// The fixture acts as the independent retention operator only for this
+	// synthetic test. Real retention of the exact digest stays external.
+	external.ExpectedContentsSHA256 = pendingDigest
+	// Reopen in a distinct child process using only synthetic independent
+	// public pins and exact externally retained digest. No old writer token,
+	// native credentials, source network or sender is given to the child.
+	configBytes, err := json.Marshal(fixtureV4JournalChildConfig{external, originalPins, pending.digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childConfig := filepath.Join(t.TempDir(), "synthetic-v4-child.json")
+	if e = os.WriteFile(childConfig, configBytes, 0600); e != nil {
+		t.Fatal(e)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(t.Context(), exe, "-test.run=^TestNativeFirstDispatchBI2XJournalReopenChild$", "-test.v")
+	child.Env = []string{"BITDX_SYNTHETIC_V4_JOURNAL_CHILD=" + childConfig}
+	if out, err := child.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("--- PASS: TestNativeFirstDispatchBI2XJournalReopenChild")) {
+		t.Fatalf("separate synthetic process read-only reopen: %v %s", err, out)
+	}
+	reopened, err := wallet.OpenBI2XZeroAttemptJournalV4(external, originalPins)
+	if err != nil {
+		t.Fatal("exact committed pending reopened", err)
+	}
+	defer reopened.Close()
+	cold, err := newStandardFreshBI2XOpening(bnd, lease, c, finalPins, prepPin, reopened)
+	if err != nil || !cold.used || cold.pending == nil || !bytes.Equal(cold.pending.plan, plan) {
+		t.Fatal("cold restart lost exact pending", err)
+	}
+	cold.bi2xSend = func(context.Context, wallet.BI2XAtomicRecoveryLeaseV1, wallet.AtomicBI2XV4OpenRequest, wallet.BI2XStandingObservationV1) (wallet.AtomicBI2XV4SubmittedOriginal, error) {
+		t.Fatal("cold restart tried to resend")
+		return wallet.AtomicBI2XV4SubmittedOriginal{}, wallet.ErrUnknown
+	}
+	before := reader.calls
+	again, err := cold.submitBI2X(t.Context(), in, req)
+	if err != wallet.ErrUnknown || again == nil || again.digest != pending.digest || reader.calls != before {
+		t.Fatal("cold pending created a new native preparation or send", err)
+	}
+	// The actual read-only original recovery endpoint requires an independently
+	// signed current checkpoint. With it missing the real client rejects before
+	// any network request. The pending file must stay unchanged.
+	// Independently pinned current reader can recover the exact old pending
+	// without reviving the expired original writer token in the recovery object.
+	recoveryOnly, err := newStandardFreshBI2XPendingRecovery(reopened)
+	if err != nil || recoveryOnly.digest != again.digest || !bytes.Equal(recoveryOnly.plan, plan) {
+		t.Fatal("read-only recovery closure missing", err)
+	}
+	transport, err := newStandardBI2XProtectedTransport(s, 9, lease, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = recoveryOnly.recoverBI2X(t.Context(), transport, wallet.AtomicBI2XV4ObservationRequest{Symbol: s.Symbol, Plan: bytes.Clone(plan)}); err == nil {
+		t.Fatal("missing independent current recovery checkpoint accepted")
+	}
+	if retained, dig, h, ok := reopened.ReadState(); !ok || !bytes.Equal(retained, plan) || dig != pending.digest || h != pendingDigest {
+		t.Fatal("unavailable original mutated durable pending")
+	}
+	if _, err = cold.submitBI2X(t.Context(), in, req); err != wallet.ErrUnknown || reader.calls != before {
+		t.Fatal("unavailable original released resend")
+	}
+	// Synthetic file tamper never allows a repair or a second pending/send.
+	// This is an owner-local fixture only; production journal untouched.
+	altered, err := os.OpenFile(filepath.Join(external.Directory, wallet.BI2XZeroAttemptJournalNameV4), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = altered.Write([]byte("X")); err != nil {
+		altered.Close()
+		t.Fatal(err)
+	}
+	if err = altered.Sync(); err != nil {
+		altered.Close()
+		t.Fatal(err)
+	}
+	altered.Close()
+	if _, _, _, ok := reopened.ReadState(); ok {
+		t.Fatal("tampered exact journal remained valid")
+	}
+	if _, err = recoveryOnly.recoverBI2X(t.Context(), transport, wallet.AtomicBI2XV4ObservationRequest{Symbol: s.Symbol, Plan: bytes.Clone(plan)}); err != wallet.ErrUnknown {
+		t.Fatal("tampered pending allowed a native recovery request")
+	}
+	if _, err = cold.submitBI2X(t.Context(), in, req); err != wallet.ErrUnknown {
+		t.Fatal("tampered pending allowed a fresh send")
 	}
 }
 

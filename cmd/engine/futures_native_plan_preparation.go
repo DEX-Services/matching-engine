@@ -103,6 +103,19 @@ func (b standardNativePlanReadBinding) prepareCumulativeFee(ctx context.Context,
 	return b.prepareMode(ctx, in, true, true, final)
 }
 func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in standardNativePlanPreparationInput, current, cumulative bool, final *standardFeeCumulativeFinalProof, capture ...*[2]wallet.NativePlanVerifiedPrestateV1) ([]byte, error) {
+	return b.prepareModeRaw(ctx, in, current, cumulative, final, nil, capture...)
+}
+
+// Only the actual bounded V4 native preparation can retain the two full
+// raw source readers. A caller cannot supply replacement read bytes.
+func (b standardNativePlanReadBinding) prepareBI2XZeroCapture(ctx context.Context, in standardNativePlanPreparationInput, raw *[2][]byte) ([]byte, error) {
+	if b.pin.Version != 4 || b.pin.Lane != wallet.BI2XAtomicCustodyLaneV1 || raw == nil {
+		return nil, errV2LaneAuthority
+	}
+	*raw = [2][]byte{}
+	return b.prepareModeRaw(ctx, in, false, false, nil, raw)
+}
+func (b standardNativePlanReadBinding) prepareModeRaw(ctx context.Context, in standardNativePlanPreparationInput, current, cumulative bool, final *standardFeeCumulativeFinalProof, captureRaw *[2][]byte, capture ...*[2]wallet.NativePlanVerifiedPrestateV1) ([]byte, error) {
 	if ctx == nil || ctx.Err() != nil || b.read == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || len(b.pin.CheckpointSigner) != 32 || len(in.preparationPin.Signer) != 32 || len(in.checkpoint) == 0 || len(in.checkpoint) > 8192 || len(in.checkpointSignature) != 64 || len(in.grant) == 0 || len(in.grant) > 128<<10 || len(in.grantSignature) != 64 || len(in.feeTerms.Taker) > 8192 || len(in.feeTerms.Makers) > wallet.OwnerModeMaxFillsV3 {
 		return nil, errV2LaneAuthority
 	}
@@ -270,6 +283,9 @@ func (b standardNativePlanReadBinding) prepareMode(ctx context.Context, in stand
 	}
 	if len(capture) == 1 && capture[0] != nil {
 		*capture[0] = [2]wallet.NativePlanVerifiedPrestateV1{v, again}
+	}
+	if captureRaw != nil {
+		*captureRaw = [2][]byte{bytes.Clone(raw), bytes.Clone(second)}
 	}
 	return bytes.Clone(plan.Raw), nil
 }

@@ -138,6 +138,7 @@ type standardFreshNativeOpening struct {
 	bi2xLease         wallet.BI2XAtomicRecoveryLeaseV1
 	stock             *wallet.AtomicV3Client
 	bi2x              *wallet.AtomicBI2XV4Client
+	bi2xJournal       *wallet.BI2XZeroAttemptJournalV4
 	// Bound only by concrete protected client constructors in production.
 	// The private method-value seam enables no-network synthetic dispatch
 	// acknowledgement tests without a listener or fabricated authority.
@@ -147,12 +148,14 @@ type standardFreshNativeOpening struct {
 	pending *standardFreshNativePending
 }
 type standardFreshNativePending struct {
-	stockClient *wallet.AtomicV3Client
-	plan        []byte
-	digest      string
-	stock       wallet.AtomicV3SubmittedOriginal
-	bi2x        wallet.AtomicBI2XV4SubmittedOriginal
-	version     int
+	stockClient     *wallet.AtomicV3Client
+	plan            []byte
+	digest          string
+	stock           wallet.AtomicV3SubmittedOriginal
+	bi2x            wallet.AtomicBI2XV4SubmittedOriginal
+	version         int
+	bi2xJournal     *wallet.BI2XZeroAttemptJournalV4
+	bi2xContentsSHA string
 }
 
 func newStandardFreshStockOpening(b standardNativePlanReadBinding, l wallet.Lease, c *wallet.AtomicV3Client, p freshNativeFinalPins, prep freshNativeSignerPin) (*standardFreshNativeOpening, error) {
@@ -169,8 +172,12 @@ func newStandardFreshStockOpening(b standardNativePlanReadBinding, l wallet.Leas
 	}
 	return &standardFreshNativeOpening{binding: b, pins: p, preparationSigner: prep, stockLease: l, stock: c, stockSend: c.SubmitOpenOriginal}, nil
 }
-func newStandardFreshBI2XOpening(b standardNativePlanReadBinding, l wallet.BI2XAtomicRecoveryLeaseV1, c *wallet.AtomicBI2XV4Client, p freshNativeFinalPins, prep freshNativeSignerPin) (*standardFreshNativeOpening, error) {
-	if b.pin.Version != 4 || b.read == nil || c == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
+
+// The dedicated V4 first-dispatch entry cannot start without an existing
+// independently pinned separate V4 file. A cold reopened pending file is
+// readback-only, even if the previous process never received a send ACK.
+func newStandardFreshBI2XOpening(b standardNativePlanReadBinding, l wallet.BI2XAtomicRecoveryLeaseV1, c *wallet.AtomicBI2XV4Client, p freshNativeFinalPins, prep freshNativeSignerPin, journal *wallet.BI2XZeroAttemptJournalV4) (*standardFreshNativeOpening, error) {
+	if b.pin.Version != 4 || b.read == nil || c == nil || journal == nil || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !c.MatchesBinding(b.scope.Symbol, b.scope.Writer, b.scope.Release, b.epoch) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) {
 		return nil, errV2LaneAuthority
 	}
 	p, ok := ownFreshFinalPins(p, b.pin)
@@ -181,7 +188,61 @@ func newStandardFreshBI2XOpening(b standardNativePlanReadBinding, l wallet.BI2XA
 	if !ok {
 		return nil, errV2LaneAuthority
 	}
-	return &standardFreshNativeOpening{binding: b, pins: p, preparationSigner: prep, bi2xLease: l, bi2x: c, bi2xSend: c.SubmitOpenOriginal}, nil
+	original, _, ok := journal.AuthorityPins()
+	if !ok || !c.MatchesZeroAttemptPins(original) || !sameFreshBI2XJournalPins(original, b.pin, p, prep) {
+		return nil, errV2LaneAuthority
+	}
+	plan, digest, contents, known := journal.ReadState()
+	if !known {
+		return nil, wallet.ErrUnknown
+	}
+	g := &standardFreshNativeOpening{binding: b, pins: p, preparationSigner: prep, bi2xLease: l, bi2x: c, bi2xJournal: journal, bi2xSend: c.SubmitOpenOriginal}
+	if len(plan) > 0 {
+		pending, err := newStandardFreshBI2XPendingRecovery(journal)
+		if err != nil || pending.digest != digest || pending.bi2xContentsSHA != contents || !bytes.Equal(pending.plan, plan) {
+			return nil, wallet.ErrUnknown
+		}
+		g.used = true
+		g.pending = pending
+	}
+	return g, nil
+}
+
+// Cold reconciliation does not require keeping an expired old writer token
+// alive or re-signing the original. Reopen the exact independently pinned
+// journal with its own retained original public authority; the existing V4
+// outcome reader separately verifies its independently admitted current lease
+// and checkpoint. This returns no submission capability.
+func newStandardFreshBI2XPendingRecovery(j *wallet.BI2XZeroAttemptJournalV4) (*standardFreshNativePending, error) {
+	if j == nil {
+		return nil, errV2LaneAuthority
+	}
+	pins, _, ok := j.AuthorityPins()
+	plan, digest, contents, known := j.ReadState()
+	if !ok || !known || len(plan) == 0 || digest != standardV2PreflightDigest(plan) {
+		return nil, wallet.ErrUnknown
+	}
+	marked, e := wallet.DecodeBI2XAtomicPlanV1(plan)
+	if e != nil || marked.Plan.Intent.ReleaseRef != pins.Prestate.ReleaseRef || marked.Plan.Intent.ReleaseEpoch != pins.Prestate.ReleaseEpoch ||
+		marked.Plan.Intent.Symbol != pins.Prestate.Symbol || marked.Plan.WriterID != pins.Prestate.WriterID || marked.Plan.WriterGeneration != pins.Prestate.WriterGeneration {
+		return nil, wallet.ErrUnknown
+	}
+	return &standardFreshNativePending{plan: bytes.Clone(plan), digest: digest, version: 4, bi2xJournal: j, bi2xContentsSHA: contents}, nil
+}
+
+func sameFreshBI2XJournalPins(p wallet.BI2XZeroAttemptPinsV4, b wallet.NativePlanPrestatePinV1, final freshNativeFinalPins, prep freshNativeSignerPin) bool {
+	a, e := json.Marshal(p.Prestate)
+	bb, e2 := json.Marshal(b)
+	if e != nil || e2 != nil || !bytes.Equal(a, bb) || p.Preparation.Ref != prep.Ref || !bytes.Equal(p.Preparation.Key, prep.Key) || p.Policy.Ref != final.Policy.Ref || !bytes.Equal(p.Policy.Key, final.Policy.Key) || len(p.Owners) != len(final.Owners) {
+		return false
+	}
+	for id, k := range final.Owners {
+		v, ok := p.Owners[id]
+		if !ok || v.Ref != k.Ref || !bytes.Equal(v.Key, k.Key) {
+			return false
+		}
+	}
+	return true
 }
 func freshOpeningWireBounds(plan, owner, policy, cp, cps []byte, makers int) bool {
 	return len(plan) > 0 && len(plan) <= 128<<10 && len(owner) == 64 && len(policy) == 64 && len(cp) > 0 && len(cp) <= 8192 && len(cps) == 64 && makers >= 0 && makers <= 64
@@ -310,7 +371,7 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	if !own {
 		return nil, errV2LaneAuthority
 	}
-	if g == nil || g.bi2x == nil || g.bi2xSend == nil || ctx == nil || ctx.Err() != nil || r.Symbol != "BI2X-BI2XUSD" || r.ReaderLeaseBytes != nil || in.observation == nil || in.mark == nil || r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
+	if g == nil || g.bi2x == nil || g.bi2xSend == nil || g.bi2xJournal == nil || ctx == nil || ctx.Err() != nil || r.Symbol != "BI2X-BI2XUSD" || r.ReaderLeaseBytes != nil || in.observation == nil || in.mark == nil || r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
 		return nil, errV2LaneAuthority
 	}
 	for _, x := range r.Makers {
@@ -343,20 +404,58 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	if g.used {
 		return cloneFreshPending(g.pending), wallet.ErrUnknown
 	}
-	prepared, e := g.binding.prepare(ctx, in)
+	// Native V4 source-image reader refuses persistent V8 enrollment;
+	// no V8 source, cached replay, or alternate partition is used here.
+	var exactReads [2][]byte
+	prepared, e := g.binding.prepareBI2XZeroCapture(ctx, in, &exactReads)
 	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || p.ExpiresUnix <= time.Now().Unix() {
 		return nil, errV2LaneAuthority
+	}
+	journalPins, pinsDigest, ok := g.bi2xJournal.AuthorityPins()
+	if !ok || !g.bi2x.MatchesZeroAttemptPins(journalPins) || !sameFreshBI2XJournalPins(journalPins, g.binding.pin, g.pins, g.preparationSigner) {
+		return nil, wallet.ErrUnknown
 	}
 	lease, sample, e := in.observation.claimMarkedPlan(ctx, marked, func(raw []byte, sample wallet.BI2XStandingObservationV1) error {
 		check := q
 		check.ReaderLeaseBytes = raw
-		return g.bi2x.CheckOpenOriginal(ctx, g.bi2xLease, check, sample)
+		if e := g.bi2x.CheckOpenOriginal(ctx, g.bi2xLease, check, sample); e != nil {
+			return e
+		}
+		original, err := json.Marshal(check)
+		if err != nil || ctx.Err() != nil {
+			return errV2LaneAuthority
+		}
+		proof := wallet.BI2XZeroAttemptProofV4{OriginalPinsSHA256: pinsDigest, Partition: wallet.BI2XZeroAttemptPartitionV4, AuthenticationMillis: time.Now().UTC().UnixMilli(), Request: original, Preparation: in.grant, PreparationSignature: in.grantSignature, FirstPrestate: exactReads[0], SecondPrestate: exactReads[1], Observation: sample}
+		contents, err := g.bi2xJournal.RecordPending(proof)
+		if err != nil {
+			// A failed/ambiguous physical write must permanently hold this gate;
+			// an invalid pre-write proof is not a send or a mark consumption.
+			if err == wallet.ErrUnknown {
+				g.used = true
+			}
+			return err
+		}
+		// The write was fsynced and exact file readback verified. The pending
+		// identity remains held even if context expires before mark claim/send.
+		if !g.beginAttemptLocked(q.Plan, 4) {
+			return wallet.ErrUnknown
+		}
+		g.pending.bi2xJournal = g.bi2xJournal
+		g.pending.bi2xContentsSHA = contents
+		return nil
 	})
 	if e != nil {
+		if g.used {
+			return cloneFreshPending(g.pending), wallet.ErrUnknown
+		}
 		return nil, e
 	}
 	q.ReaderLeaseBytes = lease
-	if !g.beginAttemptLocked(q.Plan, 4) {
+	if g.pending == nil {
+		return nil, wallet.ErrUnknown
+	}
+	durable, digest, contents, known := g.bi2xJournal.ReadState()
+	if !known || !bytes.Equal(durable, q.Plan) || digest != g.pending.digest || contents != g.pending.bi2xContentsSHA || ctx.Err() != nil {
 		return cloneFreshPending(g.pending), wallet.ErrUnknown
 	}
 	expiry := time.Unix(min(p.ExpiresUnix, g.binding.pin.ExpiresUnix), 0)
@@ -384,9 +483,16 @@ func (p *standardFreshNativePending) recoverStock(ctx context.Context, b *standa
 	return b.openRecovery(ctx, q, &standardV3PendingNativeDecision{kind: "OPEN", plan: bytes.Clone(p.plan), submitted: p.stock, origin: p.stockClient})
 }
 func (p *standardFreshNativePending) recoverBI2X(ctx context.Context, b *standardBI2XProtectedTransport, q wallet.AtomicBI2XV4ObservationRequest) (*standardBI2XRecoveryAttempt, error) {
-	if p == nil || p.version != 4 || b == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
+	if p == nil || p.version != 4 || b == nil || p.bi2xJournal == nil || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
 		return nil, wallet.ErrUnknown
 	}
+	durable, digest, contents, known := p.bi2xJournal.ReadState()
+	if !known || !bytes.Equal(durable, p.plan) || digest != p.digest || contents != p.bi2xContentsSHA {
+		return nil, wallet.ErrUnknown
+	}
+	// The exact native V4 original reader refuses persistent V8 enrollment.
+	// No positive recovery outcome, absent reply, rotated approval, or
+	// unknown error clears the immutable dedicated V4 pending file.
 	if p.bi2x.PlanSHA256() == "" {
 		return b.openRecovery(ctx, q, nil)
 	}
