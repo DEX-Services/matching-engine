@@ -123,9 +123,12 @@ type bi2xV4TransportReaderEnvelope struct {
 }
 
 func (c *AtomicBI2XV4Client) validOriginalReaderLease(raw []byte, m BI2XAtomicNativeMarkV1) bool {
+	return verifyBI2XV4StandingReaderLeaseV1(raw, m, c.readerIssuerKey)
+}
+func verifyBI2XV4StandingReaderLeaseV1(raw []byte, m BI2XAtomicNativeMarkV1, key ed25519.PublicKey) bool {
 	var env bi2xV4TransportReaderEnvelope
 	var claims bi2xV4TransportReaderClaims
-	if len(raw) == 0 || len(raw) > 8192 || !ownerModeDecodeV3(bytes.TrimSpace(raw), &env, 8192) || len(env.Signature) != ed25519.SignatureSize || !ownerModeDecodeV3(env.Claims, &claims, 8192) || len(c.readerIssuerKey) != ed25519.PublicKeySize || !ed25519.Verify(c.readerIssuerKey, append([]byte("BITDX_BI2X_STANDING_MARK_LEASE_V1\n"), env.Claims...), env.Signature) {
+	if len(raw) == 0 || len(raw) > 8192 || !ownerModeDecodeV3(bytes.TrimSpace(raw), &env, 8192) || len(env.Signature) != ed25519.SignatureSize || !ownerModeDecodeV3(env.Claims, &claims, 8192) || len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, append([]byte("BITDX_BI2X_STANDING_MARK_LEASE_V1\n"), env.Claims...), env.Signature) {
 		return false
 	}
 	return claims.Version == 1 && claims.Role == "BI2X_MARK_READER" && claims.Status == "active" && claims.HostRef == m.HostRef && claims.ReleaseRef == m.ReleaseRef && claims.PolicySHA256 == m.ReaderPolicySHA256 && claims.Generation == m.ReaderLeaseGeneration && claims.NotBeforeUnixMS == m.ReaderLeaseStartMillis && claims.ExpiresUnixMS == m.ReaderLeaseEndMillis && claims.NotBeforeUnixMS <= m.ReadAtMillis && claims.ExpiresUnixMS > m.ReadAtMillis

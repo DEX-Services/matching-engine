@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Independently constructed synthetic currently signed native stock snapshot
@@ -242,6 +243,84 @@ func TestNativePlanPreparationSeparateBI2XFeeLanes(t *testing.T) {
 				if _, e := DecodeBI2XAtomicPlanV1(p.Raw); e != nil {
 					t.Fatal(e)
 				}
+				// Exact immutable attempt proof; all native facts and signatures
+				// below are synthetic inputs, not issuance or a native send.
+				roleKey := func(seed byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32)) }
+				ownerKey, policyKey, recoveryKey, issuerKey := roleKey(71), roleKey(72), roleKey(73), roleKey(74)
+				asPin := func(ref string, key ed25519.PrivateKey) OwnerFeeSignerPinV1 {
+					return OwnerFeeSignerPinV1{Ref: ref, Key: key.Public().(ed25519.PublicKey)}
+				}
+				m := mark.Mark
+				claims := feeRecoveryTestRawV5(t, bi2xV4TransportReaderClaims{Version: 1, Role: "BI2X_MARK_READER", HostRef: m.HostRef, ReleaseRef: m.ReleaseRef, PolicySHA256: m.ReaderPolicySHA256, Generation: m.ReaderLeaseGeneration, NotBeforeUnixMS: m.ReaderLeaseStartMillis, ExpiresUnixMS: m.ReaderLeaseEndMillis, Status: "active"})
+				leaseFor := func(k ed25519.PrivateKey) []byte {
+					return append(feeRecoveryTestRawV5(t, bi2xV4TransportReaderEnvelope{claims, ed25519.Sign(k, append([]byte("BITDX_BI2X_STANDING_MARK_LEASE_V1\n"), claims...))}), '\n')
+				}
+				req := AtomicBI2XV4OpenRequest{Symbol: i.Symbol, Plan: p.Raw, OwnerSignature: ed25519.Sign(ownerKey, append([]byte(BI2XAtomicOwnerDomainV1), p.Raw...)), PolicySignature: ed25519.Sign(policyKey, append([]byte(BI2XAtomicPolicyDomainV1), p.Raw...)), CheckpointManifest: cp, CheckpointSignature: ed25519.Sign(cpKey, append([]byte(domain), cp...)), Makers: []AtomicBI2XV4MakerSignature{}, ReaderLeaseBytes: leaseFor(issuerKey)}
+				pp := BI2XZeroAttemptPinsV4{Prestate: pin, Preparation: asPin(g.SignerRef, prepKey), Policy: asPin("final-policy", policyKey), Recovery: asPin("original-recovery", recoveryKey), Mark: asPin(m.MarkSignerRef, markKey), ReaderIssuer: asPin("standing-issuer", issuerKey), Owners: map[string]OwnerFeeSignerPinV1{i.OwnerID: asPin("actual-owner", ownerKey)}, PreparationGrantRef: g.GrantRef, PreparationIntentSHA256: g.IntentSHA256, MarkHostRef: m.HostRef, ReaderPolicySHA256: m.ReaderPolicySHA256}
+				gRaw := feeRecoveryTestRawV5(t, g)
+				readRaw := feeRecoveryTestRawV5(t, read)
+				auth := time.UnixMilli(mark.NowMillis)
+				pinsSHA, pinsOK := BI2XZeroAttemptPinsDigestV4(pp)
+				if !pinsOK {
+					t.Fatal("independent exact original pins")
+				}
+				proof := BI2XZeroAttemptProofV4{pinsSHA, BI2XZeroAttemptPartitionV4, auth.UnixMilli(), feeRecoveryTestRawV5(t, req), gRaw, ed25519.Sign(prepKey, append([]byte(NativePlanPreparationDomainV1), gRaw...)), readRaw, bytes.Clone(readRaw), mark.Observation}
+				fv, e := VerifyFreshBI2XZeroAttemptV4(proof, pp, auth)
+				original, d, valid := fv.OriginalPlan()
+				hash, proofOK := fv.ProofSHA256()
+				if e != nil || !valid || !proofOK || !bytes.Equal(original, p.Raw) || d != ownerModeDigestV3(p.Raw) {
+					t.Fatal("actual exact V4 durable payload", e)
+				}
+				// A historical retained proof never becomes fresh after the signed
+				// horizon. Independently pinned original digest includes auth time.
+				if _, e = VerifyFreshBI2XZeroAttemptV4(proof, pp, auth.Add(4*time.Second)); e == nil {
+					t.Fatal("expired original reused for fresh attempt")
+				}
+				historical, e := VerifyRetainedBI2XZeroAttemptV4(proof, pp, hash)
+				_, _, valid = historical.OriginalPlan()
+				if e != nil || !valid {
+					t.Fatal("retained exact original proof unreadable", e)
+				}
+				changedPins := pp
+				changedPins.Recovery = asPin("other-independent-original-recovery", roleKey(75))
+				if _, e = VerifyRetainedBI2XZeroAttemptV4(proof, changedPins, hash); e == nil {
+					t.Fatal("substituted historical recovery signer")
+				}
+				alteredTime := proof
+				alteredTime.AuthenticationMillis++
+				if _, e = VerifyRetainedBI2XZeroAttemptV4(alteredTime, pp, hash); e == nil {
+					t.Fatal("historical auth time changed")
+				}
+				bad := proof
+				bad.SecondPrestate = append(bytes.Clone(bad.SecondPrestate), ' ')
+				if _, e = VerifyFreshBI2XZeroAttemptV4(bad, pp, auth); e == nil {
+					t.Fatal("mismatched independent prestate reads")
+				}
+				bad = proof
+				bad.Partition = "BI2X_ONLY"
+				if _, e = VerifyFreshBI2XZeroAttemptV4(bad, pp, auth); e == nil {
+					t.Fatal("wrong attempt partition")
+				}
+				bad = proof
+				wrongReq := req
+				wrongReq.ReaderLeaseBytes = leaseFor(recoveryKey)
+				bad.Request = feeRecoveryTestRawV5(t, wrongReq)
+				if _, e = VerifyFreshBI2XZeroAttemptV4(bad, pp, auth); e == nil {
+					t.Fatal("wrong standing issuer proof")
+				}
+				bad = proof
+				wrongReq = req
+				wrongReq.OwnerSignature = ed25519.Sign(policyKey, append([]byte(BI2XAtomicOwnerDomainV1), p.Raw...))
+				bad.Request = feeRecoveryTestRawV5(t, wrongReq)
+				if _, e = VerifyFreshBI2XZeroAttemptV4(bad, pp, auth); e == nil {
+					t.Fatal("wrong final owner proof")
+				}
+				alias := pp
+				alias.ReaderIssuer = alias.Recovery
+				if _, e = VerifyFreshBI2XZeroAttemptV4(proof, alias, auth); e == nil {
+					t.Fatal("issuer and recovery roles share key")
+				}
+
 				mark.Signature[0] ^= 1
 				if _, e := submit(mark); e == nil {
 					t.Fatal("invalid signed mark")
