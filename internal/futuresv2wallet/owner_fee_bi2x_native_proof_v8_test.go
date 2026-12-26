@@ -65,35 +65,70 @@ func TestBI2XFeeNativeV8MarkFreeCancellationTranscript(t *testing.T) {
 		t.Fatal("expired cancel")
 	}
 }
-func TestBI2XFeeNativeV8MarkedOpeningTranscript(t *testing.T) {
+func v8FixtureNativeOpening(t *testing.T, market, fill bool, originalHeads ...[]byte) (BI2XAtomicPlanV1, []byte, BI2XFeeNativeProofV8, BI2XFeeNativePinsV8, string) {
+	t.Helper()
 	m, _, markPub := bi2xFixtureMarkedPlan(t)
 	p := &m.Plan
+	if len(originalHeads) != 0 {
+		if len(originalHeads) != 2 {
+			t.Fatal("expected both original current source and Book")
+		}
+		var source bi2xFeeNativeSourceV8
+		var book bi2xFeeNativeBookV8
+		if !rnDecodeV1(originalHeads[0], &source, bi2xFeeSourceMaxV8) || !rnDecodeV1(originalHeads[1], &book, bi2xFeeBookMaxV8) {
+			t.Fatal("exact synthetic native source and Book")
+		}
+		p.CheckpointSequence, p.BookSequence = source.SourceSequence, book.BookSequence
+		p.SourceHeadSHA256, p.BookHeadSHA256 = ownerModeDigestV3(originalHeads[0]), ownerModeDigestV3(originalHeads[1])
+		m.Mark.SourceSequence, m.Mark.BookSequence = p.CheckpointSequence, p.BookSequence
+		m.Mark.SourceHeadSHA256, m.Mark.BookHeadSHA256 = p.SourceHeadSHA256, p.BookHeadSHA256
+		b, err := BI2XAtomicMarkSignBytesV1(m.Mark)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, key := v8FixtureSigner('m', m.Mark.MarkSignerRef)
+		m.MarkSHA256, m.MarkSignature = ownerModeDigestV3(b), ed25519.Sign(key, b)
+	}
 	p.Intent.QtyRaw = 200000000
 	p.Intent.LimitPriceRaw = 10000000000
 	p.Intent.MaxPriceRaw = 10000000000
-	p.MatchableQtyRaw = 100000000
-	p.Fills[0].MakerAvailableQtyRaw = 100000000
-	p.Fills[0].QtyRaw = 100000000
-	p.Fills[0].PriceRaw = 10000000000
+	if market {
+		p.Intent.OrderType = "MARKET"
+		p.Intent.MarketWorstPriceRaw = p.Intent.MaxPriceRaw
+		p.Intent.LimitPriceRaw = 0
+	}
+	if fill {
+		p.MatchableQtyRaw = 100000000
+		p.Fills[0].MakerAvailableQtyRaw = 100000000
+		p.Fills[0].QtyRaw = 100000000
+		p.Fills[0].PriceRaw = 10000000000
+	} else {
+		p.MatchableQtyRaw = 0
+		p.Fills = []OwnerModeFillV3{}
+	}
 	bindBI2XIntent(t, &m)
 	inner, e := EncodeBI2XAtomicPlanV1(m)
 	if e != nil {
 		t.Fatal(e)
 	}
 	taker := bi2xFeeFixtureTerms(t, *p, p.Intent.OwnerID, p.Intent.PolicyRef, p.Intent.PolicySHA256)
-	maker := bi2xFeeFixtureTerms(t, *p, p.Fills[0].MakerOwnerID, "maker-policy", p.Fills[0].MakerPolicySHA256)
 	r, _ := taker.OpeningFeeReserve(p.Intent.QtyRaw, p.Intent.MaxPriceRaw)
-	ma, _ := maker.Allocation("MAKER", p.Fills[0].QtyRaw, p.Fills[0].PriceRaw)
-	ta, _ := taker.Allocation("TAKER", p.Fills[0].QtyRaw, p.Fills[0].PriceRaw)
 	tb, e := EncodeBI2XFeeTermsV1(taker)
 	if e != nil {
 		t.Fatal(e)
 	}
-	mb, e := EncodeBI2XFeeTermsV1(maker)
-	if e != nil {
-		t.Fatal(e)
+	o := BI2XFeeOpeningPlanV1{Version: 1, Lane: BI2XFeeLaneV1, InnerPlan: inner, InnerPlanSHA256: ownerModeDigestV3(inner), TakerTerms: tb, TakerTermsSHA256: ownerModeDigestV3(tb), OpeningFeeReserveRaw: r, Fills: []OwnerFeeFillV1{}}
+	var mb []byte
+	if fill {
+		maker := bi2xFeeFixtureTerms(t, *p, p.Fills[0].MakerOwnerID, "maker-policy", p.Fills[0].MakerPolicySHA256)
+		ma, _ := maker.Allocation("MAKER", p.Fills[0].QtyRaw, p.Fills[0].PriceRaw)
+		ta, _ := taker.Allocation("TAKER", p.Fills[0].QtyRaw, p.Fills[0].PriceRaw)
+		mb, e = EncodeBI2XFeeTermsV1(maker)
+		if e != nil {
+			t.Fatal(e)
+		}
+		o.Fills = append(o.Fills, OwnerFeeFillV1{p.Fills[0].Effect.EffectID, mb, ownerModeDigestV3(mb), ma, ta})
 	}
-	o := BI2XFeeOpeningPlanV1{Version: 1, Lane: BI2XFeeLaneV1, InnerPlan: inner, InnerPlanSHA256: ownerModeDigestV3(inner), TakerTerms: tb, TakerTermsSHA256: ownerModeDigestV3(tb), OpeningFeeReserveRaw: r, Fills: []OwnerFeeFillV1{{p.Fills[0].Effect.EffectID, mb, ownerModeDigestV3(mb), ma, ta}}}
 	raw, e := EncodeBI2XFeeOpeningPlanV1(o)
 	if e != nil {
 		t.Fatal(e)
@@ -104,7 +139,13 @@ func TestBI2XFeeNativeV8MarkedOpeningTranscript(t *testing.T) {
 	cp, ck := v8FixtureSigner(24, "v8-checkpoint")
 	issuer, ik := v8FixtureSigner(25, "reader-issuer")
 	recipient, rk := v8FixtureSigner(26, "fee-recipient")
-	proof := BI2XFeeNativeProofV8{Opening: &OwnerFeePlanProofV1{PolicySignature: v8FixtureSign(pk, BI2XFeeOpeningDomainV1, raw), OwnerSignature: v8FixtureSign(ok, BI2XFeeOwnerDomainV1, raw), TakerTermsSignature: v8FixtureSign(pk, BI2XFeeTermsDomainV1, tb), Makers: []OwnerFeeMakerProofV1{{EffectID: p.Fills[0].Effect.EffectID, TermsSignature: v8FixtureSign(pk, BI2XFeeTermsDomainV1, mb), ConsentSignature: v8FixtureSign(mk, BI2XFeeMakerDomainV1+p.Fills[0].Effect.EffectID+"\n", raw)}}}}
+	proof := BI2XFeeNativeProofV8{Opening: &OwnerFeePlanProofV1{PolicySignature: v8FixtureSign(pk, BI2XFeeOpeningDomainV1, raw), OwnerSignature: v8FixtureSign(ok, BI2XFeeOwnerDomainV1, raw), TakerTermsSignature: v8FixtureSign(pk, BI2XFeeTermsDomainV1, tb)}}
+	owners := map[string]OwnerFeeSignerPinV1{p.Intent.OwnerID: owner}
+	if fill {
+		f := p.Fills[0]
+		owners[f.MakerOwnerID] = makerPin
+		proof.Opening.Makers = []OwnerFeeMakerProofV1{{EffectID: f.Effect.EffectID, TermsSignature: v8FixtureSign(pk, BI2XFeeTermsDomainV1, mb), ConsentSignature: v8FixtureSign(mk, BI2XFeeMakerDomainV1+f.Effect.EffectID+"\n", raw)}}
+	}
 	c, yes := bi2xFeeContextV1(raw, "OPEN")
 	if !yes {
 		t.Fatal("context")
@@ -139,7 +180,13 @@ func TestBI2XFeeNativeV8MarkedOpeningTranscript(t *testing.T) {
 		t.Fatal(e)
 	}
 	proof.RecipientSignature = v8FixtureSign(rk, BI2XFeeCurrentRecipientsDomainV1, proof.RecipientBytes)
-	pins := BI2XFeeNativePinsV8{Policy: policy, Checkpoint: cp, Mark: OwnerFeeSignerPinV1{m.Mark.MarkSignerRef, markPub}, ReaderIssuer: issuer, Recipients: recipient, Owners: map[string]OwnerFeeSignerPinV1{p.Intent.OwnerID: owner, p.Fills[0].MakerOwnerID: makerPin}, HostRef: m.Mark.HostRef, ReaderPolicySHA256: m.Mark.ReaderPolicySHA256}
+	pins := BI2XFeeNativePinsV8{Policy: policy, Checkpoint: cp, Mark: OwnerFeeSignerPinV1{m.Mark.MarkSignerRef, markPub}, ReaderIssuer: issuer, Recipients: recipient, Owners: owners, HostRef: m.Mark.HostRef, ReaderPolicySHA256: m.Mark.ReaderPolicySHA256}
+	return m, raw, proof, pins, lease
+}
+
+func TestBI2XFeeNativeV8MarkedOpeningTranscript(t *testing.T) {
+	m, raw, proof, pins, lease := v8FixtureNativeOpening(t, false, true)
+	p := m.Plan
 	got, e := VerifyBI2XFeeNativeProofV8(raw, proof, pins, lease, "OPEN", m.Mark.ReadAtMillis)
 	if e != nil {
 		t.Fatal(e)
