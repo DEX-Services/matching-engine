@@ -37,9 +37,10 @@ func (c CrossV6OriginalReadClientConfig) GoString() string           { return c.
 func (CrossV6OriginalReadClientConfig) MarshalJSON() ([]byte, error) { return nil, ErrAuthority }
 
 type crossV6ReadTransport struct {
-	base, path, writer, symbol string
-	scope                      CrossScopeV1
-	http                       *http.Client
+	base, path, writer, symbol                   string
+	clientURI, serverURI, clientSPKI, serverSPKI string
+	scope                                        CrossScopeV1
+	http                                         *http.Client
 }
 type CrossV6CurrentReadClient struct{ transport *crossV6ReadTransport }
 type CrossV6OriginalReadClient struct {
@@ -65,7 +66,13 @@ func newCrossV6ReadTransport(p CrossV6ReadClientConfig, path string) (*crossV6Re
 		h.CloseIdleConnections()
 		return nil, ErrAuthority
 	}
-	return &crossV6ReadTransport{base: base, path: path, writer: p.TLS.Writer, symbol: p.TLS.Symbol, scope: p.Scope, http: h}, nil
+	key, ok := crossV6InstalledClientSPKI(h)
+	if !ok {
+		h.CloseIdleConnections()
+		return nil, ErrAuthority
+	}
+	return &crossV6ReadTransport{base: base, path: path, writer: p.TLS.Writer, symbol: p.TLS.Symbol, scope: p.Scope,
+		clientURI: p.TLS.WriterURI, serverURI: p.TLS.WalletURI, clientSPKI: key, serverSPKI: p.ServerSPKISHA256, http: h}, nil
 }
 func NewCrossV6CurrentReadClient(p CrossV6ReadClientConfig) (*CrossV6CurrentReadClient, error) {
 	c, e := newCrossV6ReadTransport(p, CrossV6CurrentReadPath)
