@@ -216,6 +216,27 @@ func riskIncidentWitnessOriginalV7(e RiskIncidentOriginalEntryV7, s RiskNativeSc
 	}
 	return w.Heads, z, target
 }
+
+// A zero-paid current incident review cannot consume supplemental paid
+// evidence for this effect. Unrelated earlier effects may remain in the
+// complete source, and the distinct paid-original path remains separate.
+func riskNativeNoPaidEffectFactV7(x riskDeferredSourceV7, effect string) bool {
+	for _, row := range x.Physical {
+		if row.EffectID == effect && (row.FactKind == "PAID_FEE_TERMS" || row.FactKind == "PAID_FEE_CREDIT") {
+			return false
+		}
+	}
+	return true
+}
+func riskNativeLegacyNoPaidEffectV7(x RiskIncidentOriginalEntryV7, r RiskNativeReceiptV1, f RiskNativeFactsV1, post riskDeferredSourceV7) bool {
+	var ev riskDeferredOriginalEventV7
+	if !rnDecodeV1(x.Outbox, &ev, 16384) || ev.DispatchNo < 1 || !riskNativeNoPaidEffectFactV7(post, r.EffectID) {
+		return false
+	}
+	pre, ok := riskDeferredSourceOriginalV7(x.PreSource, x.PreBook, r.Scope, f.BeforeHead, ev.DispatchNo-1)
+	return ok && riskNativeNoPaidEffectFactV7(pre, r.EffectID)
+}
+
 func riskIncidentPhysicalProofV7(post riskDeferredSourceV7, s RiskNativeScopeV1, kind, effect, fact, leg, digest string) bool {
 	count := 0
 	for _, x := range post.Physical {
@@ -506,7 +527,7 @@ func VerifyRiskIncidentOriginalV7(ctx context.Context, raw []byte, p RiskInciden
 			return z, fail
 		}
 		heads, post, ok := riskIncidentWitnessOriginalV7(x, s, f, r, q, p.CurrentHeads[0].NamespaceRef, p.NamespaceSHA256)
-		if !ok {
+		if !ok || !riskNativeLegacyNoPaidEffectV7(x, r, f, post) {
 			return z, fail
 		}
 		for _, h := range heads {
