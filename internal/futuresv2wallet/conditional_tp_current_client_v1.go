@@ -34,9 +34,10 @@ func (c ConditionalTPCurrentClientConfigV1) GoString() string           { return
 func (ConditionalTPCurrentClientConfigV1) MarshalJSON() ([]byte, error) { return nil, ErrAuthority }
 
 type ConditionalTPCurrentClientV1 struct {
-	scope  ConditionalTPCurrentPinV1
-	target string
-	http   *http.Client
+	scope     ConditionalTPCurrentPinV1
+	target    string
+	http      *http.Client
+	principal conditionalDualReadPrincipalV1
 }
 
 func NewConditionalTPCurrentClientV1(c ConditionalTPCurrentClientConfigV1) (*ConditionalTPCurrentClientV1, error) {
@@ -65,6 +66,15 @@ func NewConditionalTPCurrentClientV1(c ConditionalTPCurrentClientConfigV1) (*Con
 	if !ok {
 		return nil, ErrAuthority
 	}
+	// Prove the exact key installed by the actual private transport,
+	// not merely a role name or caller-supplied certificate commitment.
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.Certificates) != 1 ||
+		tr.TLSClientConfig.Certificates[0].Leaf == nil ||
+		ownerModeDigestV3(tr.TLSClientConfig.Certificates[0].Leaf.Raw) != c.ReaderCertificateSHA256 ||
+		ownerModeDigestV3(tr.TLSClientConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo) != c.ReaderSPKISHA256 {
+		h.CloseIdleConnections()
+		return nil, ErrAuthority
+	}
 	prev := tr.TLSClientConfig.VerifyConnection
 	tr.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
 		if prev == nil || prev(cs) != nil || len(cs.PeerCertificates) == 0 {
@@ -81,7 +91,7 @@ func NewConditionalTPCurrentClientV1(c ConditionalTPCurrentClientConfigV1) (*Con
 	}
 	tr.ResponseHeaderTimeout = 13 * time.Second
 	h.Timeout = 15 * time.Second
-	return &ConditionalTPCurrentClientV1{s, target, h}, nil
+	return &ConditionalTPCurrentClientV1{scope: s, target: target, http: h, principal: conditionalDualReadPrincipalV1{c.TLS.Origin, c.TLS.WriterURI, c.TLS.WalletURI, c.ReaderSPKISHA256, c.ServerSPKISHA256, c.NativeWriterURI, c.NativeWriterCertificateSHA256, c.NativeWriterSPKISHA256}}, nil
 }
 func (c *ConditionalTPCurrentClientV1) Close() {
 	if c != nil && c.http != nil {

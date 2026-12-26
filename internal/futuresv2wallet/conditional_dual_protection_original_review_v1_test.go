@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -271,28 +273,141 @@ func TestConditionalDualVerifiedOwnPairAndCommitsV1(t *testing.T) {
 	if e != nil {
 		t.Fatal("actual verified dual same original/first FIFO", e)
 	}
-	// Two actual client scopes, each issues exactly two fixed own-group
-	// readbacks, then the common original is verified. No shared listener.
+	// The genuine fixed current and two own-group client constructors.
+	// Only their HTTP transport is replaced with synthetic in-process
+	// replies; no listener, TLS network or native store is contacted.
 	calls := map[string]int{}
-	makeClient := func(v ConditionalDualOwnOriginalReviewPinV1, response []byte, origin string) *ConditionalDualProtectionOriginalClientV1 {
-		return &ConditionalDualProtectionOriginalClientV1{scope: v.Scope, target: origin + ConditionalDualProtectionOriginalPathV1, http: &http.Client{Transport: slReadRTV1(func(req *http.Request) (*http.Response, error) {
+	trace := []string{}
+	nativeURI := "spiffe://fixture.local/native/current-writer"
+	nativeCert, nativeKey := rnTestHash("synthetic native writer leaf"), rnTestHash("synthetic native writer key")
+	roleConfig := func(role, port string, seed byte, serial int64) (Config, string, string, string) {
+		c := v8ClientFixtureTLSIdentity(t, "spiffe://fixture.local/conditional/"+role+"-client", seed, serial)
+		c.Symbol, c.Writer = post.scope.Head.Symbol, post.scope.Head.WriterID
+		c.Origin, c.WalletURI = "https://127.0.0.1:"+port, "spiffe://fixture.local/conditional/"+role+"-server"
+		leaf, e := tls.X509KeyPair(c.WriterCertPEM, c.WriterKeyPEM)
+		if e != nil || leaf.Leaf == nil {
+			t.Fatal("synthetic TLS", e)
+		}
+		return c, rnTestHash(role + " protected server pin"), ownerModeDigestV3(leaf.Leaf.Raw), ownerModeDigestV3(leaf.Leaf.RawSubjectPublicKeyInfo)
+	}
+	makeOriginal := func(v ConditionalDualOwnOriginalReviewPinV1, response []byte, role, port string, seed byte, serial int64) *ConditionalDualProtectionOriginalClientV1 {
+		c, server, cert, key := roleConfig(role, port, seed, serial)
+		cli, e := NewConditionalDualProtectionOriginalClientV1(ConditionalDualProtectionOriginalClientConfigV1{TLS: c, Scope: v.Scope, ServerSPKISHA256: server, ReaderCertificateSHA256: cert, ReaderSPKISHA256: key, NativeWriterURI: nativeURI, NativeWriterCertificateSHA256: nativeCert, NativeWriterSPKISHA256: nativeKey})
+		if e != nil {
+			t.Fatal("real original constructor", e)
+		}
+		t.Cleanup(cli.Close)
+		cli.http.Transport = slReadRTV1(func(req *http.Request) (*http.Response, error) {
 			gp := v.Scope.Group
 			calls[gp.GroupRef]++
+			trace = append(trace, role)
 			body, _ := io.ReadAll(req.Body)
 			want, _ := json.Marshal(ConditionalDualProtectionOriginalRequestV1{gp.Current.Head.Symbol, gp.GroupRef, gp.ActionRef})
 			if req.URL.Path != ConditionalDualProtectionOriginalPathV1 || req.Method != "POST" || !bytes.Equal(body, want) || req.GetBody != nil || len(req.Header) != 1 || req.Header.Get("Content-Type") != "application/json" {
 				t.Fatal("fixed own-group raw request")
 			}
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(response)), ContentLength: int64(len(response))}, nil
-		})}}
+		})
+		return cli
 	}
-	scl, tcl := makeClient(slReadPin, slReadRaw, "https://127.0.0.1:443"), makeClient(tpReadPin, tpReadRaw, "https://127.0.0.1:444")
-	if _, e = ReadAndVerifyConditionalDualPairV1(context.Background(), scl, tcl, slReadPin, tpReadPin, post, actionBefore, sl.proof, tp.proof, sp, tpp, original, original, pp); e != nil || calls[sl.n.GroupRef] != 2 || calls[tp.n.GroupRef] != 2 {
-		t.Fatal("two separately authorized dual group readings", e, calls)
+	scl, tcl := makeOriginal(slReadPin, slReadRaw, "SL", "4111", 110, 11), makeOriginal(tpReadPin, tpReadRaw, "TP", "4112", 111, 12)
+	cc, server, cert, key := roleConfig("CURRENT", "4113", 112, 13)
+	currentClient, e := NewConditionalTPCurrentClientV1(ConditionalTPCurrentClientConfigV1{TLS: cc, Scope: post.scope, ServerSPKISHA256: server, ReaderCertificateSHA256: cert, ReaderSPKISHA256: key, NativeWriterURI: nativeURI, NativeWriterCertificateSHA256: nativeCert, NativeWriterSPKISHA256: nativeKey})
+	if e != nil {
+		t.Fatal("real current constructor", e)
 	}
-	if _, e = ReadAndVerifyConditionalDualPairV1(context.Background(), scl, scl, slReadPin, tpReadPin, post, actionBefore, sl.proof, tp.proof, sp, tpp, original, original, pp); e == nil {
-		t.Fatal("shared listener cannot infer counterpart")
+	t.Cleanup(currentClient.Close)
+	currentOriginal, e := EncodeConditionalTPCurrentReadbackV1(postRaw, post.scope, now)
+	if e != nil {
+		t.Fatal(e)
 	}
+	roster := []StockConditionalBookRowV1{postRow}
+	currentPin := ConditionalTPCurrentReviewPinV1{post.scope, ownerModeDigestV3(currentOriginal), rnTestHash("independent actual combined proof"), ownerModeDigestV3(recoveryJSONV3(t, roster)), rnTestHash("independent complete current native roster")}
+	oldCurrent, e := EncodeConditionalTPCurrentReadbackV1(actionBeforeRaw, actionBefore.scope, 115)
+	if e != nil {
+		t.Fatal("retained valid older current bytes", e)
+	}
+	earlyStale, lateStale := false, false
+	lateDrift := false
+	currentClient.http.Transport = slReadRTV1(func(req *http.Request) (*http.Response, error) {
+		calls["CURRENT"]++
+		trace = append(trace, "CURRENT")
+		body, _ := io.ReadAll(req.Body)
+		want, _ := json.Marshal(ConditionalTPCurrentRequestV1{post.scope.Head.Symbol, post.scope.CombinedCheckpointRef})
+		if req.URL.Path != ConditionalTPCurrentPathV1 || req.Method != "POST" || !bytes.Equal(body, want) || req.GetBody != nil || len(req.Header) != 1 || req.Header.Get("Content-Type") != "application/json" {
+			t.Fatal("fixed current combined request")
+		}
+		response := currentOriginal
+		if earlyStale || lateStale && calls["CURRENT"] >= 3 {
+			response = oldCurrent
+		}
+		if lateDrift && calls["CURRENT"] >= 3 {
+			response = bytes.Clone(currentOriginal)
+			response[0] ^= 1
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(response)), ContentLength: int64(len(response))}, nil
+	})
+	read := func(c *ConditionalTPCurrentClientV1, l, r *ConditionalDualProtectionOriginalClientV1, p ConditionalTPCurrentReviewPinV1) (VerifiedConditionalDualPairV1, error) {
+		return ReadAndVerifyConditionalDualPairV1(context.Background(), c, l, r, p, pb, roster, slReadPin, tpReadPin, actionBefore, sl.proof, tp.proof, sp, tpp, original, original, pp)
+	}
+	reset := func() { calls = map[string]int{}; trace = []string{} }
+	wantOrder := "CURRENT CURRENT SL SL TP TP CURRENT CURRENT"
+	actualPair, e := read(currentClient, scl, tcl, currentPin)
+	if e != nil || calls[sl.n.GroupRef] != 2 || calls[tp.n.GroupRef] != 2 || calls["CURRENT"] != 4 || strings.Join(trace, " ") != wantOrder {
+		t.Fatal("current then separately retained pair then current recheck", e, calls, trace)
+	}
+	// Replaying original read is read-only again, same exact bytes, no
+	// new group intent or permit. Use actual protected pair for OCO checks.
+	reset()
+	replay, e := read(currentClient, scl, tcl, currentPin)
+	x, xok := actualPair.OriginalReceipt(now)
+	y, yok := replay.OriginalReceipt(now)
+	if e != nil || !xok || !yok || !bytes.Equal(x, y) || strings.Join(trace, " ") != wantOrder {
+		t.Fatal("fixed retained replay", e, trace)
+	}
+	pair = actualPair
+	reset()
+	if got, e := read(currentClient, scl, scl, currentPin); e == nil || got.valid || len(trace) != 0 {
+		t.Fatal("shared listener inferred counterpart")
+	}
+	// Distinct URI/cert and listener but the same actual leaf key as SL.
+	reused := makeOriginal(tpReadPin, tpReadRaw, "TP-reissued", "4114", 110, 14)
+	if got, e := read(currentClient, scl, reused, currentPin); e == nil || got.valid || len(trace) != 0 {
+		t.Fatal("reissued reader bypassed principal separation")
+	}
+	badClient := *tcl
+	badClient.principal.serverSPKI = currentClient.principal.clientSPKI
+	if got, e := read(currentClient, scl, &badClient, currentPin); e == nil || got.valid || len(trace) != 0 {
+		t.Fatal("shared current/original key")
+	}
+	badClient = *tcl
+	badClient.principal.writerSPKI = rnTestHash("unrelated native writer")
+	if got, e := read(currentClient, scl, &badClient, currentPin); e == nil || got.valid || len(trace) != 0 {
+		t.Fatal("mixed protected writer context")
+	}
+	wrong := currentPin
+	wrong.Scope.CombinedBookSHA256 = rnTestHash("different combined book")
+	if got, e := read(currentClient, scl, tcl, wrong); e == nil || got.valid || len(trace) != 0 {
+		t.Fatal("different current scope reached original")
+	}
+	lateDrift = true
+	if got, e := read(currentClient, scl, tcl, currentPin); e == nil || got.valid || strings.Join(trace, " ") != "CURRENT CURRENT SL SL TP TP CURRENT" {
+		t.Fatal("late native current change promoted pair", e, trace)
+	}
+	lateDrift = false
+	reset()
+	earlyStale = true
+	if got, e := read(currentClient, scl, tcl, currentPin); e == nil || got.valid || strings.Join(trace, " ") != "CURRENT" {
+		t.Fatal("retained valid older current promoted original", e, trace)
+	}
+	earlyStale = false
+	reset()
+	lateStale = true
+	if got, e := read(currentClient, scl, tcl, currentPin); e == nil || got.valid || strings.Join(trace, " ") != "CURRENT CURRENT SL SL TP TP CURRENT" {
+		t.Fatal("late retained valid older current promoted pair", e, trace)
+	}
+	lateStale = false
+
 	actual, ok := pair.OriginalReceipt(now)
 	if !ok || !bytes.Equal(actual, recRaw) {
 		t.Fatal("exact common original")

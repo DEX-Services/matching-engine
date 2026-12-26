@@ -36,9 +36,10 @@ func (ConditionalDualProtectionOriginalClientConfigV1) MarshalJSON() ([]byte, er
 }
 
 type ConditionalDualProtectionOriginalClientV1 struct {
-	scope  ConditionalDualProtectionOriginalPinV1
-	target string
-	http   *http.Client
+	scope     ConditionalDualProtectionOriginalPinV1
+	target    string
+	http      *http.Client
+	principal conditionalDualReadPrincipalV1
 }
 
 func NewConditionalDualProtectionOriginalClientV1(c ConditionalDualProtectionOriginalClientConfigV1) (*ConditionalDualProtectionOriginalClientV1, error) {
@@ -67,6 +68,15 @@ func NewConditionalDualProtectionOriginalClientV1(c ConditionalDualProtectionOri
 	if !ok {
 		return nil, ErrAuthority
 	}
+	// Prove the exact key installed by the actual private transport,
+	// not merely a role name or caller-supplied certificate commitment.
+	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.Certificates) != 1 ||
+		tr.TLSClientConfig.Certificates[0].Leaf == nil ||
+		ownerModeDigestV3(tr.TLSClientConfig.Certificates[0].Leaf.Raw) != c.ReaderCertificateSHA256 ||
+		ownerModeDigestV3(tr.TLSClientConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo) != c.ReaderSPKISHA256 {
+		h.CloseIdleConnections()
+		return nil, ErrAuthority
+	}
 	prev := tr.TLSClientConfig.VerifyConnection
 	tr.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
 		if prev == nil || prev(cs) != nil || len(cs.PeerCertificates) == 0 {
@@ -83,7 +93,7 @@ func NewConditionalDualProtectionOriginalClientV1(c ConditionalDualProtectionOri
 	}
 	tr.ResponseHeaderTimeout = 13 * time.Second
 	h.Timeout = 15 * time.Second
-	return &ConditionalDualProtectionOriginalClientV1{s, target, h}, nil
+	return &ConditionalDualProtectionOriginalClientV1{scope: s, target: target, http: h, principal: conditionalDualReadPrincipalV1{c.TLS.Origin, c.TLS.WriterURI, c.TLS.WalletURI, c.ReaderSPKISHA256, c.ServerSPKISHA256, c.NativeWriterURI, c.NativeWriterCertificateSHA256, c.NativeWriterSPKISHA256}}, nil
 }
 func (c *ConditionalDualProtectionOriginalClientV1) Close() {
 	if c != nil && c.http != nil {
@@ -160,22 +170,69 @@ func (c *ConditionalDualProtectionOriginalClientV1) ReadAndVerifyOwnOriginal(ctx
 	return v, nil
 }
 
-// Compose two separately scoped own-group reads. The fixed backend
-// endpoint admits exactly one group/action per listener, so a shared
-// listener or swapped scope is not a valid shortcut. No state mutation.
-func ReadAndVerifyConditionalDualPairV1(ctx context.Context, slClient, tpClient *ConditionalDualProtectionOriginalClientV1, slPin, tpPin ConditionalDualOwnOriginalReviewPinV1, current, actionBefore VerifiedConditionalTPCurrentV1, slArm, tpArm VerifiedConditionalTPOriginalV1, slPending, tpPending VerifiedConditionalIntentV1, slOriginal, tpOriginal AtomicV3VerifiedExitRecovery, pairPin ConditionalDualPairReviewPinV1) (VerifiedConditionalDualPairV1, error) {
+// The actual three private readers must have distinct TLS leaf principals.
+// Their configured native writer is the SAME separately admitted identity
+// in this exact scope. The constructors already check the installed client
+// leaf and pinned server, and never expose or use a native writer token.
+type conditionalDualReadPrincipalV1 struct {
+	origin, clientURI, serverURI, clientSPKI, serverSPKI string
+	writerURI, writerCertificateSHA256, writerSPKI       string
+}
+
+func conditionalDualReadersSeparateV1(current *ConditionalTPCurrentClientV1, sl, tp *ConditionalDualProtectionOriginalClientV1) bool {
+	if current == nil || sl == nil || tp == nil || current.http == nil || sl.http == nil || tp.http == nil || sl == tp {
+		return false
+	}
+	roles := []conditionalDualReadPrincipalV1{current.principal, sl.principal, tp.principal}
+	first := roles[0]
+	uris, keys, origins := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, p := range roles {
+		if p.writerURI != first.writerURI || p.writerCertificateSHA256 != first.writerCertificateSHA256 || p.writerSPKI != first.writerSPKI || !validIdentityURI(p.writerURI) ||
+			!ownerModeDigestsV3(p.writerCertificateSHA256, p.writerSPKI, p.clientSPKI, p.serverSPKI) || p.origin == "" || origins[p.origin] {
+			return false
+		}
+		origins[p.origin] = true
+		for _, roleURI := range []string{p.clientURI, p.serverURI} {
+			if !validIdentityURI(roleURI) || roleURI == first.writerURI || uris[roleURI] {
+				return false
+			}
+			uris[roleURI] = true
+		}
+		for _, key := range []string{p.clientSPKI, p.serverSPKI} {
+			if key == first.writerSPKI || keys[key] {
+				return false
+			}
+			keys[key] = true
+		}
+	}
+	return true
+}
+
+// Compose the actual current fixed reader and two separately scoped own-
+// group read-only originals. Scope, current complete Book and protective
+// roster are independently admitted inputs, not inferred from either leg.
+// Re-read current at the END as well: a valid retained pair cannot promote
+// stale current custody or a changed protective Book. No execution/signing.
+func ReadAndVerifyConditionalDualPairV1(ctx context.Context, currentClient *ConditionalTPCurrentClientV1, slClient, tpClient *ConditionalDualProtectionOriginalClientV1, currentPin ConditionalTPCurrentReviewPinV1, base NativePlanVerifiedPrestateV1, protection []StockConditionalBookRowV1, slPin, tpPin ConditionalDualOwnOriginalReviewPinV1, actionBefore VerifiedConditionalTPCurrentV1, slArm, tpArm VerifiedConditionalTPOriginalV1, slPending, tpPending VerifiedConditionalIntentV1, slOriginal, tpOriginal AtomicV3VerifiedExitRecovery, pairPin ConditionalDualPairReviewPinV1) (VerifiedConditionalDualPairV1, error) {
 	var z VerifiedConditionalDualPairV1
 	sp, sok := OwnConditionalDualProtectionOriginalPinV1(slPin.Scope)
 	tp, tok := OwnConditionalDualProtectionOriginalPinV1(tpPin.Scope)
 	pairPin, pok := ownConditionalDualPairReviewPinV1(pairPin)
-	if !pok || ctx == nil || ctx.Err() != nil || !sok || !tok || slClient == nil || tpClient == nil || slClient == tpClient || slClient.target == tpClient.target || sp.Role != "SL" || tp.Role != "TP" || sp.Group.GroupRef == tp.Group.GroupRef || sp.Group.ReadApprovalSHA256 == tp.Group.ReadApprovalSHA256 || sp.Group.Current != tp.Group.Current || !slClient.MatchesScope(sp) || !tpClient.MatchesScope(tp) {
+	if !pok || ctx == nil || ctx.Err() != nil || !sok || !tok || !conditionalDualReadersSeparateV1(currentClient, slClient, tpClient) ||
+		sp.Role != "SL" || tp.Role != "TP" || sp.Group.GroupRef == tp.Group.GroupRef || sp.Group.ReadApprovalSHA256 == tp.Group.ReadApprovalSHA256 || sp.Group.Current != tp.Group.Current ||
+		sp.Group.Current != currentPin.Scope || !currentClient.MatchesScope(currentPin.Scope) || !slClient.MatchesScope(sp) || !tpClient.MatchesScope(tp) || protection == nil || len(protection) > 512 {
 		return z, ErrAuthority
 	}
 	slPin.Scope, tpPin.Scope = sp, tp
+	protection = append([]StockConditionalBookRowV1{}, protection...)
 	bound, stop := context.WithTimeout(ctx, 60*time.Second)
 	defer stop()
-	checked, end := context.WithDeadline(bound, time.Unix(min(sp.Group.ExpiresUnix, tp.Group.ExpiresUnix), 0))
+	checked, end := context.WithDeadline(bound, time.Unix(min(currentPin.Scope.ExpiresUnix, sp.Group.ExpiresUnix, tp.Group.ExpiresUnix), 0))
 	defer end()
+	current, e := currentClient.ReadAndVerifyCurrent(checked, currentPin, base, protection)
+	if e != nil {
+		return z, ErrUnknown
+	}
 	sl, e := slClient.ReadAndVerifyOwnOriginal(checked, slPin, current, actionBefore, slArm, slPending)
 	if e != nil {
 		return z, ErrUnknown
@@ -184,8 +241,19 @@ func ReadAndVerifyConditionalDualPairV1(ctx context.Context, slClient, tpClient 
 	if e != nil || checked.Err() != nil {
 		return z, ErrUnknown
 	}
+	// Verify exact committed pair before asking for the last current proof.
+	if _, e = VerifyConditionalDualPairOriginalV1(sl, t, slOriginal, tpOriginal, pairPin, time.Now().UTC().Unix()); e != nil {
+		return z, ErrUnknown
+	}
+	after, e := currentClient.ReadAndVerifyCurrent(checked, currentPin, base, protection)
+	if e != nil || checked.Err() != nil || after.scope != current.scope || !reflect.DeepEqual(after.rows, current.rows) {
+		return z, ErrUnknown
+	}
+	// Both originals were independently tied to the same current pin. The
+	// exact current raw digest was checked twice again by the actual reader.
+	sl.current, t.current = after, after
 	v, e := VerifyConditionalDualPairOriginalV1(sl, t, slOriginal, tpOriginal, pairPin, time.Now().UTC().Unix())
-	if e != nil || checked.Err() != nil || !slClient.MatchesScope(sp) || !tpClient.MatchesScope(tp) {
+	if e != nil || checked.Err() != nil || !currentClient.MatchesScope(currentPin.Scope) || !slClient.MatchesScope(sp) || !tpClient.MatchesScope(tp) {
 		return z, ErrUnknown
 	}
 	return v, nil
