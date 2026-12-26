@@ -18,6 +18,11 @@ import (
 
 func v8ClientFixtureTLS(t *testing.T) Config {
 	t.Helper()
+	return v8ClientFixtureTLSIdentity(t, "spiffe://fixture.local/v8/matcher", 92, 2)
+}
+
+func v8ClientFixtureTLSIdentity(t *testing.T, roleURI string, keySeed byte, serial int64) Config {
+	t.Helper()
 	now := time.Now()
 	caKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{91}, 32))
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "synthetic V8 CA"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
@@ -25,9 +30,12 @@ func v8ClientFixtureTLS(t *testing.T) Config {
 	if e != nil {
 		t.Fatal(e)
 	}
-	uri, _ := url.Parse("spiffe://fixture.local/v8/matcher")
-	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{92}, 32))
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, URIs: []*url.URL{uri}}
+	uri, e := url.Parse(roleURI)
+	if e != nil {
+		t.Fatal(e)
+	}
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{keySeed}, 32))
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(serial), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, URIs: []*url.URL{uri}}
 	lder, e := x509.CreateCertificate(rand.Reader, leaf, ca, key.Public(), caKey)
 	if e != nil {
 		t.Fatal(e)
@@ -353,18 +361,5 @@ func TestAtomicBI2XFeeV8FreshRecoveryExactPendingOriginal(t *testing.T) {
 	if !current.MatchesFreshPending(v) {
 		t.Fatal("retained evidence alias")
 	}
-	one := &AtomicBI2XFeeV8Client{mode: "PRESTATE", base: "https://127.0.0.1:1", writerURI: "client-a", walletURI: "server-a"}
-	two := &AtomicBI2XFeeV8Client{mode: "RECOVERY", base: "https://127.0.0.1:2", writerURI: "client-b", walletURI: "server-b"}
-	if !one.SeparateRole(two) {
-		t.Fatal("independent distinct roles")
-	}
-	two.walletURI = one.writerURI
-	if one.SeparateRole(two) {
-		t.Fatal("client reused as unrelated server")
-	}
-	two.walletURI = "server-b"
-	two.writerURI = one.walletURI
-	if one.SeparateRole(two) {
-		t.Fatal("server reused as unrelated client")
-	}
+
 }

@@ -39,6 +39,7 @@ func (AtomicBI2XFeeV8ClientConfig) MarshalJSON() ([]byte, error) { return nil, E
 
 type AtomicBI2XFeeV8Client struct {
 	base, writer, release, mode, kind, expectedSHA, leaseSHA, writerURI, walletURI string
+	clientSPKISHA256, serverSPKISHA256                                             string
 	releaseEpoch, generation                                                       int64
 	closeEnabled                                                                   bool
 	nativePins                                                                     BI2XFeeNativePinsV8
@@ -250,15 +251,28 @@ func NewAtomicBI2XFeeV8Client(p AtomicBI2XFeeV8ClientConfig) (*AtomicBI2XFeeV8Cl
 	if e != nil {
 		return nil, e
 	}
+	// Bind the client key used by the actual outbound transport, not only
+	// its role-specific URI. Different leaves with the same private key
+	// do not create independent TLS principals.
+	tr, ok := h.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || len(tr.TLSClientConfig.Certificates) != 1 || tr.TLSClientConfig.Certificates[0].Leaf == nil {
+		h.CloseIdleConnections()
+		return nil, fail
+	}
+	clientSPKI := tr.TLSClientConfig.Certificates[0].Leaf.RawSubjectPublicKeyInfo
+	if len(clientSPKI) == 0 {
+		h.CloseIdleConnections()
+		return nil, fail
+	}
+	clientSHA := ownerModeDigestV3(clientSPKI)
+	if clientSHA == p.ServerSPKISHA256 {
+		h.CloseIdleConnections()
+		return nil, fail
+	}
 	// The independently signed observation traverses the protected recovery
 	// listener and its actual separate signer. Only this role's HTTP envelope
 	// may be longer; original reads, prestate and writes keep their own bounds.
 	if p.Mode == "RECOVERY" {
-		tr, ok := h.Transport.(*http.Transport)
-		if !ok {
-			h.CloseIdleConnections()
-			return nil, fail
-		}
 		tr.ResponseHeaderTimeout = 18 * time.Second
 		h.Timeout = 20 * time.Second
 	}
@@ -267,7 +281,7 @@ func NewAtomicBI2XFeeV8Client(p AtomicBI2XFeeV8ClientConfig) (*AtomicBI2XFeeV8Cl
 		h.CloseIdleConnections()
 		return nil, fail
 	}
-	return &AtomicBI2XFeeV8Client{base: base, writer: p.TLS.Writer, release: p.ReleaseRef, mode: p.Mode, kind: p.ExpectedKind, expectedSHA: p.ExpectedOuterPlanSHA256, leaseSHA: p.LeaseSHA256, writerURI: p.TLS.WriterURI, walletURI: p.TLS.WalletURI, releaseEpoch: p.ReleaseEpoch, generation: p.WriterGeneration, closeEnabled: p.CloseEnabled, nativePins: p.NativePins, originalPlan: p.OriginalPlan, originalProof: p.OriginalProof, originalLeaseSHA: p.OriginalLeaseSHA256, originalAuthMillis: p.OriginalAuthenticationMillis, latestExpiry: p.CurrentLatestExpiryUnix, currentCheckpoint: p.CurrentCheckpointSigner, recovery: p.RecoverySigner, http: h, journal: p.AttemptJournal}, nil
+	return &AtomicBI2XFeeV8Client{base: base, writer: p.TLS.Writer, release: p.ReleaseRef, mode: p.Mode, kind: p.ExpectedKind, expectedSHA: p.ExpectedOuterPlanSHA256, leaseSHA: p.LeaseSHA256, writerURI: p.TLS.WriterURI, walletURI: p.TLS.WalletURI, clientSPKISHA256: clientSHA, serverSPKISHA256: p.ServerSPKISHA256, releaseEpoch: p.ReleaseEpoch, generation: p.WriterGeneration, closeEnabled: p.CloseEnabled, nativePins: p.NativePins, originalPlan: p.OriginalPlan, originalProof: p.OriginalProof, originalLeaseSHA: p.OriginalLeaseSHA256, originalAuthMillis: p.OriginalAuthenticationMillis, latestExpiry: p.CurrentLatestExpiryUnix, currentCheckpoint: p.CurrentCheckpointSigner, recovery: p.RecoverySigner, http: h, journal: p.AttemptJournal}, nil
 }
 func (c *AtomicBI2XFeeV8Client) Close() {
 	if c != nil && c.http != nil {
@@ -281,7 +295,24 @@ func (c *AtomicBI2XFeeV8Client) MatchesRole(mode, release, symbol, writer string
 	return c != nil && c.http != nil && c.mode == mode && c.release == release && symbol == bi2xAtomicSymbol && c.writer == writer && c.releaseEpoch == epoch && c.generation == gen && c.leaseSHA == leaseSHA
 }
 func (c *AtomicBI2XFeeV8Client) SeparateRole(d *AtomicBI2XFeeV8Client) bool {
-	return c != nil && d != nil && c.mode != d.mode && c.base != d.base && c.writerURI != d.writerURI && c.walletURI != d.walletURI && c.writerURI != d.walletURI && c.walletURI != d.writerURI
+	if c == nil || d == nil || c.http == nil || d.http == nil || c.mode == d.mode || c.base == d.base ||
+		c.writerURI == d.writerURI || c.walletURI == d.walletURI || c.writerURI == d.walletURI || c.walletURI == d.writerURI {
+		return false
+	}
+	// A common CA is fine. The exact configured client and server leaf
+	// keys at these two dedicated roles must be pairwise distinct.
+	keys := []string{c.clientSPKISHA256, c.serverSPKISHA256, d.clientSPKISHA256, d.serverSPKISHA256}
+	for i, key := range keys {
+		if !ownerModeDigestsV3(key) {
+			return false
+		}
+		for _, prior := range keys[:i] {
+			if key == prior {
+				return false
+			}
+		}
+	}
+	return true
 }
 func (c *AtomicBI2XFeeV8Client) MatchesAttemptJournal(s *BI2XFeeAttemptJournalV8) bool {
 	return c != nil && c.journal != nil && c.journal == s && c.journal.Matches(c.release, bi2xAtomicSymbol, c.releaseEpoch)
