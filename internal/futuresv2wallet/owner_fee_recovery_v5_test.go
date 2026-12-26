@@ -34,7 +34,14 @@ func feeRecoveryTestOrderV5(t *testing.T, outer, id, kind string, q, p int64, po
 // remainder; independently constructed same-XID-style facts and source image.
 func TestFeeRecoveryExactV5(t *testing.T)                 { feeRecoveryExactFixtureTestV5(t, false) }
 func TestFeeCurrentRecipientRecoveryExactV5(t *testing.T) { feeRecoveryExactFixtureTestV5(t, true) }
-func feeRecoveryExactFixtureTestV5(t *testing.T, current bool) {
+
+type feeOrderedOpenFixturePartsV1 struct {
+	Plan, Outcome, Conservation, Source, Book []byte
+	RecipientSigner                           OwnerFeeSignerPinV1
+	OriginalLease                             string
+}
+
+func feeRecoveryExactFixtureTestV5(t *testing.T, current bool, capture ...func(feeOrderedOpenFixturePartsV1)) {
 	f := feeMakeConservationFixtureV1(t)
 	var currentSigner OwnerFeeSignerPinV1
 	var currentKey ed25519.PrivateKey
@@ -164,6 +171,11 @@ func feeRecoveryExactFixtureTestV5(t *testing.T, current bool) {
 		"custody": []ownerModeRecoveryCustodyV3{{m.Policy.OwnerID, m.Policy.CustodyRef, m.After.CustodyVersion, m.After.CustodySHA256}, {taker.Policy.OwnerID, taker.Policy.CustodyRef, terminal.CustodyVersion, terminal.CustodySHA256}}, "positions": lots, "feeRecipients": recipients,
 		"effects": []ownerFeeImageEffectV5{{EffectID: i.Reserve.EffectID, Kind: "reserve", OuterPlanSHA256: outer, ReceiptSHA256: reserve.OriginalSHA256}, {EffectID: effect.EffectID, Kind: "execute", Role: "MAKER", OuterPlanSHA256: outer, ReceiptSHA256: m.OriginalSHA256}, {EffectID: effect.EffectID, Kind: "execute", Role: "TAKER", OuterPlanSHA256: outer, ReceiptSHA256: taker.OriginalSHA256}, {EffectID: i.Remainder.EffectID, Kind: "cancel", OuterPlanSHA256: outer, ReceiptSHA256: cancel.OriginalSHA256}}, "feePostings": srcPost,
 		"outcomes": []ownerFeeImageOutcomeV5{{outer, ownerModeDigestV3(outRaw)}}, "outbox": []ownerFeeImageEventV5{{outer, feeReceiptFixtureDigestV1("event")}}}
+	if len(capture) == 1 {
+		capture[0](feeOrderedOpenFixturePartsV1{f.rawPlan, outRaw, feeRecoveryTestRawV5(t, witness), feeRecoveryTestRawV5(t, src), bRaw, currentSigner, originalLease})
+		return
+	}
+
 	pub, signer, _ := ed25519.GenerateKey(nil)
 	build := func(historical bool) (OwnerFeeRecoveryPinV5, []byte, []byte, []byte) {
 		w, s := feeRecoveryTestRawV5(t, witness), feeRecoveryTestRawV5(t, src)

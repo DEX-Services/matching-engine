@@ -33,6 +33,9 @@ func newFeeExitFixtureV5(t *testing.T, kind string) feeExitFixtureV5 {
 	return newFeeExitFixtureAtV5(t, kind, 100, 120)
 }
 func newFeeExitFixtureAtV5(t *testing.T, kind string, observed, expiry int64, prepin ...func(*AtomicV3ExitPlan)) feeExitFixtureV5 {
+	return newFeeExitFixtureAtWithCancelTermsV5(t, kind, observed, expiry, "", prepin...)
+}
+func newFeeExitFixtureAtWithCancelTermsV5(t *testing.T, kind string, observed, expiry int64, cancelTermsDigest string, prepin ...func(*AtomicV3ExitPlan)) feeExitFixtureV5 {
 	t.Helper()
 	f := newExitRecoveryFixtureAtV3(t, kind, observed, expiry)
 	i, e := DecodeAtomicV3ExitPlan(f.plan)
@@ -68,6 +71,9 @@ func newFeeExitFixtureAtV5(t *testing.T, kind string, observed, expiry int64, pr
 	var first, second OwnerFeeTermsV1
 	if i.Kind == "CANCEL" {
 		p.CancelOriginalTermsSHA256 = h
+		if cancelTermsDigest != "" {
+			p.CancelOriginalTermsSHA256 = cancelTermsDigest
+		}
 		p.CancelOpeningFeeRaw = 1000
 	} else {
 		first, second = feeExitTermsFixtureV1(i, i.First), feeExitTermsFixtureV1(i, *i.Second)
