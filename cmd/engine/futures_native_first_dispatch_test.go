@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -20,10 +21,12 @@ import (
 )
 
 type freshSyntheticBI2XPrestate struct {
-	raw     []byte
-	scope   futuresV2Scope
-	calls   int
-	blocked bool
+	raw             []byte
+	scope           futuresV2Scope
+	calls           int
+	blocked         bool
+	waitDeadline    time.Time
+	deadlineMatched bool
 }
 
 func (r *freshSyntheticBI2XPrestate) ReadBI2XNativePrestate(ctx context.Context, l wallet.BI2XAtomicRecoveryLeaseV1) ([]byte, error) {
@@ -32,6 +35,15 @@ func (r *freshSyntheticBI2XPrestate) ReadBI2XNativePrestate(ctx context.Context,
 	}
 	r.calls++
 	if r.blocked {
+		return nil, wallet.ErrUnknown
+	}
+	if !r.waitDeadline.IsZero() {
+		d, ok := ctx.Deadline()
+		r.deadlineMatched = ok && d.Equal(r.waitDeadline)
+		if !r.deadlineMatched {
+			return nil, wallet.ErrAuthority
+		}
+		<-ctx.Done()
 		return nil, wallet.ErrUnknown
 	}
 	return bytes.Clone(r.raw), nil
@@ -109,30 +121,67 @@ func TestNativeFirstDispatchBI2XJournalReopenChild(t *testing.T) {
 	}
 }
 
-// Test-only context that observes the actual local committed marker. It
-// deterministically cancels at the first context check AFTER fsync/readback,
-// not at a guessed delay or with a synthetic writer side effect.
-type fixtureV4CancelAfterPending struct {
-	context.Context
-	cancel  context.CancelFunc
-	journal *wallet.BI2XZeroAttemptJournalV4
-}
-
-func (c fixtureV4CancelAfterPending) Err() error {
-	plan, _, _, known := c.journal.ReadState()
-	if known && len(plan) > 0 {
-		c.cancel()
-	}
-	return c.Context.Err()
-}
 func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
-	t.Run("unknown_send_ack", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false) })
-	t.Run("canceled_after_fsync_before_send", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, true) })
+	t.Run("unknown_send_ack", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false, false, false, false) })
+	t.Run("canceled_after_fsync_before_send", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, true, false, false, false) })
+	t.Run("verified_recovered_mirror_requires_fresh_durable_gate", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false, true, false, false) })
+	t.Run("verified_mirror_canceled_after_durable_pending", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, true, true, false, false) })
+	t.Run("verified_mirror_expiry_during_protected_read", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false, true, true, false) })
+	t.Run("verified_mirror_tamper_after_fsync_before_return", func(t *testing.T) { runNativeFirstDispatchBI2XSameOriginalMark(t, false, true, false, true) })
+
 }
-func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending bool) {
+func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending, useMirror, mirrorExpiryDuringRead, tamperAfterPending bool) {
 	now := time.Now().UTC()
 	s := standardExecutionScope()
 	s.Symbol = "BI2X-BI2XUSD"
+	var mirror *standardBI2XRecoveredMirror
+	var priorPlan, priorBook, priorSource []byte
+	sourceSeq, bookSeq := int64(1), int64(1)
+	if useMirror {
+		// Actual prior synthetic signed recovery, two independently checked
+		// original-reader observations, then private mirror restoration.
+		prior, read, _ := bi2xRecoveryTestAttempt(t, false, false)
+		var err error
+		if mirrorExpiryDuringRead {
+			// Same existing synthetic independent recovery signer; shorter signed
+			// post-head horizon, not a fabricated mirror field or plan expiry.
+			var m wallet.BI2XAtomicRecoveryManifestV1
+			if err = json.Unmarshal(prior.manifest, &m); err != nil {
+				t.Fatal(err)
+			}
+			m.ExpiresUnix = time.Now().Unix() + 2
+			raw := v3RecoveryTestJSON(t, m)
+			seed := sha256.Sum256([]byte("isolated synthetic engine recovery fixture only"))
+			key := ed25519.NewKeyFromSeed(seed[:])
+			prior, err = newStandardBI2XRecoveryAttempt(prior.binding, prior.pin, prior.plan, raw, ed25519.Sign(key, append([]byte(wallet.BI2XAtomicRecoveryDomainV1), raw...)))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		mirror, err = prior.restoreCurrent(t.Context())
+		if err != nil || mirror == nil || read.calls != 2 {
+			t.Fatal("failed actual prior verified mirror fixture", err)
+		}
+		defer mirror.Close()
+		s = prior.binding.scope
+		priorPlan = bytes.Clone(prior.plan)
+		var img struct {
+			Book   string `json:"postBookBytes"`
+			Source string `json:"postSourceBytes"`
+		}
+		if e := json.Unmarshal(read.raw, &img); e != nil {
+			t.Fatal(e)
+		}
+		priorBook, err = base64.StdEncoding.DecodeString(img.Book)
+		if err != nil {
+			t.Fatal(err)
+		}
+		priorSource, err = base64.StdEncoding.DecodeString(img.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceSeq, bookSeq = mirror.signed.CurrentSourceSequence, mirror.signed.CurrentBookSequence
+	}
 	token := strings.Repeat("a", 43)
 	lease, e := wallet.NewBI2XAtomicRecoveryLeaseV1(s.Symbol, s.Writer, s.Epoch, token)
 	if e != nil {
@@ -140,6 +189,11 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	}
 	d := strings.Repeat("b", 64)
 	i := wallet.OwnerModeIntentV3{Version: 4, Symbol: s.Symbol, ReleaseRef: s.Release, ReleaseEpoch: 9, OwnerID: "fixture-owner", ClientID: "fixture-client", IntentRef: "fixture-intent", PolicyRef: "policy", PolicySHA256: d, CustodyRef: "custody", CustodyVersion: 1, CustodySHA256: d, Side: "LONG", OrderType: "LIMIT", TimeInForce: "GTC", MarginMode: "ISOLATED", QtyRaw: 5, Leverage: 10, LimitPriceRaw: 100, MaxPriceRaw: 100, PostOnly: true, NotBeforeUnix: now.Unix() - 1, ExpiresUnix: now.Unix() + 10}
+	if useMirror {
+		i.OwnerID, i.ClientID, i.IntentRef = "synthetic-owner", "distinct-fresh-client", "distinct-fresh-intent"
+		i.PolicyRef, i.PolicySHA256 = "fixture-policy", strings.Repeat("a", 64)
+		i.CustodyRef, i.CustodyVersion, i.CustodySHA256 = "fixture-custody", 2, strings.Repeat("b", 64)
+	}
 	i.OrderID = wallet.OwnerModeOrderIDV3(i.Symbol, i.ReleaseRef, i.OwnerID, i.ClientID)
 	ih, e := wallet.BI2XAtomicIntentDigestV1(i)
 	if e != nil {
@@ -152,14 +206,24 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	policyKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
 	readerKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
 	recKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
-	b := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "bookSequence": 1, "orders": []any{}})
+	b := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "bookSequence": bookSeq, "orders": []any{}})
+	if useMirror {
+		b = bytes.Clone(priorBook)
+	}
 	bh := v3RecoveryTestDigest(b)
-	src := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": 1, "bookSequence": 1, "bookSha256": bh, "custody": []any{map[string]any{"ownerId": i.OwnerID, "custodyRef": i.CustodyRef, "version": 1, "custodySha256": d}}, "positions": []any{}, "effects": []any{}, "outcomes": []any{}, "outbox": []any{}})
+	src := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": sourceSeq, "bookSequence": bookSeq, "bookSha256": bh, "custody": []any{map[string]any{"ownerId": i.OwnerID, "custodyRef": i.CustodyRef, "version": 1, "custodySha256": d}}, "positions": []any{}, "effects": []any{}, "outcomes": []any{}, "outbox": []any{}})
+	if useMirror {
+		src = bytes.Clone(priorSource)
+	}
 	sh := v3RecoveryTestDigest(src)
-	pin := wallet.NativePlanPrestatePinV1{Version: 4, Lane: wallet.BI2XAtomicCustodyLaneV1, ReleaseRef: s.Release, ReleaseEpoch: 9, Symbol: s.Symbol, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: 1, BookSequence: 1, SourceSHA256: sh, BookSHA256: bh, LeaseSHA256: v3RecoveryTestDigest([]byte(token)), CheckpointSignerRef: "fixture-checkpoint", CheckpointSigner: cpKey.Public().(ed25519.PublicKey), ExpiresUnix: now.Unix() + 10}
-	cp := v3RecoveryTestJSON(t, wallet.NativePlanCheckpointV1{Version: 4, CustodyLane: wallet.BI2XAtomicCustodyLaneV1, CheckpointRef: s.Checkpoint, ReleaseRef: s.Release, ReleaseEpoch: 9, Symbol: s.Symbol, WriterID: s.Writer, WriterGeneration: s.Epoch, SourceSequence: 1, BookSequence: 1, SourceSHA256: sh, BookSHA256: bh, ObservedUnix: now.Unix() - 1, ExpiresUnix: now.Unix() + 8})
-	rawReader := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": 1, "bookSequence": 1, "sourceSha256": sh, "bookSha256": bh, "sourceBytes": base64.StdEncoding.EncodeToString(src), "bookBytes": base64.StdEncoding.EncodeToString(b)})
-	mark := wallet.BI2XAtomicNativeMarkV1{Version: 1, CustodyLane: wallet.BI2XAtomicCustodyLaneV1, Symbol: s.Symbol, Asset: "BI2X", Quote: "BI2XUSD", RedisKey: "v2mark:BI2X", Source: "bitdxfeed:BI2X", HostRef: "fixture-host", ReleaseRef: s.Release, ReleaseEpoch: 9, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: 1, BookSequence: 1, SourceHeadSHA256: sh, BookHeadSHA256: bh, PriceRaw: 100, OriginalTimestampMillis: now.Add(-100 * time.Millisecond).UnixMilli(), ReadAtMillis: now.Add(-50 * time.Millisecond).UnixMilli(), ExpiresMillis: now.Add(3 * time.Second).UnixMilli(), RawFrameSHA256: d, ReaderPolicySHA256: d, ReaderLeaseGeneration: 1, ReaderLeaseStartMillis: now.Add(-time.Second).UnixMilli(), ReaderLeaseEndMillis: now.Add(10 * time.Second).UnixMilli(), MarkSignerRef: "fixture-mark"}
+	if useMirror && (sh != mirror.signed.CurrentSourceSHA256 || bh != mirror.signed.CurrentBookSHA256) {
+		t.Fatal("fresh source is not the actual verified prior post-head")
+	}
+
+	pin := wallet.NativePlanPrestatePinV1{Version: 4, Lane: wallet.BI2XAtomicCustodyLaneV1, ReleaseRef: s.Release, ReleaseEpoch: 9, Symbol: s.Symbol, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: sourceSeq, BookSequence: bookSeq, SourceSHA256: sh, BookSHA256: bh, LeaseSHA256: v3RecoveryTestDigest([]byte(token)), CheckpointSignerRef: "fixture-checkpoint", CheckpointSigner: cpKey.Public().(ed25519.PublicKey), ExpiresUnix: now.Unix() + 10}
+	cp := v3RecoveryTestJSON(t, wallet.NativePlanCheckpointV1{Version: 4, CustodyLane: wallet.BI2XAtomicCustodyLaneV1, CheckpointRef: s.Checkpoint, ReleaseRef: s.Release, ReleaseEpoch: 9, Symbol: s.Symbol, WriterID: s.Writer, WriterGeneration: s.Epoch, SourceSequence: sourceSeq, BookSequence: bookSeq, SourceSHA256: sh, BookSHA256: bh, ObservedUnix: now.Unix() - 1, ExpiresUnix: now.Unix() + 8})
+	rawReader := v3RecoveryTestJSON(t, map[string]any{"version": 4, "custodyLane": wallet.BI2XAtomicCustodyLaneV1, "releaseRef": s.Release, "releaseEpoch": 9, "symbol": s.Symbol, "writerId": s.Writer, "writerGeneration": s.Epoch, "sourceSequence": sourceSeq, "bookSequence": bookSeq, "sourceSha256": sh, "bookSha256": bh, "sourceBytes": base64.StdEncoding.EncodeToString(src), "bookBytes": base64.StdEncoding.EncodeToString(b)})
+	mark := wallet.BI2XAtomicNativeMarkV1{Version: 1, CustodyLane: wallet.BI2XAtomicCustodyLaneV1, Symbol: s.Symbol, Asset: "BI2X", Quote: "BI2XUSD", RedisKey: "v2mark:BI2X", Source: "bitdxfeed:BI2X", HostRef: "fixture-host", ReleaseRef: s.Release, ReleaseEpoch: 9, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: sourceSeq, BookSequence: bookSeq, SourceHeadSHA256: sh, BookHeadSHA256: bh, PriceRaw: 100, OriginalTimestampMillis: now.Add(-100 * time.Millisecond).UnixMilli(), ReadAtMillis: now.Add(-50 * time.Millisecond).UnixMilli(), ExpiresMillis: now.Add(3 * time.Second).UnixMilli(), RawFrameSHA256: d, ReaderPolicySHA256: d, ReaderLeaseGeneration: 1, ReaderLeaseStartMillis: now.Add(-time.Second).UnixMilli(), ReaderLeaseEndMillis: now.Add(10 * time.Second).UnixMilli(), MarkSignerRef: "fixture-mark"}
 	markRaw, e := wallet.BI2XAtomicMarkSignBytesV1(mark)
 	if e != nil {
 		t.Fatal(e)
@@ -187,7 +251,11 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	}
 	exactLease := readerLeaseFixture(readerKey, mark.ReaderLeaseGeneration)
 	ob := &standardBI2XAtomicObservation{pin: standardBI2XAtomicObservationPin{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, MarkSignerRef: mark.MarkSignerRef, MarkSigner: markKey.Public().(ed25519.PublicKey)}, observation: wallet.BI2XStandingObservationV1{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, ReaderLeaseGeneration: mark.ReaderLeaseGeneration, ReaderLeaseStartMillis: mark.ReaderLeaseStartMillis, ReaderLeaseEndMillis: mark.ReaderLeaseEndMillis, PriceRaw: mark.PriceRaw, SourceTimestampMillis: mark.OriginalTimestampMillis, ReadAtMillis: mark.ReadAtMillis, RawFrameSHA256: mark.RawFrameSHA256}, readerLease: exactLease}
-	grant := v3RecoveryTestJSON(t, wallet.NativePlanPreparationV1{Version: 1, Lane: pin.Lane, GrantRef: "grant", SignerRef: "prep", Intent: i, IntentSHA256: ih, PlanRef: "plan", ApprovalRef: "approval", ApprovalSHA256: d, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: 1, BookSequence: 1, SourceSHA256: sh, BookSHA256: bh, LeaseSHA256: pin.LeaseSHA256, ReserveEffectID: "reserve", Fills: []wallet.NativePlanFillAllocationV1{}, MarkSHA256: v3RecoveryTestDigest(markRaw), ObservedUnix: now.Unix(), ExpiresUnix: now.Unix() + 2})
+	grantExpiry := now.Unix() + 2
+	if mirrorExpiryDuringRead {
+		grantExpiry = now.Unix() + 3
+	}
+	grant := v3RecoveryTestJSON(t, wallet.NativePlanPreparationV1{Version: 1, Lane: pin.Lane, GrantRef: "grant", SignerRef: "prep", Intent: i, IntentSHA256: ih, PlanRef: "plan", ApprovalRef: "approval", ApprovalSHA256: d, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: sourceSeq, BookSequence: bookSeq, SourceSHA256: sh, BookSHA256: bh, LeaseSHA256: pin.LeaseSHA256, ReserveEffectID: "reserve", Fills: []wallet.NativePlanFillAllocationV1{}, MarkSHA256: v3RecoveryTestDigest(markRaw), ObservedUnix: now.Unix(), ExpiresUnix: grantExpiry})
 	in := standardNativePlanPreparationInput{checkpoint: cp, checkpointSignature: ed25519.Sign(cpKey, append([]byte(wallet.BI2XAtomicCheckpointDomainV1), cp...)), grant: grant, grantSignature: ed25519.Sign(prepKey, append([]byte(wallet.NativePlanPreparationDomainV1), grant...)), preparationPin: wallet.NativePlanPreparationPinV1{SignerRef: "prep", GrantRef: "grant", IntentSHA256: ih, Signer: prepKey.Public().(ed25519.PublicKey)}, mark: &markProof, observation: ob}
 	reader := &freshSyntheticBI2XPrestate{raw: rawReader, scope: s}
 	bnd, e := bindBI2XNativePrestate(s, 9, pin, lease, reader)
@@ -248,13 +316,54 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 		return wallet.AtomicBI2XV4SubmittedOriginal{}, wallet.ErrUnknown
 	}
 	req := wallet.AtomicBI2XV4OpenRequest{Symbol: s.Symbol, Plan: plan, OwnerSignature: ed25519.Sign(ownerKey, append([]byte(wallet.BI2XAtomicOwnerDomainV1), plan...)), PolicySignature: ed25519.Sign(policyKey, append([]byte(wallet.BI2XAtomicPolicyDomainV1), plan...)), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, Makers: []wallet.AtomicBI2XV4MakerSignature{}}
+	transport, e := newStandardBI2XProtectedTransport(s, 9, lease, c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	attempt := func(ctx context.Context) (*standardFreshNativePending, error) {
+		if useMirror {
+			return transport.submitOpen(ctx, mirror, ob, req, gate, in)
+		}
+		return gate.submitBI2X(ctx, in, req)
+	}
+	if useMirror {
+		if x, err := transport.submitOpen(t.Context(), mirror, ob, req, nil, in); err == nil || x != nil || ob.used || mirror.ref == nil {
+			t.Fatal("historical mirror alone authorized native send")
+		}
+		actualScope := gate.binding.scope
+		gate.binding.scope.Checkpoint = "foreign-checkpoint"
+		if x, err := transport.submitOpen(t.Context(), mirror, ob, req, gate, in); err == nil || x != nil || ob.used || gate.used || calls != 0 || mirror.ref == nil {
+			t.Fatal("wrong fresh durable scope authorized mirror")
+		}
+		gate.binding.scope = actualScope
+		old := req
+		old.Plan = priorPlan
+		old.OwnerSignature = ed25519.Sign(ownerKey, append([]byte(wallet.BI2XAtomicOwnerDomainV1), priorPlan...))
+		old.PolicySignature = ed25519.Sign(policyKey, append([]byte(wallet.BI2XAtomicPolicyDomainV1), priorPlan...))
+		if x, err := transport.submitOpen(t.Context(), mirror, ob, old, gate, in); err == nil || x != nil || ob.used || gate.used || calls != 0 || mirror.ref == nil {
+			t.Fatal("original old plan promoted as fresh write")
+		}
+	}
+
+	if mirrorExpiryDuringRead {
+		reader.calls = 0
+		reader.waitDeadline = time.Unix(mirror.signed.ExpiresUnix, 0)
+		x, err := attempt(t.Context())
+		if err == nil || x != nil || !reader.deadlineMatched || reader.calls != 1 || gate.used || ob.used || calls != 0 {
+			t.Fatal("signed prior mirror horizon did not fence actual fresh read", err, reader.deadlineMatched, reader.calls)
+		}
+		if p, _, h, ok := journal.ReadState(); !ok || p != nil || h != external.ExpectedContentsSHA256 {
+			t.Fatal("expired mirror wrote pending or sent")
+		}
+		return
+	}
 	for _, badLease := range [][]byte{
 		readerLeaseFixture(recKey, mark.ReaderLeaseGeneration),      // valid but wrong independent issuer
 		readerLeaseFixture(readerKey, mark.ReaderLeaseGeneration+1), // valid issuer, wrong captured generation
 	} {
 		ob.readerLease = badLease
 		reader.calls = 0
-		refused, e := gate.submitBI2X(t.Context(), in, req)
+		refused, e := attempt(t.Context())
 		if e == nil || refused != nil || ob.used || gate.used || gate.pending != nil || calls != 0 || reader.calls != 2 {
 			t.Fatal("unauthorized standing reader lease consumed observation or attempt", e, ob.used, gate.used, calls, reader.calls)
 		}
@@ -265,7 +374,7 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	// marker, consume the sample or invoke the native sender.
 	reader.blocked = true
 	reader.calls = 0
-	if x, err := gate.submitBI2X(t.Context(), in, req); err == nil || x != nil || ob.used || gate.used || calls != 0 || reader.calls != 1 {
+	if x, err := attempt(t.Context()); err == nil || x != nil || ob.used || gate.used || calls != 0 || reader.calls != 1 {
 		t.Fatal("withheld V4 source reached send", err)
 	}
 	if p, _, h, ok := journal.ReadState(); !ok || p != nil || h != external.ExpectedContentsSHA256 {
@@ -278,15 +387,80 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	if cancelAfterPending {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		dispatchCtx = fixtureV4CancelAfterPending{ctx, cancel, journal}
+		dispatchCtx = ctx
 		expectedSends = 0
+		gate.afterZeroPending = func() {
+			if plan, _, _, ok := journal.ReadState(); !ok || len(plan) == 0 {
+				t.Fatal("interruption hook fired before actual fsynced marker")
+			}
+			cancel()
+		}
 	}
-	pending, e := gate.submitBI2X(dispatchCtx, in, req)
+	if tamperAfterPending {
+		gate.afterZeroPending = func() {
+			// Corrupt only the explicitly synthetic fixture file after actual
+			// concrete fsync/readback and before the native sender can be called.
+			if plan, _, _, ok := journal.ReadState(); !ok || len(plan) == 0 {
+				t.Fatal("tamper before actual fsynced marker")
+			}
+			file, err := os.OpenFile(filepath.Join(external.Directory, wallet.BI2XZeroAttemptJournalNameV4), os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = file.Write([]byte("X")); err != nil {
+				file.Close()
+				t.Fatal(err)
+			}
+			if err = file.Sync(); err != nil {
+				file.Close()
+				t.Fatal(err)
+			}
+			file.Close()
+		}
+		x, err := attempt(dispatchCtx)
+		if err != wallet.ErrUnknown || x != nil || !gate.used || calls != 0 || mirror.ref != nil {
+			t.Fatal("tampered durable file exposed a pending identity or write", err, calls)
+		}
+		if _, _, _, ok := journal.ReadState(); ok {
+			t.Fatal("tamper normalized or repaired")
+		}
+		if x, err = gate.submitBI2X(t.Context(), in, req); err != wallet.ErrUnknown || x != nil || calls != 0 || reader.calls != 2 {
+			t.Fatal("tampered pending re-exposed or retried", err)
+		}
+		return
+	}
+	pending, e := attempt(dispatchCtx)
 	if e != wallet.ErrUnknown || pending == nil || pending.digest != v3RecoveryTestDigest(plan) || ob.used == cancelAfterPending || calls != expectedSends || reader.calls != 2 {
 		t.Fatal("current durable first-dispatch or fsync-before-send cancellation", e, calls, reader.calls, ob.used)
 	}
+	if useMirror {
+		if mirror.ref != nil {
+			t.Fatal("old private mirror remained writable after durable pending")
+		}
+		if x, e := attempt(t.Context()); e == nil || x != nil || calls != expectedSends {
+			t.Fatal("retired mirror allowed another write")
+		}
+	}
 	if _, e = gate.submitBI2X(t.Context(), in, req); e != wallet.ErrUnknown || calls != expectedSends || reader.calls != 2 {
 		t.Fatal("same mark or unknown plan retried")
+	}
+	// A different independently owner/policy-authenticated plan on the
+	// same current head must not be returned the retained pending original.
+	alternate, err := wallet.DecodeBI2XAtomicPlanV1(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate.Plan.PlanRef = "different-authentic-v4-plan"
+	different, err := wallet.EncodeBI2XAtomicPlanV1(alternate)
+	if err != nil || bytes.Equal(different, plan) {
+		t.Fatal("invalid distinct plan fixture", err)
+	}
+	other := req
+	other.Plan = different
+	other.OwnerSignature = ed25519.Sign(ownerKey, append([]byte(wallet.BI2XAtomicOwnerDomainV1), different...))
+	other.PolicySignature = ed25519.Sign(policyKey, append([]byte(wallet.BI2XAtomicPolicyDomainV1), different...))
+	if x, err := gate.submitBI2X(t.Context(), in, other); err != wallet.ErrUnknown || x != nil || calls != expectedSends || reader.calls != 2 {
+		t.Fatal("unrelated independently authenticated plan exposed pending", err)
 	}
 	// Close the actual file and recreate the gate from an independently
 	// retained expected appended digest, not a caller-supplied receipt.
@@ -356,10 +530,6 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	if err != nil || recoveryOnly.digest != again.digest || !bytes.Equal(recoveryOnly.plan, plan) {
 		t.Fatal("read-only recovery closure missing", err)
 	}
-	transport, err := newStandardBI2XProtectedTransport(s, 9, lease, c)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err = recoveryOnly.recoverBI2X(t.Context(), transport, wallet.AtomicBI2XV4ObservationRequest{Symbol: s.Symbol, Plan: bytes.Clone(plan)}); err == nil {
 		t.Fatal("missing independent current recovery checkpoint accepted")
 	}
@@ -390,9 +560,10 @@ func runNativeFirstDispatchBI2XSameOriginalMark(t *testing.T, cancelAfterPending
 	if _, err = recoveryOnly.recoverBI2X(t.Context(), transport, wallet.AtomicBI2XV4ObservationRequest{Symbol: s.Symbol, Plan: bytes.Clone(plan)}); err != wallet.ErrUnknown {
 		t.Fatal("tampered pending allowed a native recovery request")
 	}
-	if _, err = cold.submitBI2X(t.Context(), in, req); err != wallet.ErrUnknown {
-		t.Fatal("tampered pending allowed a fresh send")
+	if x, err := cold.submitBI2X(t.Context(), in, req); err != wallet.ErrUnknown || x != nil {
+		t.Fatal("tampered pending allowed a fresh send or exposed original identity")
 	}
+
 }
 
 func TestNativeFirstDispatchExactMakerApproval(t *testing.T) {

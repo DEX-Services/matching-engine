@@ -144,6 +144,10 @@ type standardFreshNativeOpening struct {
 	// acknowledgement tests without a listener or fabricated authority.
 	stockSend func(context.Context, wallet.Lease, wallet.AtomicV3OpenRequest) (wallet.AtomicV3SubmittedOriginal, error)
 	bi2xSend  func(context.Context, wallet.BI2XAtomicRecoveryLeaseV1, wallet.AtomicBI2XV4OpenRequest, wallet.BI2XStandingObservationV1) (wallet.AtomicBI2XV4SubmittedOriginal, error)
+	// Observation-only synthetic interruption seam. The concrete journal
+	// has already fsynced/latching happened; no proof or send permit can
+	// be returned here. Protected constructors always leave it nil.
+	afterZeroPending func()
 
 	pending *standardFreshNativePending
 }
@@ -286,6 +290,20 @@ func cloneFreshPending(p *standardFreshNativePending) *standardFreshNativePendin
 	q.plan = bytes.Clone(p.plan)
 	return &q
 }
+
+// A previously latched V4 identity remains exposable only while the
+// exact physical retained file still verifies. Unavailable/tampered bytes
+// do not clear the latch or create a new send.
+func verifiedFreshBI2XPendingIdentity(p *standardFreshNativePending) *standardFreshNativePending {
+	if p == nil || p.version != 4 || p.bi2xJournal == nil || len(p.plan) == 0 || p.digest != standardV2PreflightDigest(p.plan) {
+		return nil
+	}
+	plan, digest, contents, known := p.bi2xJournal.ReadState()
+	if !known || !bytes.Equal(plan, p.plan) || digest != p.digest || contents != p.bi2xContentsSHA {
+		return nil
+	}
+	return cloneFreshPending(p)
+}
 func (g *standardFreshNativeOpening) beginAttemptLocked(plan []byte, version int) bool {
 	if g.used || len(plan) == 0 {
 		return false
@@ -402,7 +420,10 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.used {
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		if g.pending != nil && g.pending.version == 4 && bytes.Equal(g.pending.plan, q.Plan) && g.pending.digest == standardV2PreflightDigest(q.Plan) {
+			return verifiedFreshBI2XPendingIdentity(g.pending), wallet.ErrUnknown
+		}
+		return nil, wallet.ErrUnknown
 	}
 	// Native V4 source-image reader refuses persistent V8 enrollment;
 	// no V8 source, cached replay, or alternate partition is used here.
@@ -442,11 +463,14 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 		}
 		g.pending.bi2xJournal = g.bi2xJournal
 		g.pending.bi2xContentsSHA = contents
+		if g.afterZeroPending != nil {
+			g.afterZeroPending()
+		}
 		return nil
 	})
 	if e != nil {
 		if g.used {
-			return cloneFreshPending(g.pending), wallet.ErrUnknown
+			return verifiedFreshBI2XPendingIdentity(g.pending), wallet.ErrUnknown
 		}
 		return nil, e
 	}
@@ -455,8 +479,11 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 		return nil, wallet.ErrUnknown
 	}
 	durable, digest, contents, known := g.bi2xJournal.ReadState()
-	if !known || !bytes.Equal(durable, q.Plan) || digest != g.pending.digest || contents != g.pending.bi2xContentsSHA || ctx.Err() != nil {
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+	if !known || !bytes.Equal(durable, q.Plan) || digest != g.pending.digest || contents != g.pending.bi2xContentsSHA {
+		return nil, wallet.ErrUnknown
+	}
+	if ctx.Err() != nil {
+		return verifiedFreshBI2XPendingIdentity(g.pending), wallet.ErrUnknown
 	}
 	expiry := time.Unix(min(p.ExpiresUnix, g.binding.pin.ExpiresUnix), 0)
 	if m := time.UnixMilli(marked.Mark.ExpiresMillis); m.Before(expiry) {
@@ -466,7 +493,7 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	defer stop()
 	sent, _ := g.bi2xSend(bound, g.bi2xLease, q, sample)
 	g.pending.bi2x = sent
-	return cloneFreshPending(g.pending), wallet.ErrUnknown
+	return verifiedFreshBI2XPendingIdentity(g.pending), wallet.ErrUnknown
 }
 
 // Independently supplied current POST checkpoint/binding can resolve this

@@ -105,8 +105,13 @@ type standardBI2XPendingNativeOpening struct {
 	submitted wallet.AtomicBI2XV4SubmittedOriginal
 }
 
-func (b *standardBI2XProtectedTransport) submitOpen(ctx context.Context, mirror *standardBI2XRecoveredMirror, observation *standardBI2XAtomicObservation, r wallet.AtomicBI2XV4OpenRequest) (*standardBI2XPendingNativeOpening, error) {
-	if !b.valid() || ctx == nil || ctx.Err() != nil || mirror == nil || observation == nil || len(r.Plan) == 0 || len(r.Plan) > 128<<10 || r.ReaderLeaseBytes != nil {
+// A previously recovered private mirror is evidence of the old/current
+// readback, not a fresh dispatch authorization. Every new V4 opening via
+// this path must use the SAME concrete protected consumer and independently
+// pre-provisioned durable fresh gate. Never derive a new order from history.
+func (b *standardBI2XProtectedTransport) submitOpen(ctx context.Context, mirror *standardBI2XRecoveredMirror, observation *standardBI2XAtomicObservation, r wallet.AtomicBI2XV4OpenRequest, gate *standardFreshNativeOpening, fresh standardNativePlanPreparationInput) (*standardFreshNativePending, error) {
+	if !b.valid() || ctx == nil || ctx.Err() != nil || mirror == nil || observation == nil || gate == nil || gate.bi2xJournal == nil || gate.bi2x != b.client || gate.bi2xLease != b.lease ||
+		gate.binding.scope != b.scope || gate.binding.epoch != b.releaseEpoch || fresh.observation != observation || len(r.Plan) == 0 || len(r.Plan) > 128<<10 || r.ReaderLeaseBytes != nil {
 		return nil, errV2LaneAuthority
 	}
 	if r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
@@ -134,27 +139,37 @@ func (b *standardBI2XProtectedTransport) submitOpen(ctx context.Context, mirror 
 	mirror.mu.Lock()
 	defer mirror.mu.Unlock()
 	s := mirror.signed
-	if mirror.ref == nil || len(mirror.original) == 0 || !b.headMatches(s) || p.SourceHeadSHA256 != s.CurrentSourceSHA256 || p.BookHeadSHA256 != s.CurrentBookSHA256 || p.CheckpointSequence != s.CurrentSourceSequence || p.BookSequence != s.CurrentBookSequence || checkBI2XAtomicOpeningMirror(mirror.ref, b.scope, b.releaseEpoch, marked, time.Now().Unix()) != nil || ctx.Err() != nil || !b.headMatches(s) {
+	fp := gate.binding.pin
+	if mirror.ref == nil || len(mirror.original) == 0 || standardV2PreflightDigest(mirror.original) != s.OutcomeSHA256 || !validStandardV2Digest(s.PlanSHA256) || standardV2PreflightDigest(r.Plan) == s.PlanSHA256 || !b.headMatches(s) ||
+		p.SourceHeadSHA256 != s.CurrentSourceSHA256 || p.BookHeadSHA256 != s.CurrentBookSHA256 || p.CheckpointSequence != s.CurrentSourceSequence || p.BookSequence != s.CurrentBookSequence ||
+		fp.Version != 4 || fp.Lane != wallet.BI2XAtomicCustodyLaneV1 || fp.CheckpointRef != s.CurrentCheckpointRef || fp.SourceSequence != s.CurrentSourceSequence || fp.BookSequence != s.CurrentBookSequence ||
+		fp.SourceSHA256 != s.CurrentSourceSHA256 || fp.BookSHA256 != s.CurrentBookSHA256 ||
+		checkBI2XAtomicOpeningMirror(mirror.ref, b.scope, b.releaseEpoch, marked, time.Now().Unix()) != nil || ctx.Err() != nil || !b.headMatches(s) {
 		return nil, errV2LaneAuthority
 	}
-	leaseProof, sample, e := observation.claimMarkedPlan(ctx, marked, func(raw []byte, sample wallet.BI2XStandingObservationV1) error {
-		check := r
-		check.ReaderLeaseBytes = raw
-		return b.client.CheckOpenOriginal(ctx, b.lease, check, sample)
-	})
-	if e != nil {
-		return nil, e
+	// The existing fresh gate now verifies final signatures, actual two
+	// protected V4 prestate reads (native excludes persistent V8), exact
+	// observed mark/issuer, then fsyncs the pending marker before one send.
+	// The independently signed mirror's CURRENT freshness horizon applies
+	// through both actual native reads, journal fsync and potential send.
+	// Expiry after a durable claim holds the original without a send.
+	bounded, finish := context.WithDeadline(ctx, time.Unix(s.ExpiresUnix, 0))
+	defer finish()
+	pending, e := gate.submitBI2X(bounded, fresh, r)
+	gate.mu.Lock()
+	held := gate.used
+	gate.mu.Unlock()
+	if held {
+		// Even physical-write ambiguity or cancellation after fsync is a hold,
+		// never a reason to keep the old mirror available for another dispatch.
+		mirror.ref.Stop()
+		mirror.ref = nil
+		if pending == nil || pending.version != 4 || pending.bi2xJournal != gate.bi2xJournal || !bytes.Equal(pending.plan, r.Plan) || pending.digest != standardV2PreflightDigest(r.Plan) {
+			return nil, wallet.ErrUnknown
+		}
+		return verifiedFreshBI2XPendingIdentity(pending), wallet.ErrUnknown
 	}
-	r.ReaderLeaseBytes = leaseProof
-	bound, stop := context.WithDeadline(ctx, time.Unix(s.ExpiresUnix, 0))
-	defer stop()
-	submitted, e := b.client.SubmitOpenOriginal(bound, b.lease, r, sample)
-	if submitted.PlanSHA256() == "" {
-		return nil, e
-	}
-	mirror.ref.Stop()
-	mirror.ref = nil
-	return &standardBI2XPendingNativeOpening{bytes.Clone(r.Plan), submitted}, wallet.ErrUnknown
+	return nil, e
 }
 func (b *standardBI2XProtectedTransport) openRecovery(ctx context.Context, r wallet.AtomicBI2XV4ObservationRequest, pending *standardBI2XPendingNativeOpening) (*standardBI2XRecoveryAttempt, error) {
 	if !b.valid() || ctx == nil || ctx.Err() != nil || len(r.Plan) == 0 || len(r.Plan) > 128<<10 {
