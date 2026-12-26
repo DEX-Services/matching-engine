@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"github.com/dex/matching-engine/internal/fixedpoint"
 	wallet "github.com/dex/matching-engine/internal/futuresv2wallet"
 	"github.com/dex/matching-engine/internal/matching"
@@ -108,7 +109,23 @@ func (b *standardBI2XProtectedTransport) submitOpen(ctx context.Context, mirror 
 	if !b.valid() || ctx == nil || ctx.Err() != nil || mirror == nil || observation == nil || len(r.Plan) == 0 || len(r.Plan) > 128<<10 || r.ReaderLeaseBytes != nil {
 		return nil, errV2LaneAuthority
 	}
-	r.Plan = bytes.Clone(r.Plan)
+	if r.Makers == nil || !freshOpeningWireBounds(r.Plan, r.OwnerSignature, r.PolicySignature, r.CheckpointManifest, r.CheckpointSignature, len(r.Makers)) {
+		return nil, errV2LaneAuthority
+	}
+	for _, m := range r.Makers {
+		if len(m.Signature) != 64 || !v2DispatchID.MatchString(m.EffectID) {
+			return nil, errV2LaneAuthority
+		}
+	}
+	body, e := json.Marshal(r)
+	if e != nil || len(body) > 256<<10 {
+		return nil, errV2LaneAuthority
+	}
+	var own wallet.AtomicBI2XV4OpenRequest
+	if json.Unmarshal(body, &own) != nil {
+		return nil, errV2LaneAuthority
+	}
+	r = own
 	marked, e := wallet.DecodeBI2XAtomicPlanV1(r.Plan)
 	if e != nil {
 		return nil, errV2LaneAuthority
@@ -120,14 +137,18 @@ func (b *standardBI2XProtectedTransport) submitOpen(ctx context.Context, mirror 
 	if mirror.ref == nil || len(mirror.original) == 0 || !b.headMatches(s) || p.SourceHeadSHA256 != s.CurrentSourceSHA256 || p.BookHeadSHA256 != s.CurrentBookSHA256 || p.CheckpointSequence != s.CurrentSourceSequence || p.BookSequence != s.CurrentBookSequence || checkBI2XAtomicOpeningMirror(mirror.ref, b.scope, b.releaseEpoch, marked, time.Now().Unix()) != nil || ctx.Err() != nil || !b.headMatches(s) {
 		return nil, errV2LaneAuthority
 	}
-	leaseProof, e := observation.claimMarkedPlan(marked)
+	leaseProof, sample, e := observation.claimMarkedPlan(ctx, marked, func(raw []byte, sample wallet.BI2XStandingObservationV1) error {
+		check := r
+		check.ReaderLeaseBytes = raw
+		return b.client.CheckOpenOriginal(ctx, b.lease, check, sample)
+	})
 	if e != nil {
 		return nil, e
 	}
 	r.ReaderLeaseBytes = leaseProof
 	bound, stop := context.WithDeadline(ctx, time.Unix(s.ExpiresUnix, 0))
 	defer stop()
-	submitted, e := b.client.SubmitOpenOriginal(bound, b.lease, r, observation.observation)
+	submitted, e := b.client.SubmitOpenOriginal(bound, b.lease, r, sample)
 	if submitted.PlanSHA256() == "" {
 		return nil, e
 	}

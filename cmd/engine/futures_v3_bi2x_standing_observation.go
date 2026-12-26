@@ -70,17 +70,26 @@ func (o *standardBI2XAtomicObservation) verifyMarkedPlan(p wallet.BI2XAtomicPlan
 
 // Only one native dispatch may claim this exact protected observation.
 // No retry or replacement sample after an ambiguous native submission.
-func (o *standardBI2XAtomicObservation) claimMarkedPlan(p wallet.BI2XAtomicPlanV1) ([]byte, error) {
-	if o == nil {
-		return nil, errV2LaneAuthority
+func (o *standardBI2XAtomicObservation) claimMarkedPlan(ctx context.Context, p wallet.BI2XAtomicPlanV1, verify func([]byte, wallet.BI2XStandingObservationV1) error) ([]byte, wallet.BI2XStandingObservationV1, error) {
+	var zero wallet.BI2XStandingObservationV1
+	if o == nil || verify == nil || ctx == nil || ctx.Err() != nil {
+		return nil, zero, errV2LaneAuthority
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.used || len(o.readerLease) == 0 || len(o.readerLease) > 8192 || o.verifyMarkedPlan(p) != nil {
-		return nil, errV2LaneAuthority
+		return nil, zero, errV2LaneAuthority
+	}
+	// Exact captured sample and lease are held under the same one-use lock
+	// while the actual transport validates its configured issuer/proof.
+	// Invalid authorization never consumes the mark or creates an attempt.
+	lease := bytes.Clone(o.readerLease)
+	sample := o.observation
+	if verify(lease, sample) != nil || ctx.Err() != nil {
+		return nil, zero, errV2LaneAuthority
 	}
 	o.used = true
-	return bytes.Clone(o.readerLease), nil
+	return lease, sample, nil
 }
 
 // A price-sensitive BI2X native close can claim the SAME actual one-use

@@ -198,8 +198,22 @@ func (v AtomicBI2XV4SubmittedOriginal) matches(planSHA string, raw []byte) bool 
 // The supplying engine must bind observation to its actual single protected
 // standing reader's one-use capture. This structure/signature verification
 // is not itself proof of observation provenance or native authorization.
-func (c *AtomicBI2XV4Client) SubmitOpenOriginal(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, r AtomicBI2XV4OpenRequest, observation BI2XStandingObservationV1) (AtomicBI2XV4SubmittedOriginal, error) {
-	var zero AtomicBI2XV4SubmittedOriginal
+type checkedBI2XV4OpenOriginal struct {
+	body    []byte
+	marked  BI2XAtomicPlanV1
+	planSHA string
+}
+
+// CheckOpenOriginal validates the actual configured wallet checkpoint,
+// independent mark and original reader-issuer envelope before an engine
+// consumes its captured one-use observation. This is not a native permit,
+// a signer, a network request or proof of a committed effect.
+func (c *AtomicBI2XV4Client) CheckOpenOriginal(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, r AtomicBI2XV4OpenRequest, observation BI2XStandingObservationV1) error {
+	_, e := c.checkOpenOriginal(ctx, l, r, observation)
+	return e
+}
+func (c *AtomicBI2XV4Client) checkOpenOriginal(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, r AtomicBI2XV4OpenRequest, observation BI2XStandingObservationV1) (checkedBI2XV4OpenOriginal, error) {
+	var zero checkedBI2XV4OpenOriginal
 	if !c.bound(l) || ctx == nil || ctx.Err() != nil || r.Symbol != bi2xAtomicSymbol || len(r.Plan) == 0 || len(r.Plan) > ownerModeMaxPlanBytesV3 || len(r.OwnerSignature) != 64 || len(r.PolicySignature) != 64 || len(r.CheckpointManifest) == 0 || len(r.CheckpointManifest) > 8192 || len(r.CheckpointSignature) != 64 || len(r.ReaderLeaseBytes) == 0 || len(r.ReaderLeaseBytes) > 8192 || r.Makers == nil || len(r.Makers) > 64 {
 		return zero, ErrAuthority
 	}
@@ -228,7 +242,20 @@ func (c *AtomicBI2XV4Client) SubmitOpenOriginal(ctx context.Context, l BI2XAtomi
 			return zero, ErrAuthority
 		}
 	}
-	v := AtomicBI2XV4SubmittedOriginal{planSHA: ownerModeDigestV3(q.Plan)}
+	if ctx.Err() != nil {
+		return zero, ErrAuthority
+	}
+	return checkedBI2XV4OpenOriginal{body, marked, ownerModeDigestV3(q.Plan)}, nil
+}
+func (c *AtomicBI2XV4Client) SubmitOpenOriginal(ctx context.Context, l BI2XAtomicRecoveryLeaseV1, r AtomicBI2XV4OpenRequest, observation BI2XStandingObservationV1) (AtomicBI2XV4SubmittedOriginal, error) {
+	checked, e := c.checkOpenOriginal(ctx, l, r, observation)
+	if e != nil {
+		return AtomicBI2XV4SubmittedOriginal{}, e
+	}
+	body, marked := checked.body, checked.marked
+	p := marked.Plan
+	v := AtomicBI2XV4SubmittedOriginal{planSHA: checked.planSHA}
+
 	expiry := time.Unix(p.ExpiresUnix, 0)
 	markExpiry := time.UnixMilli(marked.Mark.ExpiresMillis)
 	if markExpiry.Before(expiry) {

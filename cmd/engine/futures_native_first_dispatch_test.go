@@ -63,9 +63,28 @@ func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
 		t.Fatal(e)
 	}
 	markProof := wallet.NativePlanPreparationMarkV1{Mark: mark, Signature: ed25519.Sign(markKey, markRaw)}
-	// Genuine synthetic unit fixture only: exact private claim identity; no
-	// external Redis read, actual lease issuance or native effect.
-	ob := &standardBI2XAtomicObservation{pin: standardBI2XAtomicObservationPin{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, MarkSignerRef: mark.MarkSignerRef, MarkSigner: markKey.Public().(ed25519.PublicKey)}, observation: wallet.BI2XStandingObservationV1{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, ReaderLeaseGeneration: mark.ReaderLeaseGeneration, ReaderLeaseStartMillis: mark.ReaderLeaseStartMillis, ReaderLeaseEndMillis: mark.ReaderLeaseEndMillis, PriceRaw: mark.PriceRaw, SourceTimestampMillis: mark.OriginalTimestampMillis, ReadAtMillis: mark.ReadAtMillis, RawFrameSHA256: mark.RawFrameSHA256}, readerLease: []byte("synthetic-exact-original-reader-envelope")}
+	// Exact independently signed synthetic original standing reader lease
+	// accepted by the actual transport's configured issuer verification.
+	// No external Redis read or actual native authority is created.
+	readerLeaseFixture := func(signer ed25519.PrivateKey, generation uint64) []byte {
+		claims := v3RecoveryTestJSON(t, struct {
+			Version         int    `json:"version"`
+			Role            string `json:"role"`
+			HostRef         string `json:"hostRef"`
+			ReleaseRef      string `json:"releaseRef"`
+			PolicySHA256    string `json:"policySha256"`
+			Generation      uint64 `json:"generation"`
+			NotBeforeUnixMS int64  `json:"notBeforeUnixMs"`
+			ExpiresUnixMS   int64  `json:"expiresUnixMs"`
+			Status          string `json:"status"`
+		}{1, "BI2X_MARK_READER", mark.HostRef, mark.ReleaseRef, mark.ReaderPolicySHA256, generation, mark.ReaderLeaseStartMillis, mark.ReaderLeaseEndMillis, "active"})
+		return append(v3RecoveryTestJSON(t, struct {
+			Claims    []byte `json:"claims"`
+			Signature []byte `json:"signature"`
+		}{claims, ed25519.Sign(signer, append([]byte("BITDX_BI2X_STANDING_MARK_LEASE_V1\n"), claims...))}), '\n')
+	}
+	exactLease := readerLeaseFixture(readerKey, mark.ReaderLeaseGeneration)
+	ob := &standardBI2XAtomicObservation{pin: standardBI2XAtomicObservationPin{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, MarkSignerRef: mark.MarkSignerRef, MarkSigner: markKey.Public().(ed25519.PublicKey)}, observation: wallet.BI2XStandingObservationV1{HostRef: mark.HostRef, ReleaseRef: mark.ReleaseRef, ReaderPolicySHA256: mark.ReaderPolicySHA256, ReaderLeaseGeneration: mark.ReaderLeaseGeneration, ReaderLeaseStartMillis: mark.ReaderLeaseStartMillis, ReaderLeaseEndMillis: mark.ReaderLeaseEndMillis, PriceRaw: mark.PriceRaw, SourceTimestampMillis: mark.OriginalTimestampMillis, ReadAtMillis: mark.ReadAtMillis, RawFrameSHA256: mark.RawFrameSHA256}, readerLease: exactLease}
 	grant := v3RecoveryTestJSON(t, wallet.NativePlanPreparationV1{Version: 1, Lane: pin.Lane, GrantRef: "grant", SignerRef: "prep", Intent: i, IntentSHA256: ih, PlanRef: "plan", ApprovalRef: "approval", ApprovalSHA256: d, WriterID: s.Writer, WriterGeneration: s.Epoch, CheckpointRef: s.Checkpoint, SourceSequence: 1, BookSequence: 1, SourceSHA256: sh, BookSHA256: bh, LeaseSHA256: pin.LeaseSHA256, ReserveEffectID: "reserve", Fills: []wallet.NativePlanFillAllocationV1{}, MarkSHA256: v3RecoveryTestDigest(markRaw), ObservedUnix: now.Unix(), ExpiresUnix: now.Unix() + 2})
 	in := standardNativePlanPreparationInput{checkpoint: cp, checkpointSignature: ed25519.Sign(cpKey, append([]byte(wallet.BI2XAtomicCheckpointDomainV1), cp...)), grant: grant, grantSignature: ed25519.Sign(prepKey, append([]byte(wallet.NativePlanPreparationDomainV1), grant...)), preparationPin: wallet.NativePlanPreparationPinV1{SignerRef: "prep", GrantRef: "grant", IntentSHA256: ih, Signer: prepKey.Public().(ed25519.PublicKey)}, mark: &markProof, observation: ob}
 	reader := &freshSyntheticBI2XPrestate{raw: rawReader, scope: s}
@@ -97,6 +116,18 @@ func TestNativeFirstDispatchBI2XSameOriginalMark(t *testing.T) {
 		return wallet.AtomicBI2XV4SubmittedOriginal{}, wallet.ErrUnknown
 	}
 	req := wallet.AtomicBI2XV4OpenRequest{Symbol: s.Symbol, Plan: plan, OwnerSignature: ed25519.Sign(ownerKey, append([]byte(wallet.BI2XAtomicOwnerDomainV1), plan...)), PolicySignature: ed25519.Sign(policyKey, append([]byte(wallet.BI2XAtomicPolicyDomainV1), plan...)), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, Makers: []wallet.AtomicBI2XV4MakerSignature{}}
+	for _, badLease := range [][]byte{
+		readerLeaseFixture(recKey, mark.ReaderLeaseGeneration),      // valid but wrong independent issuer
+		readerLeaseFixture(readerKey, mark.ReaderLeaseGeneration+1), // valid issuer, wrong captured generation
+	} {
+		ob.readerLease = badLease
+		reader.calls = 0
+		refused, e := gate.submitBI2X(t.Context(), in, req)
+		if e == nil || refused != nil || ob.used || gate.used || gate.pending != nil || calls != 0 || reader.calls != 2 {
+			t.Fatal("unauthorized standing reader lease consumed observation or attempt", e, ob.used, gate.used, calls, reader.calls)
+		}
+	}
+	ob.readerLease = exactLease
 	reader.calls = 0
 	pending, e := gate.submitBI2X(t.Context(), in, req)
 	if e != wallet.ErrUnknown || pending == nil || pending.digest != v3RecoveryTestDigest(plan) || !ob.used || calls != 1 || reader.calls != 2 {

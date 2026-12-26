@@ -94,6 +94,9 @@ func TestAtomicBI2XV4ClientOneMarkedDispatchAndOriginalEnvelope(t *testing.T) {
 	obs := BI2XStandingObservationV1{HostRef: m.HostRef, ReleaseRef: m.ReleaseRef, ReaderPolicySHA256: m.ReaderPolicySHA256, ReaderLeaseGeneration: m.ReaderLeaseGeneration, ReaderLeaseStartMillis: m.ReaderLeaseStartMillis, ReaderLeaseEndMillis: m.ReaderLeaseEndMillis, PriceRaw: m.PriceRaw, SourceTimestampMillis: m.OriginalTimestampMillis, ReadAtMillis: m.ReadAtMillis, RawFrameSHA256: m.RawFrameSHA256}
 	r := AtomicBI2XV4OpenRequest{Symbol: bi2xAtomicSymbol, Plan: plan, OwnerSignature: make([]byte, 64), PolicySignature: make([]byte, 64), CheckpointManifest: cp, CheckpointSignature: sig, Makers: []AtomicBI2XV4MakerSignature{{EffectID: f.Effect.EffectID, Signature: make([]byte, 64)}}, ReaderLeaseBytes: leaseBytes}
 	request = recoveryJSONV3(t, r)
+	if e := c.CheckOpenOriginal(t.Context(), l, r, obs); e != nil || calls != 0 {
+		t.Fatal("nonmutating transport verification", e)
+	}
 	got, e := c.SubmitOpenOriginal(t.Context(), l, r, obs)
 	raw, ok := got.UnverifiedOriginal()
 	if e != nil || !ok || !bytes.Equal(raw, original) || got.PlanSHA256() != d || calls != 1 {
@@ -106,6 +109,9 @@ func TestAtomicBI2XV4ClientOneMarkedDispatchAndOriginalEnvelope(t *testing.T) {
 	}
 	bad := r
 	bad.ReaderLeaseBytes = recoveryJSONV3(t, bi2xV4TransportReaderEnvelope{Claims: claims, Signature: make([]byte, 64)})
+	if e := c.CheckOpenOriginal(t.Context(), l, bad, obs); !errors.Is(e, ErrAuthority) || calls != 1 {
+		t.Fatal("invalid standing lease precheck", e)
+	}
 	if _, e := c.SubmitOpenOriginal(t.Context(), l, bad, obs); !errors.Is(e, ErrAuthority) || calls != 1 {
 		t.Fatal("unsigned original lease sent", e)
 	}

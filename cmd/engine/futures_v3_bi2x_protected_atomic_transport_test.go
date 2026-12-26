@@ -62,15 +62,21 @@ func TestBI2XProtectedOpeningMirrorAndOneMarkClaim(t *testing.T) {
 	// provenance; this is only the one-use lock and immutable raw byte claim.
 	x := marked.Mark
 	obs := &standardBI2XAtomicObservation{pin: standardBI2XAtomicObservationPin{HostRef: x.HostRef, ReleaseRef: x.ReleaseRef, ReaderPolicySHA256: x.ReaderPolicySHA256, MarkSignerRef: x.MarkSignerRef, MarkSigner: key.Public().(ed25519.PublicKey)}, observation: wallet.BI2XStandingObservationV1{HostRef: x.HostRef, ReleaseRef: x.ReleaseRef, ReaderPolicySHA256: x.ReaderPolicySHA256, ReaderLeaseGeneration: x.ReaderLeaseGeneration, ReaderLeaseStartMillis: x.ReaderLeaseStartMillis, ReaderLeaseEndMillis: x.ReaderLeaseEndMillis, PriceRaw: x.PriceRaw, SourceTimestampMillis: x.OriginalTimestampMillis, ReadAtMillis: x.ReadAtMillis, RawFrameSHA256: x.RawFrameSHA256}, readerLease: []byte("synthetic-original-envelope")}
-	raw, e := obs.claimMarkedPlan(marked)
-	if e != nil || !bytes.Equal(raw, obs.readerLease) {
+	verify := func(raw []byte, sample wallet.BI2XStandingObservationV1) error {
+		if !bytes.Equal(raw, obs.readerLease) || sample != obs.observation {
+			return errV2LaneAuthority
+		}
+		return nil
+	}
+	raw, sample, e := obs.claimMarkedPlan(t.Context(), marked, verify)
+	if e != nil || !bytes.Equal(raw, obs.readerLease) || sample != obs.observation {
 		t.Fatal("one mark claim", e)
 	}
 	raw[0] ^= 1
 	if bytes.Equal(raw, obs.readerLease) {
 		t.Fatal("mutable original lease")
 	}
-	if raw, e := obs.claimMarkedPlan(marked); raw != nil || e == nil {
+	if raw, _, e := obs.claimMarkedPlan(t.Context(), marked, verify); raw != nil || e == nil {
 		t.Fatal("second mark claim permitted")
 	}
 }

@@ -347,7 +347,11 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	if e != nil || !bytes.Equal(prepared, q.Plan) || ctx.Err() != nil || p.ExpiresUnix <= time.Now().Unix() {
 		return nil, errV2LaneAuthority
 	}
-	lease, e := in.observation.claimMarkedPlan(marked)
+	lease, sample, e := in.observation.claimMarkedPlan(ctx, marked, func(raw []byte, sample wallet.BI2XStandingObservationV1) error {
+		check := q
+		check.ReaderLeaseBytes = raw
+		return g.bi2x.CheckOpenOriginal(ctx, g.bi2xLease, check, sample)
+	})
 	if e != nil {
 		return nil, e
 	}
@@ -361,7 +365,7 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 	}
 	bound, stop := context.WithDeadline(ctx, expiry)
 	defer stop()
-	sent, _ := g.bi2xSend(bound, g.bi2xLease, q, in.observation.observation)
+	sent, _ := g.bi2xSend(bound, g.bi2xLease, q, sample)
 	g.pending.bi2x = sent
 	return cloneFreshPending(g.pending), wallet.ErrUnknown
 }
