@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -116,6 +117,19 @@ type StockMixedBookPinsV1 struct {
 	CloseOwner, ProtectionAbsenceSigner                                                          OwnerFeeSignerPinV1
 }
 
+// StockMixedEffectIDV1 is stable across independent observations and
+// retries of the same manual close. Restricted ASCII identifiers give
+// the exact same quoted JSON string bytes as PostgreSQL to_json.
+func StockMixedEffectIDV1(h ConditionalProtectionHeadV1, owner, closeOrderRef string) string {
+	if !ownerModeIDsV3(h.ReleaseRef, owner, closeOrderRef) || !atomicV3ExitSymbol(h.Symbol) || h.ReleaseEpoch <= 0 {
+		return ""
+	}
+	const domain = "BITDX_FUTURES_STOCK_MIXED_EFFECT_V1\n"
+	original := domain + strconv.Quote(h.ReleaseRef) + "\n" + strconv.FormatInt(h.ReleaseEpoch, 10) +
+		"\n" + strconv.Quote(h.Symbol) + "\n" + strconv.Quote(owner) + "\n" + strconv.Quote(closeOrderRef)
+	return "mixed-effect-" + ownerModeDigestV3([]byte(original))
+}
+
 func stockMixedWindowV1(observed, expires, now, deadline int64) bool {
 	return observed > 0 && observed <= now && now < expires && expires <= deadline && expires <= 999999999999
 }
@@ -177,7 +191,7 @@ func PrepareStockMixedBookObservationV1(v NativePlanVerifiedPrestateV1, p StockM
 	deadline := min(v.pin.ExpiresUnix, v.checkpoint.ExpiresUnix)
 	l := c.Closer
 	if c.Version != 1 || c.Kind != StockMixedCloseInstructionKindV1 || c.Head != p.Head || c.SignerRef != p.CloseOwner.Ref ||
-		!ownerModeIDsV3(c.ActionRef, c.EffectID, c.CloseOrderRef, l.LotID) || !strings.HasPrefix(c.ActionRef, "mixed-") || !strings.HasPrefix(c.EffectID, "mixed-") ||
+		!ownerModeIDsV3(c.ActionRef, c.EffectID, c.CloseOrderRef, l.LotID) || len(c.ActionRef) <= len("mixed-") || !strings.HasPrefix(c.ActionRef, "mixed-") || c.EffectID != StockMixedEffectIDV1(p.Head, p.CloseOwnerID, c.CloseOrderRef) ||
 		c.ActionRef == c.EffectID || c.CloseOrderRef != l.InstructionRef || c.CloseOrderRef == l.OrderID || v.effects[c.EffectID] || l.OwnerID != p.CloseOwnerID ||
 		c.OrderType != "LIMIT" || c.TimeInForce != "IOC" || !c.ReduceOnly || !atomicV3ExitValidLeg(l) || !conditionalLotMatchesV1(v, l) || l.EntryNotionalRaw <= 0 ||
 		c.ObservedUnix < v.checkpoint.ObservedUnix || c.MinPriceRaw != p.MinPriceRaw || c.MaxPriceRaw != p.MaxPriceRaw || c.TickRaw != p.TickRaw ||

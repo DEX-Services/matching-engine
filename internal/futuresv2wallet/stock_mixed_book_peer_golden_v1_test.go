@@ -71,7 +71,7 @@ func newMixedObservationFixtureV1(t *testing.T, side string, firstQty int64, bet
 	if side == "SHORT" {
 		closeOrderSide = "BUY"
 	}
-	c := StockMixedCloseInstructionV1{Version: 1, Kind: StockMixedCloseInstructionKindV1, ActionRef: "mixed-action", EffectID: "mixed-effect", Head: h,
+	c := StockMixedCloseInstructionV1{Version: 1, Kind: StockMixedCloseInstructionKindV1, ActionRef: "mixed-action", EffectID: StockMixedEffectIDV1(h, lc.OwnerID, "manual-ioc-close"), Head: h,
 		SignerRef: "verified-close-owner", CloseOrderRef: "manual-ioc-close", CloseOrderSide: closeOrderSide, OrderType: "LIMIT", TimeInForce: "IOC", ReduceOnly: true,
 		Closer: AtomicV3ExitLeg{OwnerID: lc.OwnerID, OrderID: l.OriginOrderID, LotID: l.ID, Side: l.Side, Version: l.Version, QtyRaw: l.QtyRaw, RiskRaw: l.RiskRaw, FeeRaw: l.FeeRaw,
 			EntryNotionalRaw: 80_000_000, CustodyRef: lc.CustodyRef, CustodyVersion: lc.Version, CustodySHA256: lc.CustodySHA256,
@@ -114,7 +114,11 @@ func TestStockMixedBookObservationPeerGoldenV1(t *testing.T) {
 	f := newMixedObservationFixtureV1(t, "LONG", mixedQtyAtom8V1, false)
 	p, c, cs, a, as, i := f.materials(t)
 	raw, e := PrepareStockMixedBookObservationV1(f.v, p, c, cs, a, as, i, 110)
-	const want = "605ba98f39b92ca4da723c05af39b1242aace54bea52eb9a3f4477a8c63b632b"
+	const want = "426c028a6ec577d5f65bafd30da2cc2df2eb22a15ed255d2ddbdf01d3c673d56"
+	const effect = "mixed-effect-b5abe1720e1724e893d86643ff4f7d3d7f509c2ee5c06cd64bd556c935dca2c6"
+	if f.c.EffectID != effect {
+		t.Fatalf("effect ID differs from Backend peer: %q", f.c.EffectID)
+	}
 	if e != nil || ownerModeDigestV3(raw) != want {
 		t.Fatalf("mixed golden differs from Backend peer: got %s, error %v", ownerModeDigestV3(raw), e)
 	}

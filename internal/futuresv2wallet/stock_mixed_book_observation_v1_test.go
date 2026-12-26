@@ -93,7 +93,7 @@ func newStockMixedBookFixtureV1(t *testing.T, side, first string) stockMixedBook
 	}
 	h := conditionalHeadV1(v)
 	p := StockMixedBookPinsV1{Head: h, CloseOwnerID: closer.OwnerID, InventoryRef: "native-inventory-9", MinPriceRaw: 70 * tick, MaxPriceRaw: 130 * tick, TickRaw: tick, CloseOwner: protectPinV1(82, "fixture-owner"), ProtectionAbsenceSigner: protectPinV1(83, "fixture-inventory")}
-	m := StockMixedCloseInstructionV1{Version: 1, Kind: StockMixedCloseInstructionKindV1, ActionRef: "mixed-action", EffectID: "mixed-effect", Head: h, SignerRef: p.CloseOwner.Ref, CloseOrderRef: closer.InstructionRef, CloseOrderSide: closeSide, OrderType: "LIMIT", TimeInForce: "IOC", ReduceOnly: true, Closer: closer, MinPriceRaw: p.MinPriceRaw, MaxPriceRaw: p.MaxPriceRaw, TickRaw: p.TickRaw, ObservedUnix: 101, ExpiresUnix: 120}
+	m := StockMixedCloseInstructionV1{Version: 1, Kind: StockMixedCloseInstructionKindV1, ActionRef: "mixed-action", EffectID: StockMixedEffectIDV1(h, closer.OwnerID, closer.InstructionRef), Head: h, SignerRef: p.CloseOwner.Ref, CloseOrderRef: closer.InstructionRef, CloseOrderSide: closeSide, OrderType: "LIMIT", TimeInForce: "IOC", ReduceOnly: true, Closer: closer, MinPriceRaw: p.MinPriceRaw, MaxPriceRaw: p.MaxPriceRaw, TickRaw: p.TickRaw, ObservedUnix: 101, ExpiresUnix: 120}
 	a := StockMixedProtectionAbsenceV1{Version: 1, Kind: StockMixedProtectionAbsenceKindV1, ActionRef: m.ActionRef, EffectID: m.EffectID, Head: h, SignerRef: p.ProtectionAbsenceSigner.Ref, CloserLotID: closer.LotID, CloserLotVersion: closer.Version, OpenerOrderID: chosen.ID, OpenerOrderVersion: chosen.Version, InventoryRef: p.InventoryRef, Complete: true, ConditionalAbsent: true, BotAbsent: true, PairedAbsent: true, ObservedUnix: 102, ExpiresUnix: 119}
 	i := StockMixedProtectionInventoryV1{Version: 1, Kind: StockMixedProtectionInventoryKindV1, Head: h, InventoryRef: p.InventoryRef, CloserLotID: closer.LotID, CloserLotVersion: closer.Version, OpenerOrderID: chosen.ID, OpenerOrderVersion: chosen.Version, CloserMarginMode: "ISOLATED", CloserPolicyRef: closer.PolicyRef, CloserPolicySHA256: closer.PolicySHA256, OpenerMarginMode: "ISOLATED", OpenerOrderType: "LIMIT", OpenerTimeInForce: "GTC", ExecutionFeeClass: "EXACT_ZERO", ProtectionBookRefs: []string{}, StopLossRefs: []string{}, TakeProfitRefs: []string{}, DualProtectionRefs: []string{}, BotRefs: []string{}, PairedCloseRefs: []string{}}
 	return stockMixedBookFixtureV1{v, m, a, i, p}
@@ -174,6 +174,11 @@ func TestStockMixedBookObservationRefusesMissingOrMismatchedAuthorityV1(t *testi
 		{"wrong current signed head", func(f *stockMixedBookFixtureV1) { f.i.Head.SourceSequence++ }},
 		{"absence precedes close instruction", func(f *stockMixedBookFixtureV1) { f.a.ObservedUnix = 100 }},
 		{"same action and effect identity", func(f *stockMixedBookFixtureV1) { f.m.EffectID = f.m.ActionRef; f.a.EffectID = f.m.EffectID }},
+		{"wrong stable effect signed by both proofs", func(f *stockMixedBookFixtureV1) {
+			f.m.EffectID = "mixed-effect-" + modeFixtureHashV3("f")
+			f.a.EffectID = f.m.EffectID
+		}},
+		{"bare action prefix signed by both proofs", func(f *stockMixedBookFixtureV1) { f.m.ActionRef = "mixed-"; f.a.ActionRef = f.m.ActionRef }},
 		{"not zero execution fee", func(f *stockMixedBookFixtureV1) { f.i.ExecutionFeeClass = "FEE_AWARE" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
