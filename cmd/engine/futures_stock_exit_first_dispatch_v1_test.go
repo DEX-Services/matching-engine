@@ -16,6 +16,10 @@ import (
 )
 
 func TestStockExitFirstDispatchDurableV1(t *testing.T) {
+	t.Run("intact_exact_reopen", func(t *testing.T) { runStockExitFirstDispatchDurableV1(t, false) })
+	t.Run("tampered_pending_hold", func(t *testing.T) { runStockExitFirstDispatchDurableV1(t, true) })
+}
+func runStockExitFirstDispatchDurableV1(t *testing.T, tamper bool) {
 	now := time.Now().Unix()
 	s := standardExecutionScope()
 	d := strings.Repeat("a", 64)
@@ -49,6 +53,10 @@ func TestStockExitFirstDispatchDurableV1(t *testing.T) {
 		return wallet.AtomicV3ExitRequest{Symbol: s.Symbol, Plan: plan, FirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", plan), PolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", plan), CheckpointManifest: cp, CheckpointSignature: sign(ck, "BITDX_FUTURES_V3_CHECKPOINT_V1\n", cp)}
 	}
 	q := makeRequest(i)
+	alternate := i
+	alternate.ActionRef, alternate.EffectID = "exit-other-action", "exit-other-effect"
+	other := makeRequest(alternate)
+
 	reader := &syntheticStockPrestateReader{raw: read, scope: s}
 	b, e := bindStockNativePrestate(s, 9, pin, l, reader)
 	if e != nil {
@@ -73,6 +81,9 @@ func TestStockExitFirstDispatchDurableV1(t *testing.T) {
 	sends := 0
 	g.send = func(ctx context.Context, l wallet.Lease, r wallet.AtomicV3ExitRequest) (wallet.AtomicV3SubmittedOriginal, error) {
 		sends++
+		if sha, kind, ok := journal.PendingOriginal(); !ok || sha != standardV2PreflightDigest(r.Plan) || kind != "V3_EXIT" || !c.MatchesRetainedStockOriginal("EXIT", r.Plan) {
+			t.Fatal("transport before exact durable EXIT identity")
+		}
 		if ctx.Err() != nil || !bytes.Equal(r.Plan, q.Plan) {
 			t.Fatal("unexpected send")
 		}
@@ -105,7 +116,35 @@ func TestStockExitFirstDispatchDurableV1(t *testing.T) {
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, q.Plan) || reader.calls != 2 || sends != 1 {
 		t.Fatal("ambiguous retry")
 	}
+	// Use actual native proof validator, not a modified invalid signature.
+	if _, e = c.VerifyStockExitAdmission(l, other, g.pins, time.Now().UnixMilli()); e != nil || bytes.Equal(other.Plan, q.Plan) {
+		t.Fatal("alternate independently signed exit fixture", e)
+	}
+	if v, e := g.submit(t.Context(), other); e != wallet.ErrUnknown || v != nil || reader.calls != 2 || sends != 1 {
+		t.Fatal("different signed exit exposed prior identity", e)
+	}
+	if v := verifiedFreshStockPendingIdentity(again, c, "OPEN", q.Plan); v != nil {
+		t.Fatal("EXIT identity returned as OPEN")
+	}
+	second, e := newStandardFreshStockExit(b, l, c, final)
+	if e != nil {
+		t.Fatal(e)
+	}
+	second.send = g.send
+	if v, e := second.submit(t.Context(), other); e != wallet.ErrUnknown || v != nil || !second.used || reader.calls != 4 || sends != 1 {
+		t.Fatal("unpersisted alternate exit claim exposed handle or sent", e)
+	}
+	if tamper {
+		tamperStockAttemptFixtureV1(t, jpin)
+		if v, e := g.submit(t.Context(), q); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+			t.Fatal("tampered exit journal exposed pending", e)
+		}
+		return
+	}
 	journal.Close()
+	if v, e := g.submit(t.Context(), q); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+		t.Fatal("closed exit journal exposed pending", e)
+	}
 	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
 	if e != nil {
 		t.Fatal("actual reopen", e)

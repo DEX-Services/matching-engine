@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +33,44 @@ func (r *syntheticStockPrestateReader) ReadStockNativePrestate(ctx context.Conte
 	}
 	return q, nil
 }
+
+// Independent synthetic preparation for a genuinely different same-head
+// candidate. Tests use the real current reader and real owner/policy keys.
+func alternateStockPreparationFixtureV1(t *testing.T, in standardNativePlanPreparationInput, key ed25519.PrivateKey, tag string) standardNativePlanPreparationInput {
+	t.Helper()
+	var grant wallet.NativePlanPreparationV1
+	if e := json.Unmarshal(in.grant, &grant); e != nil {
+		t.Fatal(e)
+	}
+	grant.GrantRef = tag + "-grant"
+	grant.PlanRef = tag + "-plan"
+	grant.ReserveEffectID = tag + "-reserve"
+	in.grant = v3RecoveryTestJSON(t, grant)
+	in.grantSignature = ed25519.Sign(key, append([]byte(wallet.NativePlanPreparationDomainV1), in.grant...))
+	in.preparationPin.GrantRef = grant.GrantRef
+	return in
+}
+
+// Synthetic fixture only: no real/canonical storage is ever modified.
+func tamperStockAttemptFixtureV1(t *testing.T, pin wallet.StockAttemptJournalPinV1) {
+	t.Helper()
+	f, e := os.OpenFile(filepath.Join(pin.Directory, "stock-attempts.v1.jsonl"), os.O_WRONLY|os.O_APPEND, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	if _, e = f.Write([]byte("X")); e != nil {
+		t.Fatal(e)
+	}
+	if e = f.Sync(); e != nil {
+		t.Fatal(e)
+	}
+}
 func TestNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T) {
+	t.Run("intact_exact_reopen", func(t *testing.T) { runNativePlanPreparationPrivateBookAndTwoCurrentReads(t, false) })
+	t.Run("tampered_pending_hold", func(t *testing.T) { runNativePlanPreparationPrivateBookAndTwoCurrentReads(t, true) })
+}
+func runNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T, tamper bool) {
 	now := time.Now().UTC().Unix()
 	s := standardExecutionScope()
 	token := strings.Repeat("a", 43)
@@ -110,12 +149,29 @@ func TestNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T) {
 	sends := 0
 	gate.stockSend = func(ctx context.Context, lease wallet.Lease, q wallet.AtomicV3OpenRequest) (wallet.AtomicV3SubmittedOriginal, error) {
 		sends++
+		if sha, kind, ok := journal.PendingOriginal(); !ok || sha != standardV2PreflightDigest(q.Plan) || kind != "V3_OPEN" || !client.MatchesRetainedStockOriginal("OPEN", q.Plan) {
+			t.Fatal("transport called before exact durable OPEN identity")
+		}
 		if ctx.Err() != nil || !lease.Matches(s.Symbol, s.Writer, s.Epoch) || !bytes.Equal(q.Plan, raw) {
 			t.Fatal("exact one final approved send")
 		}
 		return wallet.AtomicV3SubmittedOriginal{}, wallet.ErrUnknown
 	}
 	approved := wallet.AtomicV3OpenRequest{Symbol: s.Symbol, Plan: raw, OwnerSignature: ed25519.Sign(ownerKey, append([]byte("BITDX_FUTURES_V3_OWNER_PLAN_V1\n"), raw...)), PolicySignature: ed25519.Sign(policyKey, append([]byte("BITDX_FUTURES_V3_POLICY_PLAN_V1\n"), raw...)), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, Makers: []wallet.AtomicV3MakerSignature{}}
+	// Distinct genuinely prepared and independently signed original at
+	// the same scope/head, not merely a tampered old signature.
+	otherIn := alternateStockPreparationFixtureV1(t, in, prepKey, "unrelated-stock")
+	reader.changeSecond = false
+	reader.calls = 0
+	otherPlan, e := binding.prepare(t.Context(), otherIn)
+	if e != nil || bytes.Equal(otherPlan, raw) || reader.calls != 2 {
+		t.Fatal("alternate actual plan fixture", e)
+	}
+	other := approved
+	other.Plan = otherPlan
+	other.OwnerSignature = ed25519.Sign(ownerKey, append([]byte("BITDX_FUTURES_V3_OWNER_PLAN_V1\n"), otherPlan...))
+	other.PolicySignature = ed25519.Sign(policyKey, append([]byte("BITDX_FUTURES_V3_POLICY_PLAN_V1\n"), otherPlan...))
+
 	bad := approved
 	bad.OwnerSignature = bytes.Clone(bad.OwnerSignature)
 	bad.OwnerSignature[0] ^= 1
@@ -160,7 +216,33 @@ func TestNativePlanPreparationPrivateBookAndTwoCurrentReads(t *testing.T) {
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, raw) || sends != 1 || reader.calls != 2 {
 		t.Fatal("ambiguous first dispatch retried or pending mutated", e)
 	}
+	if v, e := gate.submitStock(t.Context(), otherIn, other); e != wallet.ErrUnknown || v != nil || sends != 1 || reader.calls != 2 {
+		t.Fatal("different independently signed plan exposed prior identity", e)
+	}
+	if v := verifiedFreshStockPendingIdentity(again, client, "EXIT", raw); v != nil {
+		t.Fatal("OPEN identity returned as EXIT")
+	}
+	// Even a separately constructed exact gate with this valid alternate
+	// admission cannot create another entry while the first is unresolved.
+	second, e := newStandardFreshStockOpening(binding, l, client, keys, freshNativeSignerPin{Ref: in.preparationPin.SignerRef, Key: prepKey.Public().(ed25519.PublicKey)})
+	if e != nil {
+		t.Fatal(e)
+	}
+	second.stockSend = gate.stockSend
+	if v, e := second.submitStock(t.Context(), otherIn, other); e != wallet.ErrUnknown || v != nil || !second.used || sends != 1 || reader.calls != 4 {
+		t.Fatal("unpersisted alternate claim exposed handle/sent", e)
+	}
+	if tamper {
+		tamperStockAttemptFixtureV1(t, jpin)
+		if v, e := gate.submitStock(t.Context(), in, approved); e != wallet.ErrUnknown || v != nil || sends != 1 || reader.calls != 4 {
+			t.Fatal("tampered file exposed trusted pending or retried", e)
+		}
+		return
+	}
 	journal.Close()
+	if v, e := gate.submitStock(t.Context(), in, approved); e != wallet.ErrUnknown || v != nil || sends != 1 || reader.calls != 4 {
+		t.Fatal("closed journal exposed identity", e)
+	}
 	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
 	if e != nil {
 		t.Fatal("actual reopen", e)

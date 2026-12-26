@@ -16,6 +16,10 @@ import (
 )
 
 func TestFeeExitFirstDispatchV5(t *testing.T) {
+	t.Run("intact_exact_reopen", func(t *testing.T) { runFeeExitFirstDispatchV5(t, false) })
+	t.Run("tampered_pending_hold", func(t *testing.T) { runFeeExitFirstDispatchV5(t, true) })
+}
+func runFeeExitFirstDispatchV5(t *testing.T, tamper bool) {
 	now := time.Now().Unix()
 	s := standardExecutionScope()
 	d := strings.Repeat("a", 64)
@@ -54,6 +58,17 @@ func TestFeeExitFirstDispatchV5(t *testing.T) {
 		return wallet.AtomicFeeV5ExitRequest{Symbol: s.Symbol, Plan: plan, InnerFirstSignature: sign(okey, "BITDX_FUTURES_V3_EXIT_V1/OWNER\n", p.InnerExitPlan), InnerPolicySignature: sign(pk, "BITDX_FUTURES_V3_EXIT_V1/POLICY\n", p.InnerExitPlan), CheckpointManifest: cp, CheckpointSignature: sign(ck, wallet.OwnerFeeCheckpointDomainV5, cp), OuterFirstSignature: sign(okey, wallet.OwnerFeeExitDomainV1+"first\n", plan), OuterPolicySignature: sign(pk, wallet.OwnerFeeExitDomainV1+"policy\n", plan)}
 	}
 	q := makeRequest(p)
+	otherI := i
+	otherI.ActionRef = "exit-unrelated-fee-action"
+	otherI.EffectID = "exit-unrelated-fee-effect"
+	otherInner, e := wallet.EncodeAtomicV3ExitPlan(otherI)
+	if e != nil {
+		t.Fatal(e)
+	}
+	otherP := p
+	otherP.InnerExitPlan = otherInner
+	otherP.InnerExitPlanSHA256 = v3RecoveryTestDigest(otherInner)
+	other := makeRequest(otherP)
 	reader := &syntheticCumulativeFeePrestate{raw: read, scope: s}
 	b, e := bindFeeNativePrestate(s, 9, pin, l, reader)
 	if e != nil {
@@ -78,6 +93,9 @@ func TestFeeExitFirstDispatchV5(t *testing.T) {
 	sends := 0
 	g.send = func(ctx context.Context, l wallet.OwnerFeeRecoveryLeaseV5, r wallet.AtomicFeeV5ExitRequest) (wallet.AtomicFeeV5ExitSubmittedOriginal, error) {
 		sends++
+		if sha, kind, ok := journal.PendingOriginal(); !ok || kind != "V5_EXIT" || sha != standardV2PreflightDigest(r.Plan) || !c.MatchesRetainedStockOriginal(r.Plan) {
+			t.Fatal("send before exact durable V5 EXIT identity")
+		}
 		if ctx.Err() != nil || !bytes.Equal(r.Plan, q.Plan) {
 			t.Fatal("unexpected send")
 		}
@@ -110,7 +128,31 @@ func TestFeeExitFirstDispatchV5(t *testing.T) {
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, q.Plan) || reader.calls != 2 || sends != 1 {
 		t.Fatal("ambiguous retry")
 	}
+	if _, _, ok := g.verifyFinal(other, time.Now().Unix()); !ok || bytes.Equal(other.Plan, q.Plan) {
+		t.Fatal("alternate independently signed fee exit fixture")
+	}
+	if v, e := g.submit(t.Context(), other); e != wallet.ErrUnknown || v != nil || reader.calls != 2 || sends != 1 {
+		t.Fatal("different signed fee exit exposed prior identity", e)
+	}
+	second, e := newStandardFreshFeeExit(b, l, c, final, wallet.OwnerFeeSignerPinV1{}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	second.send = g.send
+	if v, e := second.submit(t.Context(), other); e != wallet.ErrUnknown || v != nil || !second.used || reader.calls != 4 || sends != 1 {
+		t.Fatal("unpersisted alternate fee exit claim exposed handle or sent", e)
+	}
+	if tamper {
+		tamperStockAttemptFixtureV1(t, jpin)
+		if v, e := g.submit(t.Context(), q); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+			t.Fatal("tampered V5 EXIT journal exposed pending", e)
+		}
+		return
+	}
 	journal.Close()
+	if v, e := g.submit(t.Context(), q); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+		t.Fatal("closed V5 EXIT journal exposed pending", e)
+	}
 	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
 	if e != nil {
 		t.Fatal("actual reopen", e)

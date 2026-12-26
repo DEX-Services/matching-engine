@@ -50,7 +50,7 @@ func (g *standardFreshStockExit) submit(ctx context.Context, r wallet.AtomicV3Ex
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.used {
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshStockPendingIdentity(g.pending, g.client, "EXIT", q.Plan), wallet.ErrUnknown
 	}
 	i, e := g.client.VerifyStockExitAdmission(g.lease, q, g.pins, time.Now().UnixMilli())
 	if e != nil {
@@ -105,12 +105,15 @@ func (g *standardFreshStockExit) submit(ctx context.Context, r wallet.AtomicV3Ex
 	g.pending = &standardFreshNativePending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan), version: 3, stockClient: g.client}
 	if e = g.client.ClaimStockExit(g.lease, q, g.pins, current); e != nil {
 		g.client.DiscardStockAttemptPermit(g.pending.digest)
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshStockPendingIdentity(g.pending, g.client, "EXIT", q.Plan), wallet.ErrUnknown
 	}
 	defer g.client.DiscardStockAttemptPermit(g.pending.digest)
+	if held := verifiedFreshStockPendingIdentity(g.pending, g.client, "EXIT", q.Plan); held == nil || checked.Err() != nil {
+		return held, wallet.ErrUnknown
+	}
 	sent, _ := g.send(checked, g.lease, q)
 	g.pending.stock = sent
-	return cloneFreshPending(g.pending), wallet.ErrUnknown
+	return verifiedFreshStockPendingIdentity(g.pending, g.client, "EXIT", q.Plan), wallet.ErrUnknown
 }
 func (g *standardFreshStockExit) recover(ctx context.Context, b *standardV3ProtectedTransport, cp, sig []byte) (*standardV3ExitRecoveryAttempt, error) {
 	if g == nil || b == nil || ctx == nil || ctx.Err() != nil || len(cp) == 0 || len(cp) > 8192 || len(sig) != 64 {
@@ -118,7 +121,7 @@ func (g *standardFreshStockExit) recover(ctx context.Context, b *standardV3Prote
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.used || g.pending == nil || !g.client.SharesStockAttemptJournal(b.client) {
+	if !g.used || g.pending == nil || verifiedFreshStockPendingIdentity(g.pending, g.client, "EXIT", g.pending.plan) == nil || !g.client.SharesStockAttemptJournal(b.client) {
 		return nil, wallet.ErrUnknown
 	}
 	q := wallet.AtomicV3ObservationRequest{Symbol: g.binding.pin.Symbol, Plan: bytes.Clone(g.pending.plan), CurrentCheckpointManifest: bytes.Clone(cp), CurrentCheckpointSignature: bytes.Clone(sig)}

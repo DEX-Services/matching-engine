@@ -31,6 +31,10 @@ func (r *syntheticCumulativeFeePrestate) ReadFeeNativePrestate(ctx context.Conte
 	return b, nil
 }
 func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
+	t.Run("intact_exact_reopen", func(t *testing.T) { runFeeCumulativeFirstDispatchV5(t, false) })
+	t.Run("tampered_pending_hold", func(t *testing.T) { runFeeCumulativeFirstDispatchV5(t, true) })
+}
+func runFeeCumulativeFirstDispatchV5(t *testing.T, tamper bool) {
 	now := time.Now().UTC().Unix()
 	s := standardExecutionScope()
 	token := strings.Repeat("a", 43)
@@ -94,6 +98,36 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 		t.Fatal(e)
 	}
 	approved := wallet.AtomicFeeV5CurrentOpenRequest{Symbol: s.Symbol, Plan: plan, InnerOwnerSignature: sign(ownerKey, "BITDX_FUTURES_V3_OWNER_PLAN_V1\n", p.InnerPlan), InnerPolicySignature: sign(policyKey, "BITDX_FUTURES_V3_POLICY_PLAN_V1\n", p.InnerPlan), CheckpointManifest: in.checkpoint, CheckpointSignature: in.checkpointSignature, InnerMakers: []wallet.AtomicV3MakerSignature{}, OuterOwnerSignature: sign(ownerKey, wallet.OwnerFeeOwnerDomainV1, plan), OuterPolicySignature: sign(policyKey, wallet.OwnerFeePlanDomainV1, plan), TakerTermsSignature: sign(policyKey, wallet.OwnerFeeTermsDomainV1, termRaw), FeeMakers: []wallet.OwnerFeeMakerProofV1{}, CurrentRecipientProof: pr, CurrentRecipientSignature: sign(recKey, wallet.OwnerFeeCurrentRecipientDomainV1, pr)}
+	// A different complete native admission with independently signed
+	// preparation, owner, policy and current fee recipient.
+	otherIn := alternateStockPreparationFixtureV1(t, in, prepKey, "unrelated-fee-open")
+	reader.calls = 0
+	otherPlan, e := binding.prepareCumulativeFee(t.Context(), otherIn, nil)
+	if e != nil || bytes.Equal(otherPlan, plan) || reader.calls != 2 {
+		t.Fatal("alternate prepared plan", e)
+	}
+	var otherP wallet.OwnerFeePlanV1
+	var otherRecipient wallet.OwnerFeeCurrentRecipientProofV1
+	if json.Unmarshal(otherPlan, &otherP) != nil || json.Unmarshal(pr, &otherRecipient) != nil {
+		t.Fatal("alternate fee fixture")
+	}
+	otherRecipient.OuterPlanSHA256 = v3RecoveryTestDigest(otherPlan)
+	otherRecipient.InnerPlanSHA256 = otherP.InnerPlanSHA256
+	otherRaw, e := wallet.EncodeOwnerFeeCurrentRecipientProofV1(otherRecipient)
+	if e != nil {
+		t.Fatal(e)
+	}
+	other := approved
+	other.Plan = otherPlan
+	other.InnerOwnerSignature = sign(ownerKey, "BITDX_FUTURES_V3_OWNER_PLAN_V1\n", otherP.InnerPlan)
+	other.InnerPolicySignature = sign(policyKey, "BITDX_FUTURES_V3_POLICY_PLAN_V1\n", otherP.InnerPlan)
+	other.OuterOwnerSignature = sign(ownerKey, wallet.OwnerFeeOwnerDomainV1, otherPlan)
+	other.OuterPolicySignature = sign(policyKey, wallet.OwnerFeePlanDomainV1, otherPlan)
+	other.CurrentRecipientProof = otherRaw
+	other.CurrentRecipientSignature = sign(recKey, wallet.OwnerFeeCurrentRecipientDomainV1, otherRaw)
+	if _, e = wallet.VerifyOwnerFeeCurrentRecipientProofV1(otherPlan, otherRaw, other.CurrentRecipientSignature, signer, pin.LeaseSHA256, time.Now().Unix()); e != nil {
+		t.Fatal("alternate recipient proof", e)
+	}
 	journal, jpin, roster := engineStockAttemptFixtureV1(t, wallet.OwnerFeeLaneV1, pin)
 	defer roster.Close()
 	defer journal.Close()
@@ -116,6 +150,9 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 	sends := 0
 	gate.send = func(ctx context.Context, l wallet.OwnerFeeRecoveryLeaseV5, r wallet.AtomicFeeV5CurrentOpenRequest) (wallet.AtomicFeeV5SubmittedOriginal, error) {
 		sends++
+		if sha, kind, ok := journal.PendingOriginal(); !ok || kind != "V5_OPEN" || sha != standardV2PreflightDigest(r.Plan) || !client.MatchesRetainedStockOriginal(r.Plan) {
+			t.Fatal("send before durable V5 OPEN identity")
+		}
 		if ctx.Err() != nil || !bytes.Equal(r.Plan, plan) || !bytes.Equal(r.CurrentRecipientProof, pr) {
 			t.Fatal("one exact send")
 		}
@@ -155,7 +192,28 @@ func TestFeeCumulativeFirstDispatchV5(t *testing.T) {
 	if e != wallet.ErrUnknown || again == nil || !bytes.Equal(again.plan, plan) || sends != 1 || reader.calls != 2 {
 		t.Fatal("ambiguous send retried or original changed")
 	}
+	if v, e := gate.submit(t.Context(), otherIn, other); e != wallet.ErrUnknown || v != nil || reader.calls != 2 || sends != 1 {
+		t.Fatal("different independently signed fee plan exposed pending", e)
+	}
+	second, e := newStandardFreshFeeCumulativeOpening(binding, l, client, final, freshNativeSignerPin{Ref: "prep", Key: pub(prepKey)}, signer)
+	if e != nil {
+		t.Fatal(e)
+	}
+	second.send = gate.send
+	if v, e := second.submit(t.Context(), otherIn, other); e != wallet.ErrUnknown || v != nil || !second.used || reader.calls != 4 || sends != 1 {
+		t.Fatal("unpersisted alternate fee claim exposed handle or sent", e)
+	}
+	if tamper {
+		tamperStockAttemptFixtureV1(t, jpin)
+		if v, e := gate.submit(t.Context(), in, approved); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+			t.Fatal("tampered V5 OPEN journal exposed pending", e)
+		}
+		return
+	}
 	journal.Close()
+	if v, e := gate.submit(t.Context(), in, approved); e != wallet.ErrUnknown || v != nil || reader.calls != 4 || sends != 1 {
+		t.Fatal("closed V5 OPEN journal exposed pending", e)
+	}
 	reopened, e := wallet.OpenStockAttemptJournalV1(jpin)
 	if e != nil {
 		t.Fatal("actual reopen", e)

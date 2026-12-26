@@ -291,6 +291,17 @@ func cloneFreshPending(p *standardFreshNativePending) *standardFreshNativePendin
 	return &q
 }
 
+// Return a V3 pending identity only for the exact previously retained
+// plan and its actual bound kind/client. The existing journal checks its
+// immutable file, roster, durable attempt and retained native proof; no
+// lookup may recreate, resend, or resolve an unknown attempt.
+func verifiedFreshStockPendingIdentity(p *standardFreshNativePending, c *wallet.AtomicV3Client, kind string, plan []byte) *standardFreshNativePending {
+	if p == nil || p.version != 3 || p.stockClient != c || c == nil || (kind != "OPEN" && kind != "EXIT") || len(plan) == 0 || !bytes.Equal(p.plan, plan) || p.digest != standardV2PreflightDigest(plan) || !c.MatchesRetainedStockOriginal(kind, plan) {
+		return nil
+	}
+	return cloneFreshPending(p)
+}
+
 // A previously latched V4 identity remains exposable only while the
 // exact physical retained file still verifies. Unavailable/tampered bytes
 // do not clear the latch or create a new send.
@@ -351,7 +362,7 @@ func (g *standardFreshNativeOpening) submitStock(ctx context.Context, in standar
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.used {
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshStockPendingIdentity(g.pending, g.stock, "OPEN", q.Plan), wallet.ErrUnknown
 	}
 	// Actual new plan preparation is repeated AFTER final independent
 	// signatures, with two exact current native reads and verified private
@@ -371,17 +382,20 @@ func (g *standardFreshNativeOpening) submitStock(ctx context.Context, in standar
 	if e = g.stock.ClaimStockOpen(g.stockLease, q, pins, wallet.StockAttemptPreparationV1{Grant: in.grant, Signature: in.grantSignature, Pin: in.preparationPin}, current); e != nil {
 		g.beginAttemptLocked(q.Plan, 3)
 		g.stock.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshStockPendingIdentity(g.pending, g.stock, "OPEN", q.Plan), wallet.ErrUnknown
 	}
 	defer g.stock.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	if !g.beginAttemptLocked(q.Plan, 3) {
-		return cloneFreshPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshStockPendingIdentity(g.pending, g.stock, "OPEN", q.Plan), wallet.ErrUnknown
 	}
 	bound, stop := context.WithDeadline(ctx, time.Unix(min(p.ExpiresUnix, g.binding.pin.ExpiresUnix), 0))
 	defer stop()
+	if held := verifiedFreshStockPendingIdentity(g.pending, g.stock, "OPEN", q.Plan); held == nil || bound.Err() != nil {
+		return held, wallet.ErrUnknown
+	}
 	sent, _ := g.stockSend(bound, g.stockLease, q)
 	g.pending.stock = sent
-	return cloneFreshPending(g.pending), wallet.ErrUnknown
+	return verifiedFreshStockPendingIdentity(g.pending, g.stock, "OPEN", q.Plan), wallet.ErrUnknown
 }
 func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standardNativePlanPreparationInput, r wallet.AtomicBI2XV4OpenRequest) (*standardFreshNativePending, error) {
 	var own bool
@@ -501,7 +515,7 @@ func (g *standardFreshNativeOpening) submitBI2X(ctx context.Context, in standard
 // provisional receipt can replace it. Existing recovery must then perform
 // its exact two reads and current private Book readback.
 func (p *standardFreshNativePending) recoverStock(ctx context.Context, b *standardV3ProtectedTransport, q wallet.AtomicV3ObservationRequest) (*standardV3RecoveryAttempt, error) {
-	if p == nil || p.version != 3 || b == nil || !p.stockClient.SharesStockAttemptJournal(b.client) || len(p.plan) == 0 || !bytes.Equal(p.plan, q.Plan) || p.digest != standardV2PreflightDigest(q.Plan) {
+	if p == nil || b == nil || verifiedFreshStockPendingIdentity(p, p.stockClient, "OPEN", q.Plan) == nil || !p.stockClient.SharesStockAttemptJournal(b.client) {
 		return nil, wallet.ErrUnknown
 	}
 	if p.stock.PlanSHA256() == "" {

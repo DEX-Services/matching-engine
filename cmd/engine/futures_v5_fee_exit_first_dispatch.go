@@ -41,6 +41,16 @@ func cloneFreshFeeExitPending(p *standardFreshFeeExitPending) *standardFreshFeeE
 	q.plan = bytes.Clone(p.plan)
 	return &q
 }
+
+// Verify the retained exact original native attempt before exposing a
+// pending identity, even after a local used latch. Invalid/missing journal
+// evidence is an unknown hold, never a new send or positive receipt.
+func verifiedFreshFeeExitPendingIdentity(p *standardFreshFeeExitPending, c *wallet.AtomicFeeV5ExitClient, plan []byte) *standardFreshFeeExitPending {
+	if p == nil || c == nil || len(plan) == 0 || !bytes.Equal(p.plan, plan) || p.digest != standardV2PreflightDigest(plan) || !c.MatchesRetainedStockOriginal(plan) {
+		return nil
+	}
+	return cloneFreshFeeExitPending(p)
+}
 func newStandardFreshFeeExit(b standardNativePlanReadBinding, l wallet.OwnerFeeRecoveryLeaseV5, c *wallet.AtomicFeeV5ExitClient, p wallet.OwnerFeeExitPinsV1, recipient wallet.OwnerFeeSignerPinV1, closeEnabled bool) (*standardFreshFeeExit, error) {
 	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !c.HasStockAttemptJournal() || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(b.pin.CheckpointSigner) != 32 || len(p.Owners) == 0 || len(p.Owners) > 4096 || len(p.Clearing) > 9 {
 		return nil, errV2LaneAuthority
@@ -162,7 +172,7 @@ func (g *standardFreshFeeExit) submit(ctx context.Context, r wallet.AtomicFeeV5E
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.used {
-		return cloneFreshFeeExitPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshFeeExitPendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 	}
 	i, expiry, ok := g.verifyFinal(q, time.Now().Unix())
 	if !ok {
@@ -222,14 +232,17 @@ func (g *standardFreshFeeExit) submit(ctx context.Context, r wallet.AtomicFeeV5E
 		g.used = true
 		g.pending = &standardFreshFeeExitPending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
 		g.client.DiscardStockAttemptPermit(g.pending.digest)
-		return cloneFreshFeeExitPending(g.pending), wallet.ErrUnknown
+		return verifiedFreshFeeExitPendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 	}
 	defer g.client.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	g.used = true
 	g.pending = &standardFreshFeeExitPending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
+	if held := verifiedFreshFeeExitPendingIdentity(g.pending, g.client, q.Plan); held == nil || checked.Err() != nil {
+		return held, wallet.ErrUnknown
+	}
 	sent, _ := g.send(checked, g.lease, q)
 	g.pending.submitted = sent
-	return cloneFreshFeeExitPending(g.pending), wallet.ErrUnknown
+	return verifiedFreshFeeExitPendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 }
 func (g *standardFreshFeeExit) recoverCurrent(ctx context.Context, currentCheckpoint, signature []byte) (*standardFeeExitRecoveredMirror, error) {
 	if g == nil || ctx == nil || ctx.Err() != nil || g.client == nil || len(currentCheckpoint) == 0 || len(currentCheckpoint) > 8192 || len(signature) != 64 {
@@ -241,7 +254,7 @@ func (g *standardFreshFeeExit) recoverCurrent(ctx context.Context, currentCheckp
 	if !g.used || g.pending == nil {
 		return nil, wallet.ErrUnknown
 	}
-	if !g.client.MatchesRetainedStockOriginal(g.pending.plan) {
+	if verifiedFreshFeeExitPendingIdentity(g.pending, g.client, g.pending.plan) == nil {
 		return nil, wallet.ErrUnknown
 	}
 	observed, e := g.client.ObserveExitOriginal(ctx, g.lease, wallet.AtomicFeeV5ExitObservationRequest{Symbol: g.binding.scope.Symbol, Plan: bytes.Clone(g.pending.plan), CurrentCheckpointManifest: currentCheckpoint, CurrentCheckpointSignature: signature})

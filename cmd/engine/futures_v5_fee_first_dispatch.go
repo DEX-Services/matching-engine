@@ -40,6 +40,16 @@ func cloneFreshFeePending(p *standardFreshFeePending) *standardFreshFeePending {
 	v.plan = bytes.Clone(p.plan)
 	return &v
 }
+
+// Verify the retained exact original native attempt before exposing a
+// pending identity, even after a local used latch. Invalid/missing journal
+// evidence is an unknown hold, never a new send or positive receipt.
+func verifiedFreshFeePendingIdentity(p *standardFreshFeePending, c *wallet.AtomicFeeV5CumulativeClient, plan []byte) *standardFreshFeePending {
+	if p == nil || c == nil || len(plan) == 0 || !bytes.Equal(p.plan, plan) || p.digest != standardV2PreflightDigest(plan) || !c.MatchesRetainedStockOriginal(plan) {
+		return nil
+	}
+	return cloneFreshFeePending(p)
+}
 func newStandardFreshFeeCumulativeOpening(b standardNativePlanReadBinding, l wallet.OwnerFeeRecoveryLeaseV5, c *wallet.AtomicFeeV5CumulativeClient, p freshNativeFinalPins, prep freshNativeSignerPin, recipient wallet.OwnerFeeSignerPinV1) (*standardFreshFeeCumulativeOpening, error) {
 	if b.pin.Version != 5 || b.pin.Lane != wallet.OwnerFeeLaneV1 || b.read == nil || c == nil || !c.HasStockAttemptJournal() || !nativePlanPinMatches(b.scope, b.epoch, b.pin) || !l.Matches(b.scope.Symbol, b.scope.Writer, b.scope.Epoch) || !l.MatchesCommitment(b.pin.LeaseSHA256) || len(recipient.Key) != 32 || len(b.pin.CheckpointSigner) != 32 {
 		return nil, errV2LaneAuthority
@@ -83,7 +93,7 @@ func (g *standardFreshFeeCumulativeOpening) submit(ctx context.Context, in stand
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.used {
-		return cloneFreshFeePending(g.pending), wallet.ErrUnknown
+		return verifiedFreshFeePendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 	}
 	if in.preparationPin.SignerRef != g.preparation.Ref || !bytes.Equal(in.preparationPin.Signer, g.preparation.Key) || !bytes.Equal(q.CheckpointManifest, in.checkpoint) || !bytes.Equal(q.CheckpointSignature, in.checkpointSignature) {
 		return nil, errV2LaneAuthority
@@ -131,18 +141,21 @@ func (g *standardFreshFeeCumulativeOpening) submit(ctx context.Context, in stand
 		g.used = true
 		g.pending = &standardFreshFeePending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
 		g.client.DiscardStockAttemptPermit(g.pending.digest)
-		return cloneFreshFeePending(g.pending), wallet.ErrUnknown
+		return verifiedFreshFeePendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 	}
 	defer g.client.DiscardStockAttemptPermit(standardV2PreflightDigest(q.Plan))
 	g.used = true
 	g.pending = &standardFreshFeePending{plan: bytes.Clone(q.Plan), digest: standardV2PreflightDigest(q.Plan)}
 	bound, stop := context.WithDeadline(ctx, time.Unix(min(i.ExpiresUnix, g.binding.pin.ExpiresUnix, proof.ExpiryUnix()), 0))
 	defer stop()
+	if held := verifiedFreshFeePendingIdentity(g.pending, g.client, q.Plan); held == nil || bound.Err() != nil {
+		return held, wallet.ErrUnknown
+	}
 	sent, _ := g.send(bound, g.lease, q)
 	g.pending.submitted = sent
 	// Even an original response is provisional. Never report successful or
 	// no-effect submission here. Original independently signed recovery only.
-	return cloneFreshFeePending(g.pending), wallet.ErrUnknown
+	return verifiedFreshFeePendingIdentity(g.pending, g.client, q.Plan), wallet.ErrUnknown
 }
 func (g *standardFreshFeeCumulativeOpening) recoverCurrent(ctx context.Context, currentCheckpoint, signature []byte) (*standardFeeCurrentRecipientRecoveredMirror, error) {
 	if g == nil || ctx == nil || ctx.Err() != nil || g.client == nil || len(currentCheckpoint) == 0 || len(currentCheckpoint) > 8192 || len(signature) != ed25519.SignatureSize {
@@ -155,7 +168,7 @@ func (g *standardFreshFeeCumulativeOpening) recoverCurrent(ctx context.Context, 
 		return nil, wallet.ErrUnknown
 	}
 	q := wallet.AtomicFeeV5ObservationRequest{Symbol: g.binding.scope.Symbol, Plan: bytes.Clone(g.pending.plan), CurrentCheckpointManifest: currentCheckpoint, CurrentCheckpointSignature: signature}
-	if !g.client.MatchesRetainedStockOriginal(g.pending.plan) {
+	if verifiedFreshFeePendingIdentity(g.pending, g.client, g.pending.plan) == nil {
 		return nil, wallet.ErrUnknown
 	}
 	observed, e := g.client.ObserveOpenOriginal(ctx, g.lease, q)
