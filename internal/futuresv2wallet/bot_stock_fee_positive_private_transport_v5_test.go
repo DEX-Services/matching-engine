@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -70,7 +71,7 @@ func TestStockFeeBotPositivePrivateExactOriginalBindingV5(t *testing.T) {
 		Bytes:                     StockFeeBotOpenBytesV5{DispatchSHA256: h("dispatch"), CheckpointSHA256: h("cp"), CheckpointSignatureSHA256: h("cp-sig")},
 		EnrollmentSignatureSHA256: h("enrollment-sig"), GrantEvidenceSHA256: h("grant"), BindingEvidenceSHA256: h("binding"), DurableChildClaimSHA256: h("claim"),
 	}
-	a := stockFeeBotPositivePrivateAttemptV5{scope: scope, commit: c, plan: "plan", pub: h("pub"), pubSig: h("pub-sig"), terminal: h("terminal"), preDispatch: 6, started: 100}
+	a := stockFeeBotPositivePrivateAttemptV5{scope: scope, commit: c, plan: "plan", pub: h("pub"), pubSig: h("pub-sig"), terminal: h("terminal"), preDispatch: 6, started: 100, expires: 120}
 	p := StockFeeBotOriginalPinsV5{Binding: StockFeeBotOpenBindingPinsV5{Scope: scope}}
 	approval := StockFeeBotOriginalApprovalV5{
 		PlanRef: a.plan, Current: StockFeeBotOriginalCurrentV5{Head: scope.Head},
@@ -89,6 +90,7 @@ func TestStockFeeBotPositivePrivateExactOriginalBindingV5(t *testing.T) {
 		{"plan", func(v *StockFeeBotOriginalApprovalV5) { v.PlanRef = "other" }},
 		{"custody-head", func(v *StockFeeBotOriginalApprovalV5) { v.Current.Head.Symbol = "BI2X-BI2XUSD" }},
 		{"earlier decision", func(v *StockFeeBotOriginalApprovalV5) { v.Original.DecisionUnix-- }},
+		{"at original expiry", func(v *StockFeeBotOriginalApprovalV5) { v.Original.DecisionUnix = a.expires }},
 		{"dispatch", func(v *StockFeeBotOriginalApprovalV5) { v.Original.DispatchSHA256 = h("other") }},
 		{"checkpoint sig", func(v *StockFeeBotOriginalApprovalV5) { v.Original.CheckpointSignatureSHA256 = h("other") }},
 		{"publication sig", func(v *StockFeeBotOriginalApprovalV5) { v.Original.PublicationSignatureSHA256 = h("other") }},
@@ -136,12 +138,67 @@ func stockFeeBotPositiveMatcherFixtureV5(t *testing.T) (StockFeeBotPositivePriva
 	return f.Pins, f.Request, f.Response, f.Now
 }
 
+// Adds two independent synthetic signers to the exact retained paired
+// request. E's canonical D wire verifier authenticates their signatures,
+// not a fabricated native execution/claim. Registry evidence remains the
+// original signed capsule. This helper is test-only and backdates nothing
+// in any public transport constructor.
+func stockFeeBotPositiveCommittedAdmissionFixtureV5(t *testing.T, p StockFeeBotPositivePrivatePinsV5, v VerifiedStockFeeBotPositivePrivateRequestV5, now int64) (StockFeeBotDispatchStopPinsV5, StockFeeBotDispatchStopProofV5) {
+	t.Helper()
+	req, _, ok := v.Originals()
+	if !ok {
+		t.Fatal("signed request")
+	}
+	var registry stockFeeBotCurrentRegistryOriginalV5
+	var read stockFeeBotRegistryReadV5
+	if json.Unmarshal(req.RegistryCurrentOriginal, &registry) != nil || json.Unmarshal(registry.RegistryReadProof, &read) != nil {
+		t.Fatal("signed registry read")
+	}
+	aKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{231}, ed25519.SeedSize))
+	oKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{232}, ed25519.SeedSize))
+	ap := OwnerFeeSignerPinV1{Ref: "fixture-independent-dispatch-admission", Key: aKey.Public().(ed25519.PublicKey)}
+	op := OwnerFeeSignerPinV1{Ref: "fixture-independent-committed-observer", Key: oKey.Public().(ed25519.PublicKey)}
+	s := v.Scope()
+	a := StockFeeBotDispatchStopAuthorityV5{Version: 1, Kind: StockFeeBotDispatchAdmissionKindV5, Lane: OwnerFeeLaneV1, CustodyLane: "STOCK_NINE", Role: StockFeeBotDispatchAdmissionRoleV5,
+		RootSHA256: s.Root.RootSHA256, LaneEnrollmentSHA256: s.LaneEnrollmentSHA256, ClaimSHA256: p.PreadmissionCommitments.DurableChildClaimSHA256, RegistryProofSHA256: s.RegistryReadProofSHA256, RegistrySnapshotSHA256: s.RegistrySnapshotSHA256,
+		DispatchSHA256: ownerModeDigestV3(req.DispatchOriginal), OwnerID: s.Root.OwnerID, PlanRef: p.Publication.PlanRef, OrderID: s.OrderID, ClientID: s.ClientID, WorkerID: s.WorkerID, WorkerGeneration: s.WorkerGeneration, WorkerLeaseSHA256: s.WorkerLeaseSHA256,
+		WriterID: s.Head.WriterID, WriterGeneration: s.Head.WriterGeneration, WriterLeaseSHA256: s.Head.LeaseSHA256, ReleaseRef: s.Root.ReleaseRef, ReleaseEpoch: s.Root.ReleaseEpoch, Symbol: s.Root.Symbol, ExpectedRevision: read.Revision,
+		ApprovalRef: "fixture-separate-local-dispatch-approval", SignerRef: ap.Ref, SignerKeySHA256: ownerModeDigestV3(ap.Key), Nonce: "fixture-distinct-dispatch-admission-nonce", ObservedUnix: now - 2, ExpiresUnix: v.ExpiresUnix()}
+	raw, e := json.Marshal(a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	row := StockFeeBotDispatchStopRowV5{Version: 1, Kind: StockFeeBotDispatchRowKindV5, Lane: a.Lane, CustodyLane: a.CustodyLane, AuthorityOriginal: raw, AuthoritySignature: ed25519.Sign(aKey, append([]byte(StockFeeBotDispatchAdmissionDomainV5), raw...)), Revision: read.Revision + 1, RegisteredUnix: now - 2, TransactionID: "4294967911"}
+	rowRaw, e := json.Marshal(row)
+	if e != nil {
+		t.Fatal(e)
+	}
+	o := StockFeeBotDispatchStopCommittedV5{Version: 1, Kind: StockFeeBotDispatchCommittedKindV5, Lane: a.Lane, CustodyLane: a.CustodyLane, Role: StockFeeBotDispatchCommittedRoleV5, ApprovalRef: "fixture-separate-committed-observer-approval", SignerRef: op.Ref, SignerKeySHA256: ownerModeDigestV3(op.Key), Nonce: "fixture-distinct-committed-observer-nonce",
+		RowSHA256: ownerModeDigestV3(rowRaw), AuthoritySHA256: ownerModeDigestV3(raw), RootSHA256: a.RootSHA256, TransactionID: row.TransactionID, Revision: row.Revision, RegisteredUnix: row.RegisteredUnix, ObservedUnix: now - 1, ExpiresUnix: a.ExpiresUnix}
+	oRaw, e := json.Marshal(o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pins := StockFeeBotDispatchStopPinsV5{Expected: a, Registry: p.Registry, Authority: ap, Observer: op, ObserverApprovalRef: o.ApprovalRef, RegistryDecisionUnix: read.ObservedUnix, ApprovedUntilUnix: a.ExpiresUnix,
+		AdditionalAuthorities: []OwnerFeeSignerPinV1{p.Preadmission.Signer}, AdditionalApprovalRefs: []string{p.Preadmission.ApprovalRef, p.Binding.GrantApprovalRef, p.Binding.BindingApprovalRef}}
+	proof := StockFeeBotDispatchStopProofV5{RegistryOriginal: req.RegistryCurrentOriginal, DispatchOriginal: req.DispatchOriginal, RowOriginal: rowRaw, ObserverOriginal: oRaw, ObserverSignature: ed25519.Sign(oKey, append([]byte(StockFeeBotDispatchCommittedDomainV5), oRaw...))}
+	q, e := VerifyStockFeeBotDispatchStopCommittedV5(pins, proof, now)
+	if _, _, _, _, ok := q.OriginalsAt(now); e != nil || !ok {
+		t.Fatal("fresh independent synthetic committed dispatch authority", e)
+	}
+	return pins, proof
+}
+func stockFeeBotPositiveFixtureTLSIdentityV5(role string) StockFeeBotOriginalTLSIdentityV5 {
+	return StockFeeBotOriginalTLSIdentityV5{"spiffe://fixture.local/stock/" + role, ownerModeDigestV3([]byte(role + "-cert")), ownerModeDigestV3([]byte(role + "-spki"))}
+}
+
 func TestStockFeeBotPositivePrivateExactSignedMatcherV5(t *testing.T) {
 	p, raw, original, now := stockFeeBotPositiveMatcherFixtureV5(t)
 	v, e := VerifyStockFeeBotPositivePrivateRequestV5(p, raw, now)
 	if e != nil {
 		t.Fatal("exact paired Backend request did not verify in Matcher", e)
 	}
+	dispatchPins, dispatchProof := stockFeeBotPositiveCommittedAdmissionFixtureV5(t, p, v, now)
 	expect, e := v.MatchResult(original, now)
 	if e != nil {
 		t.Fatal("exact Backend committed originals did not verify in Matcher", e)
@@ -170,7 +227,17 @@ func TestStockFeeBotPositivePrivateExactSignedMatcherV5(t *testing.T) {
 				}
 				return &http.Response{StatusCode: code, Header: h, Body: io.NopCloser(bytes.NewReader(r)), ContentLength: int64(len(r)), Request: q}, nil
 			})}
-			c := &StockFeeBotPositivePrivateClientV5{target: "https://127.0.0.1:5228" + StockFeeBotPositivePrivatePathV5, pins: p, http: cl, clock: func() time.Time { return time.Unix(now, 0) }}
+			// Previously accepted unstamped mock requests must now hold.
+			unstamped := &StockFeeBotPositivePrivateClientV5{target: "https://127.0.0.1:5228" + StockFeeBotPositivePrivatePathV5, pins: p, http: cl, clock: func() time.Time { return time.Unix(now, 0) }}
+			if _, err := unstamped.Execute(context.Background(), raw); err == nil || calls != 0 {
+				t.Fatal("unstamped candidate sent")
+			}
+			dir := stockFeeBotPositiveAttemptTestDirV5(t)
+			newClient := func() *StockFeeBotPositivePrivateClientV5 {
+				return &StockFeeBotPositivePrivateClientV5{target: "https://127.0.0.1:5228" + StockFeeBotPositivePrivatePathV5, origin: "https://127.0.0.1:5228", pins: p, http: cl, clock: func() time.Time { return time.Unix(now, 0) },
+					dir: dir, dispatchPins: dispatchPins, dispatchProof: dispatchProof, server: stockFeeBotPositiveFixtureTLSIdentityV5("server"), writer: stockFeeBotPositiveFixtureTLSIdentityV5("writer"), reader: stockFeeBotPositiveFixtureTLSIdentityV5("reader"), actor: stockFeeBotPositiveFixtureTLSIdentityV5("actor")}
+			}
+			c := newClient()
 			if _, err := c.Execute(context.Background(), []byte("{}")); err == nil || calls != 0 {
 				t.Fatal("invalid proof consumed attempt or dispatched")
 			}
@@ -185,6 +252,71 @@ func TestStockFeeBotPositivePrivateExactSignedMatcherV5(t *testing.T) {
 			if _, err := c.Execute(context.Background(), raw); err == nil || calls != 1 {
 				t.Fatal("attempt repeated", calls)
 			}
+			if _, err := newClient().Execute(context.Background(), raw); err == nil || calls != 1 {
+				t.Fatal("restart sent an already attempted root", calls)
+			}
+			if got, ok := readStockFeeBotPositiveAttemptV5(dir, v.Scope()); !ok || got.RequestSHA256 != ownerModeDigestV3(raw) {
+				t.Fatal("missing immutable original attempt")
+			}
+
 		})
+	}
+}
+
+func TestStockFeeBotPositivePrivateSignedStopNeverSendsV5(t *testing.T) {
+	p, raw, _, now := stockFeeBotPositiveMatcherFixtureV5(t)
+	v, e := VerifyStockFeeBotPositivePrivateRequestV5(p, raw, now)
+	if e != nil {
+		t.Fatal(e)
+	}
+	d, q := stockFeeBotPositiveCommittedAdmissionFixtureV5(t, p, v, now)
+	prior := d.Expected
+	old := q
+	sk := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{233}, ed25519.SeedSize))
+	ok := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{232}, ed25519.SeedSize))
+	stop := OwnerFeeSignerPinV1{Ref: "fixture-separate-stop-writer", Key: sk.Public().(ed25519.PublicKey)}
+	a := prior
+	a.Kind, a.Role, a.AdmissionSHA256 = StockFeeBotDispatchStopKindV5, StockFeeBotDispatchStopRoleV5, ownerModeDigestV3(old.RowOriginal)
+	a.ApprovalRef, a.SignerRef, a.SignerKeySHA256, a.Nonce = "fixture-fresh-stop-approval", stop.Ref, ownerModeDigestV3(stop.Key), "fixture-fresh-stop-nonce"
+	a.ObservedUnix, a.ExpiresUnix = now+1, now+20
+	ar, e := json.Marshal(a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	row := StockFeeBotDispatchStopRowV5{Version: 1, Kind: StockFeeBotDispatchRowKindV5, Lane: a.Lane, CustodyLane: a.CustodyLane, AuthorityOriginal: ar, AuthoritySignature: ed25519.Sign(sk, append([]byte(StockFeeBotDispatchStopDomainV5), ar...)),
+		Revision: a.ExpectedRevision + 1, RegisteredUnix: a.ObservedUnix, TransactionID: "4294967912"}
+	rr, e := json.Marshal(row)
+	if e != nil {
+		t.Fatal(e)
+	}
+	o := StockFeeBotDispatchStopCommittedV5{Version: 1, Kind: StockFeeBotDispatchCommittedKindV5, Lane: a.Lane, CustodyLane: a.CustodyLane, Role: StockFeeBotDispatchCommittedRoleV5, ApprovalRef: d.ObserverApprovalRef,
+		SignerRef: d.Observer.Ref, SignerKeySHA256: ownerModeDigestV3(d.Observer.Key), Nonce: "fixture-fresh-stop-observer-nonce", RowSHA256: ownerModeDigestV3(rr), AuthoritySHA256: ownerModeDigestV3(ar), RootSHA256: a.RootSHA256,
+		TransactionID: row.TransactionID, Revision: row.Revision, RegisteredUnix: row.RegisteredUnix, ObservedUnix: now + 2, ExpiresUnix: a.ExpiresUnix}
+	or, e := json.Marshal(o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	d.PriorExpected, d.PriorAuthority, d.PriorObserver, d.PriorObserverApprovalRef, d.PriorApprovedUntilUnix = &prior, d.Authority, d.Observer, d.ObserverApprovalRef, d.ApprovedUntilUnix
+	d.Expected, d.Authority, d.ObserverApprovalRef, d.ApprovedUntilUnix = a, stop, o.ApprovalRef, o.ExpiresUnix
+	q.RowOriginal, q.ObserverOriginal, q.ObserverSignature = rr, or, ed25519.Sign(ok, append([]byte(StockFeeBotDispatchCommittedDomainV5), or...))
+	q.PriorRowOriginal, q.PriorObserverOriginal, q.PriorObserverSignature = old.RowOriginal, old.ObserverOriginal, old.ObserverSignature
+	verified, e := VerifyStockFeeBotDispatchStopCommittedV5(d, q, o.ObservedUnix)
+	got, _, _, _, valid := verified.OriginalsAt(o.ObservedUnix)
+	if e != nil || !valid || got.Kind != StockFeeBotDispatchStopKindV5 {
+		t.Fatal("genuine signed synthetic STOP pair", e)
+	}
+	if _, e := VerifyStockFeeBotPositivePrivateRequestV5(p, raw, o.ObservedUnix); e != nil {
+		t.Fatal("old positive candidate is still fresh at STOP", e)
+	}
+	calls := 0
+	dir := stockFeeBotPositiveAttemptTestDirV5(t)
+	c := &StockFeeBotPositivePrivateClientV5{target: "https://127.0.0.1:5228" + StockFeeBotPositivePrivatePathV5, origin: "https://127.0.0.1:5228", pins: p,
+		dispatchPins: d, dispatchProof: q, dir: dir, server: stockFeeBotPositiveFixtureTLSIdentityV5("server"), writer: stockFeeBotPositiveFixtureTLSIdentityV5("writer"), reader: stockFeeBotPositiveFixtureTLSIdentityV5("reader"), actor: stockFeeBotPositiveFixtureTLSIdentityV5("actor"),
+		clock: func() time.Time { return time.Unix(o.ObservedUnix, 0) }, http: &http.Client{Transport: stockFeeBotPositiveRoundTripV5(func(*http.Request) (*http.Response, error) { calls++; return nil, io.ErrUnexpectedEOF })}}
+	if _, e = c.Execute(context.Background(), raw); e == nil || calls != 0 {
+		t.Fatal("signed STOP allowed a fresh old positive send")
+	}
+	if _, ok := readStockFeeBotPositiveAttemptV5(dir, v.Scope()); ok {
+		t.Fatal("signed STOP produced attempt")
 	}
 }

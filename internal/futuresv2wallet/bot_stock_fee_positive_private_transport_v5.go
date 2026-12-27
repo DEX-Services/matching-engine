@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -357,6 +358,9 @@ func (v VerifiedStockFeeBotPositivePrivateRequestV5) MatchResult(raw []byte, now
 type StockFeeBotPositivePrivateClientConfigV5 struct {
 	TLS                                 Config
 	Pins                                StockFeeBotPositivePrivatePinsV5
+	DispatchPins                        StockFeeBotDispatchStopPinsV5
+	DispatchProof                       StockFeeBotDispatchStopProofV5
+	AttemptDirectory                    string
 	Server, Writer, Reader, NativeActor StockFeeBotOriginalTLSIdentityV5
 }
 
@@ -368,9 +372,9 @@ func (StockFeeBotPositivePrivateClientConfigV5) MarshalJSON() ([]byte, error) {
 	return nil, ErrAuthority
 }
 
-// One private request per instance. A process restart is not an admission
-// or a reason to resubmit. This source does not install an attempt journal,
-// a live route, a native wallet fence, or a new recovery authority.
+// One private request per stable root and existing private attempt directory.
+// A process restart, an expired proof or an unknown response never permits
+// resubmission. The separate native current STOP fence remains mandatory.
 type StockFeeBotPositivePrivateClientV5 struct {
 	mu                            sync.Mutex
 	closed, attempted, finished   bool
@@ -380,13 +384,17 @@ type StockFeeBotPositivePrivateClientV5 struct {
 	pins                          StockFeeBotPositivePrivatePinsV5
 	clock                         func() time.Time
 	attempt                       stockFeeBotPositivePrivateAttemptV5
+	durable                       stockFeeBotPositiveDurableAttemptV5
+	dir                           string
+	dispatchPins                  StockFeeBotDispatchStopPinsV5
+	dispatchProof                 StockFeeBotDispatchStopProofV5
 }
 
 type stockFeeBotPositivePrivateAttemptV5 struct {
-	scope                       StockFeeBotOpenScopeV5
-	commit                      StockFeeBotPreadmissionCommitmentsV5
-	plan, pub, pubSig, terminal string
-	preDispatch, started        int64
+	scope                         StockFeeBotOpenScopeV5
+	commit                        StockFeeBotPreadmissionCommitmentsV5
+	plan, pub, pubSig, terminal   string
+	preDispatch, started, expires int64
 }
 
 func (*StockFeeBotPositivePrivateClientV5) String() string {
@@ -433,6 +441,92 @@ func stockFeeBotPositivePrivateLeafV5(leaf *x509.Certificate, id StockFeeBotOrig
 	return err == nil && bytes.Equal(der, leaf.RawSubjectPublicKeyInfo) && ownerModeDigestV3(leaf.Raw) == id.CertificateSHA256 && ownerModeDigestV3(der) == id.SPKISHA256
 }
 
+// Own the new authority pins; they must agree with the original separately
+// configured registry roster and remain distinct from all execution roles.
+func ownStockFeeBotPositiveDispatchV5(p StockFeeBotPositivePrivatePinsV5, d StockFeeBotDispatchStopPinsV5, q StockFeeBotDispatchStopProofV5) (StockFeeBotDispatchStopPinsV5, StockFeeBotDispatchStopProofV5, bool) {
+	var z StockFeeBotDispatchStopPinsV5
+	var none StockFeeBotDispatchStopProofV5
+	if !reflect.DeepEqual(d.Registry, p.Registry) || len(d.AdditionalAuthorities) > 64 || len(d.AdditionalApprovalRefs) > 64 ||
+		len(q.RegistryOriginal) > 20<<20 || len(q.DispatchOriginal) > 2<<20 || len(q.RowOriginal) > 32768 || len(q.ObserverOriginal) > 16384 || len(q.ObserverSignature) != 64 ||
+		d.Expected.Kind != StockFeeBotDispatchAdmissionKindV5 || d.Expected.Role != StockFeeBotDispatchAdmissionRoleV5 ||
+		d.PriorExpected != nil || d.PriorAuthority.Ref != "" || len(d.PriorAuthority.Key) != 0 || d.PriorObserver.Ref != "" || len(d.PriorObserver.Key) != 0 || d.PriorObserverApprovalRef != "" || d.PriorApprovedUntilUnix != 0 ||
+		len(q.PriorRowOriginal) != 0 || len(q.PriorObserverOriginal) != 0 || len(q.PriorObserverSignature) != 0 {
+		return z, none, false
+	}
+	keys, ok := stockFeeBotPositivePrivateProofSPKIV5(p)
+	if !ok {
+		return z, none, false
+	}
+	refs := map[string]bool{p.Preadmission.Signer.Ref: true, p.Preadmission.ApprovalRef: true, p.Binding.GrantApprovalRef: true, p.Binding.BindingApprovalRef: true}
+	for _, x := range p.Publication.OtherSigners {
+		refs[x.Ref] = true
+	}
+	for _, x := range []OwnerFeeSignerPinV1{d.Authority, d.Observer} {
+		if !feeSignerPinGoodV1(x) {
+			return z, none, false
+		}
+		b, e := x509.MarshalPKIXPublicKey(x.Key)
+		if e != nil || keys[ownerModeDigestV3(b)] || refs[x.Ref] {
+			return z, none, false
+		}
+	}
+	if refs[d.Expected.ApprovalRef] || refs[d.ObserverApprovalRef] {
+		return z, none, false
+	}
+	d.Registry = p.Registry
+	d.Authority.Key, d.Observer.Key = bytes.Clone(d.Authority.Key), bytes.Clone(d.Observer.Key)
+	d.AdditionalAuthorities = append([]OwnerFeeSignerPinV1(nil), d.AdditionalAuthorities...)
+	for i := range d.AdditionalAuthorities {
+		if !feeSignerPinGoodV1(d.AdditionalAuthorities[i]) {
+			return z, none, false
+		}
+		d.AdditionalAuthorities[i].Key = bytes.Clone(d.AdditionalAuthorities[i].Key)
+	}
+	for _, ref := range d.AdditionalApprovalRefs {
+		if !ownerModeIDsV3(ref) {
+			return z, none, false
+		}
+	}
+	d.AdditionalApprovalRefs = append([]string(nil), d.AdditionalApprovalRefs...)
+	return d, cloneStockFeeBotDispatchStopProofV5(q), true
+}
+
+func stockFeeBotPositiveAttemptForV5(p StockFeeBotPositivePrivatePinsV5, v VerifiedStockFeeBotPositivePrivateRequestV5, d StockFeeBotDispatchStopPinsV5, q StockFeeBotDispatchStopProofV5, origin string, server, writer, reader, actor StockFeeBotOriginalTLSIdentityV5, now int64) (stockFeeBotPositiveDurableAttemptV5, bool) {
+	var z stockFeeBotPositiveDurableAttemptV5
+	d, q, ok := ownStockFeeBotPositiveDispatchV5(p, d, q)
+	if !ok {
+		return z, false
+	}
+	proof, e := VerifyStockFeeBotDispatchStopCommittedV5(d, q, now)
+	a, row, o, exact, ok := proof.OriginalsAt(now)
+	r, raw, valid := v.Originals()
+	if e != nil || !ok || !valid || a.Kind != StockFeeBotDispatchAdmissionKindV5 || a.Role != StockFeeBotDispatchAdmissionRoleV5 || a.AdmissionSHA256 != "" || a.ClaimSHA256 != p.PreadmissionCommitments.DurableChildClaimSHA256 ||
+		a.PlanRef != p.Publication.PlanRef || a.DispatchSHA256 != p.PreadmissionCommitments.Bytes.DispatchSHA256 || a.RootSHA256 != v.Scope().Root.RootSHA256 ||
+		!bytes.Equal(r.DispatchOriginal, exact.DispatchOriginal) || !bytes.Equal(r.RegistryCurrentOriginal, exact.RegistryOriginal) || now < v.checked || now >= v.expires {
+		return z, false
+	}
+	keys, ok := stockFeeBotPositivePrivateProofSPKIV5(p)
+	if !ok {
+		return z, false
+	}
+	for _, x := range append([]OwnerFeeSignerPinV1{d.Authority, d.Observer}, d.AdditionalAuthorities...) {
+		key, e := x509.MarshalPKIXPublicKey(x.Key)
+		if e != nil {
+			return z, false
+		}
+		keys[ownerModeDigestV3(key)] = true
+	}
+	if !stockFeeBotPositivePrivateTLSRosterV5(StockFeeBotPositivePrivateClientConfigV5{Server: server, Writer: writer, Reader: reader, NativeActor: actor}, keys) {
+		return z, false
+	}
+	z = stockFeeBotPositiveDurableAttemptV5{Version: 5, Kind: "STOCK_FEE_V5_BOT_PRIVATE_DURABLE_ATTEMPT", Scope: v.Scope(), Commit: p.PreadmissionCommitments, PlanRef: a.PlanRef,
+		RequestSHA256: ownerModeDigestV3(raw), AuthoritySHA256: ownerModeDigestV3(row.AuthorityOriginal), AdmissionRowSHA256: ownerModeDigestV3(exact.RowOriginal),
+		CommittedObserverSHA256: ownerModeDigestV3(exact.ObserverOriginal), CommittedObserverSignatureSHA256: ownerModeDigestV3(exact.ObserverSignature),
+		AdmissionTransactionID: row.TransactionID, PublicationSHA256: ownerModeDigestV3(r.PublicationApprovalOriginal), PublicationSignatureSHA256: ownerModeDigestV3(r.PublicationApprovalSignature),
+		PreDispatch: p.Publication.PriorDispatch, StartedUnix: now, ExpiresUnix: min(v.ExpiresUnix(), a.ExpiresUnix, o.ExpiresUnix), RequestExpiresUnix: v.ExpiresUnix(), Origin: origin, Server: server, Writer: writer, Reader: reader, NativeActor: actor}
+	return z, z.valid()
+}
+
 // NewStockFeeBotPositivePrivateClientV5 creates a stopped, unmounted
 // transport; it does not issue a request or choose any authority pins.
 func NewStockFeeBotPositivePrivateClientV5(c StockFeeBotPositivePrivateClientConfigV5, enabled bool) (*StockFeeBotPositivePrivateClientV5, error) {
@@ -446,6 +540,21 @@ func NewStockFeeBotPositivePrivateClientV5(c StockFeeBotPositivePrivateClientCon
 		now.Unix() >= min(p.Registry.Scope.RegistryReadExpiresUnix, p.Registry.Enrollment.ApprovedUntilUnix, p.Preadmission.ApprovedUntilUnix, p.PreadmissionCommitments.ExpiresUnix, p.Publication.ApprovedUntilUnix) {
 		return nil, ErrAuthority
 	}
+	d, q, ok := ownStockFeeBotPositiveDispatchV5(p, c.DispatchPins, c.DispatchProof)
+	if !ok {
+		return nil, ErrAuthority
+	}
+	verified, err := VerifyStockFeeBotDispatchStopCommittedV5(d, q, now.Unix())
+	_, _, _, _, valid := verified.OriginalsAt(now.Unix())
+	if err != nil || !valid {
+		return nil, ErrAuthority
+	}
+	root, fd, err := bi2xFencedAttemptRootV8(c.AttemptDirectory)
+	if err != nil {
+		return nil, ErrAuthority
+	}
+	root.Close()
+	fd.Close()
 	origin, ok := strings.CutPrefix(c.TLS.Origin, "https://")
 	ip, err := netip.ParseAddrPort(origin)
 	if !ok || err != nil || ip.String() != origin || !ip.Addr().Is4() || ip.Port() == 0 || (!ip.Addr().IsPrivate() && !ip.Addr().IsLoopback()) || c.TLS.ServerName != ip.Addr().String() {
@@ -481,7 +590,7 @@ func NewStockFeeBotPositivePrivateClientV5(c StockFeeBotPositivePrivateClientCon
 	tr.ResponseHeaderTimeout = 13 * time.Second
 	h.Timeout = 15 * time.Second
 	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &StockFeeBotPositivePrivateClientV5{target: target, origin: c.TLS.Origin, writer: c.Writer, reader: c.Reader, server: c.Server, actor: c.NativeActor, http: h, pins: p, clock: time.Now}, nil
+	return &StockFeeBotPositivePrivateClientV5{target: target, origin: c.TLS.Origin, writer: c.Writer, reader: c.Reader, server: c.Server, actor: c.NativeActor, http: h, pins: p, clock: time.Now, dir: c.AttemptDirectory, dispatchPins: d, dispatchProof: q}, nil
 }
 
 func (c *StockFeeBotPositivePrivateClientV5) Close() {
@@ -516,16 +625,16 @@ func (c *StockFeeBotPositivePrivateClientV5) Execute(ctx context.Context, raw []
 		c.mu.Unlock()
 		return zero, ErrAuthority
 	}
-	dst := v.ExpiresUnix()
+	durable, valid := stockFeeBotPositiveAttemptForV5(c.pins, v, c.dispatchPins, c.dispatchProof, c.origin, c.server, c.writer, c.reader, c.actor, checked)
+	if !valid {
+		c.mu.Unlock()
+		return zero, ErrAuthority
+	}
+	dst := durable.ExpiresUnix
 	bound, stop := context.WithTimeout(ctx, time.Unix(dst, 0).Sub(checkedAt))
 	defer stop()
 	req, err := http.NewRequestWithContext(bound, http.MethodPost, c.target, bytes.NewReader(raw))
 	if err != nil {
-		c.mu.Unlock()
-		return zero, ErrAuthority
-	}
-	request, _, valid := v.Originals()
-	if !valid {
 		c.mu.Unlock()
 		return zero, ErrAuthority
 	}
@@ -537,8 +646,26 @@ func (c *StockFeeBotPositivePrivateClientV5) Execute(ctx context.Context, raw []
 		c.mu.Unlock()
 		return zero, ErrAuthority
 	}
-	c.attempt = stockFeeBotPositivePrivateAttemptV5{v.Scope(), c.pins.PreadmissionCommitments, c.pins.Publication.PlanRef, ownerModeDigestV3(request.PublicationApprovalOriginal), ownerModeDigestV3(request.PublicationApprovalSignature), "", c.pins.Publication.PriorDispatch, before}
+	// Reverify complete authority at the actual before-send clock; a
+	// newly supplied STOP or expired observer cannot become an admission.
+	durable, valid = stockFeeBotPositiveAttemptForV5(c.pins, v, c.dispatchPins, c.dispatchProof, c.origin, c.server, c.writer, c.reader, c.actor, before)
+	if !valid || durable.ExpiresUnix != dst {
+		c.mu.Unlock()
+		return zero, ErrAuthority
+	}
+	c.attempt = durable.attempt()
+	c.durable = durable
 	c.attempted = true
+	if claimStockFeeBotPositiveAttemptV5(c.dir, durable) != nil {
+		c.finished = true
+		c.mu.Unlock()
+		return zero, ErrUnknown
+	}
+	if now := c.clock().Unix(); now < before || now >= dst || bound.Err() != nil || !verifyStockFeeBotPositiveAttemptV5(c.dir, durable) {
+		c.finished = true
+		c.mu.Unlock()
+		return zero, ErrUnknown
+	}
 	c.mu.Unlock()
 	var terminalSHA string
 	defer func() {
@@ -564,10 +691,10 @@ func (c *StockFeeBotPositivePrivateClientV5) Execute(ctx context.Context, raw []
 	}
 	result, err := v.MatchResult(original, after)
 	t, ok := stockFeeBotPositiveTerminalShapeV5(result.TerminalOriginal)
-	if err != nil || !ok || t.DecisionUnix < before {
+	if err != nil || !ok || t.DecisionUnix < before || t.DecisionUnix >= dst || t.ExpiresUnix > durable.RequestExpiresUnix {
 		return zero, ErrUnknown
 	}
-	if end := c.clock().Unix(); end < after || end >= dst || bound.Err() != nil {
+	if end := c.clock().Unix(); end < after || end >= dst || bound.Err() != nil || !verifyStockFeeBotPositiveAttemptV5(c.dir, durable) {
 		return zero, ErrUnknown
 	}
 	terminalSHA = ownerModeDigestV3(result.TerminalOriginal)
@@ -615,7 +742,7 @@ func stockFeeBotPositivePrivateOriginalMatchesV5(a stockFeeBotPositivePrivateAtt
 		d.DispatchSHA256 == b.DispatchSHA256 && d.CheckpointSHA256 == b.CheckpointSHA256 && d.CheckpointSignatureSHA256 == b.CheckpointSignatureSHA256 &&
 		d.GrantEvidenceSHA256 == a.commit.GrantEvidenceSHA256 && d.BindingEvidenceSHA256 == a.commit.BindingEvidenceSHA256 &&
 		d.RegistryReadProofSHA256 == a.scope.RegistryReadProofSHA256 && d.RegistrySnapshotSHA256 == a.scope.RegistrySnapshotSHA256 && d.DurableChildClaimSHA256 == a.commit.DurableChildClaimSHA256 &&
-		d.PublicationApprovalSHA256 == a.pub && d.PublicationSignatureSHA256 == a.pubSig && d.PreDispatch == a.preDispatch && d.DecisionUnix >= a.started &&
+		d.PublicationApprovalSHA256 == a.pub && d.PublicationSignatureSHA256 == a.pubSig && d.PreDispatch == a.preDispatch && a.expires > a.started && d.DecisionUnix >= a.started && d.DecisionUnix < a.expires &&
 		(a.terminal == "" || d.TerminalSHA256 == a.terminal)
 }
 
@@ -628,17 +755,72 @@ func (c *StockFeeBotPositivePrivateClientV5) RecoverOriginal(ctx context.Context
 	}
 	c.mu.Lock()
 	if c.closed || !c.attempted || !c.finished || c.origin != bound.origin || c.writer != bound.writer || c.reader != bound.reader || c.server != bound.server || c.actor != bound.actor ||
-		!stockFeeBotPositivePrivateOriginalMatchesV5(c.attempt, bound.read.pins, bound.read.approval) {
+		!stockFeeBotPositivePrivateOriginalMatchesV5(c.attempt, bound.read.pins, bound.read.approval) || !verifyStockFeeBotPositiveAttemptV5(c.dir, c.durable) || !stockFeeBotPositiveActualRecoveryReaderV5(bound, c.reader) {
 		c.mu.Unlock()
 		return zero, ErrUnknown
 	}
-	a := c.attempt
+	a, marker, dir := c.attempt, c.durable, c.dir
 	c.mu.Unlock()
 	v, err := bound.read.ReadAndVerifyHistoricalOriginal(ctx)
 	t, _, ok := v.Terminal()
 	d := bound.read.approval.Original
-	if err != nil || !ok || t.Scope != a.scope || t.PlanRef != a.plan || t.NativeTxID != d.NativeTxID || t.DecisionUnix != d.DecisionUnix || ctx.Err() != nil {
+	if err != nil || !ok || t.Scope != a.scope || t.PlanRef != a.plan || t.NativeTxID != d.NativeTxID || t.DecisionUnix != d.DecisionUnix || t.DecisionUnix >= marker.ExpiresUnix || t.ExpiresUnix > marker.RequestExpiresUnix || ctx.Err() != nil || !verifyStockFeeBotPositiveAttemptV5(dir, marker) {
 		return zero, ErrUnknown
 	}
 	return v, nil
+}
+
+// Recovery-only, after process restart. No writer key, connection or send
+// method can be obtained from this independently configured public binding.
+type StockFeeBotPositiveDurableRecoveryConfigV5 struct {
+	Pins                                StockFeeBotPositivePrivatePinsV5
+	DispatchPins                        StockFeeBotDispatchStopPinsV5
+	DispatchProof                       StockFeeBotDispatchStopProofV5
+	AttemptDirectory, Origin            string
+	Server, Writer, Reader, NativeActor StockFeeBotOriginalTLSIdentityV5
+}
+
+func stockFeeBotPositiveActualRecoveryReaderV5(bound *StockFeeBotPositivePrivateRecoveryV5, id StockFeeBotOriginalTLSIdentityV5) bool {
+	if bound == nil || bound.read == nil {
+		return false
+	}
+	c := bound.read
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.http == nil {
+		return false
+	}
+	tr, ok := c.http.Transport.(*http.Transport)
+	return ok && tr.TLSClientConfig != nil && tr.TLSClientConfig.GetClientCertificate == nil && len(tr.TLSClientConfig.Certificates) == 1 &&
+		stockFeeBotPositivePrivateLeafV5(tr.TLSClientConfig.Certificates[0].Leaf, id, time.Now().UTC())
+}
+func RecoverStockFeeBotPositiveDurableAttemptV5(ctx context.Context, c StockFeeBotPositiveDurableRecoveryConfigV5, raw []byte, bound *StockFeeBotPositivePrivateRecoveryV5) (VerifiedStockFeeBotRetainedOriginalV5, error) {
+	var zero VerifiedStockFeeBotRetainedOriginalV5
+	if ctx == nil || ctx.Err() != nil || bound == nil || bound.read == nil || len(raw) == 0 || len(raw) > StockFeeBotPositivePrivateRequestMaxV5 {
+		return zero, ErrAuthority
+	}
+	p, ok := OwnStockFeeBotPositivePrivatePinsV5(c.Pins)
+	if !ok {
+		return zero, ErrAuthority
+	}
+	m, ok := readStockFeeBotPositiveAttemptV5(c.AttemptDirectory, p.Registry.Scope)
+	if !ok || m.StartedUnix > time.Now().Unix() || ownerModeDigestV3(raw) != m.RequestSHA256 {
+		return zero, ErrUnknown
+	}
+	// Historical verification only, pinned to the original immutable
+	// attempt clock; no live current permit can escape this function.
+	v, e := VerifyStockFeeBotPositivePrivateRequestV5(p, raw, m.StartedUnix)
+	want, valid := stockFeeBotPositiveAttemptForV5(p, v, c.DispatchPins, c.DispatchProof, c.Origin, c.Server, c.Writer, c.Reader, c.NativeActor, m.StartedUnix)
+	if e != nil || !valid || want != m || bound.origin != m.Origin || bound.server != m.Server || bound.writer != m.Writer || bound.reader != m.Reader || bound.actor != m.NativeActor ||
+		!stockFeeBotPositiveActualRecoveryReaderV5(bound, m.Reader) || !stockFeeBotPositivePrivateOriginalMatchesV5(m.attempt(), bound.read.pins, bound.read.approval) {
+		return zero, ErrUnknown
+	}
+	got, e := bound.read.ReadAndVerifyHistoricalOriginal(ctx)
+	t, _, ok := got.Terminal()
+	d := bound.read.approval.Original
+	if e != nil || !ok || t.Scope != m.Scope || t.PlanRef != m.PlanRef || t.NativeTxID != d.NativeTxID || t.DecisionUnix != d.DecisionUnix || t.DecisionUnix < m.StartedUnix ||
+		t.DecisionUnix >= m.ExpiresUnix || t.ExpiresUnix > m.RequestExpiresUnix || ctx.Err() != nil || !verifyStockFeeBotPositiveAttemptV5(c.AttemptDirectory, m) {
+		return zero, ErrUnknown
+	}
+	return got, nil
 }
